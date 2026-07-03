@@ -33,6 +33,7 @@ import (
 
 	"github.com/mr-addams/arx-core/pkg/executor/queue"
 	"github.com/mr-addams/arx-core/pkg/logger"
+	"github.com/mr-addams/arx-core/pkg/transportbridge"
 )
 
 // DefaultBufferSize is used by AttachWriter when bufferSize <= 0.
@@ -123,8 +124,36 @@ func RegisterSinkFromConfig(name string, cfg *queue.QueueConfig, log logger.Logg
 			return fmt.Errorf("channelswitch: redis queue for %q (url=%q): %w", name, cfg.URL, err)
 		}
 		return AttachWriterWithQueue(name, q)
+	case queue.QueueTypeTransport:
+		// Distributed NCS (Flow 004 D-6): the queue is backed by a
+		// live *transport.Transport obtained from the product
+		// bootstrap via transportbridge, not constructed here — core
+		// (this package) has no knowledge of how the product built
+		// its transport instance, only that transportbridge.SetDefault
+		// was called before this queue registration runs. A nil
+		// GetDefault result means the product's config enabled a
+		// transport-backend queue while transport.enabled was false
+		// (or SetDefault simply has not run yet) — fail fast with an
+		// actionable message rather than a confusing nil-pointer
+		// panic three calls deep inside TransportQueue.
+		tr, err := transportbridge.GetDefault()
+		if err != nil {
+			return fmt.Errorf("channelswitch: transport queue for %q: transport not enabled: %w", name, err)
+		}
+		if !cfg.ValidateMode() {
+			return fmt.Errorf("channelswitch: transport queue for %q: invalid mode %q (want \"\", \"send\", \"recv\", or \"both\")", name, cfg.Mode)
+		}
+		peerHost := cfg.Peer
+		if peerHost == "" && cfg.EffectiveMode() != "recv" {
+			return fmt.Errorf("channelswitch: transport queue for %q: peer is required for mode %q", name, cfg.EffectiveMode())
+		}
+		q, err := queue.NewTransportQueue(name, peerHost, cfg.Mode, tr, log)
+		if err != nil {
+			return fmt.Errorf("channelswitch: transport queue for %q (peer=%q): %w", name, peerHost, err)
+		}
+		return AttachWriterWithQueue(name, q)
 	default:
-		return fmt.Errorf("channelswitch: unknown queue type %q for %q (want memory|bbolt|redis)", cfg.Type, name)
+		return fmt.Errorf("channelswitch: unknown queue type %q for %q (want memory|bbolt|redis|transport)", cfg.Type, name)
 	}
 }
 
