@@ -174,6 +174,34 @@ func TestEncodeDecodeAllMessageTypes(t *testing.T) {
 				},
 			},
 		},
+		{
+			// EventForward (Flow 004, protocol_version 2): the Distributed
+			// NCS wire primitive. RAW_LINE variant.
+			ProtocolVersion: 2,
+			Body: &pb.Frame_EventForward{
+				EventForward: &pb.EventForward{
+					SenderNodeId:     "node-E",
+					MonotonicClockMs: 6,
+					QueueName:        "edge-raw",
+					EventKind:        pb.EventKind_RAW_LINE,
+					Payload:          []byte(`{"line":"1.2.3.4 attack pattern","stream":"nginx"}`),
+				},
+			},
+		},
+		{
+			// EventForward, SCORED_EVENT variant — the two event_kind
+			// values must both round-trip cleanly.
+			ProtocolVersion: 2,
+			Body: &pb.Frame_EventForward{
+				EventForward: &pb.EventForward{
+					SenderNodeId:     "node-F",
+					MonotonicClockMs: 7,
+					QueueName:        "detected",
+					EventKind:        pb.EventKind_SCORED_EVENT,
+					Payload:          []byte(`{"ip":"1.2.3.4","score":85,"level":"THREAT"}`),
+				},
+			},
+		},
 	}
 
 	for _, original := range cases {
@@ -187,7 +215,7 @@ func TestEncodeDecodeAllMessageTypes(t *testing.T) {
 			decoded, err := DecodeFrame(wire)
 			require.NoError(t, err)
 
-			assert.Equal(t, uint32(1), decoded.ProtocolVersion)
+			assert.Equal(t, original.ProtocolVersion, decoded.ProtocolVersion)
 			// proto.Equal is the canonical protobuf-aware equality check.
 			// It walks the message graph and compares semantic fields,
 			// ignoring protoc-generated caches (sizeCache) and unexported
@@ -441,9 +469,10 @@ func TestDispatchPredicatesAgree(t *testing.T) {
 func TestDropIfUnknownVersionDropsAndLogs(t *testing.T) {
 	t.Parallel()
 
-	// protocol_version=2 is the natural "future peer" case for a v1
-	// node. A real v0.1.0 → v0.2.0 rolling upgrade would surface as
-	// this exact WARN, which is the whole point of the helper.
+	// CurrentProtocolVersion+1 is the natural "future peer" case: a node
+	// running a not-yet-released protocol version. A real rolling upgrade
+	// (e.g. v2 -> v3) would surface as this exact WARN, which is the
+	// whole point of the helper.
 	frame := &pb.Frame{
 		ProtocolVersion: CurrentProtocolVersion + 1,
 		Body: &pb.Frame_Ping{
@@ -454,6 +483,29 @@ func TestDropIfUnknownVersionDropsAndLogs(t *testing.T) {
 
 	dropped := DropIfUnknownVersion(frame, log)
 	assert.True(t, dropped, "frame with future protocol_version must be dropped")
+	assert.NotEmpty(t, log.warnings, "a version-mismatch drop must emit a WARN")
+	log.atLeastOneVersionHint(t)
+}
+
+// TestDropIfUnknownVersionDropsOldVersion is the mirror case of
+// TestDropIfUnknownVersionDropsAndLogs: a frame from a peer running an
+// OLDER protocol version (CurrentProtocolVersion-1, e.g. a v1 peer
+// speaking to a v2 node post-Flow-004 rollout) is dropped exactly the
+// same way. Both directions of a rolling upgrade must degrade gracefully,
+// not just the forward one.
+func TestDropIfUnknownVersionDropsOldVersion(t *testing.T) {
+	t.Parallel()
+
+	frame := &pb.Frame{
+		ProtocolVersion: CurrentProtocolVersion - 1,
+		Body: &pb.Frame_Alert{
+			Alert: &pb.Alert{SenderNodeId: "v1-peer", RuleId: "rule-legacy"},
+		},
+	}
+	log := &captureLogger{}
+
+	dropped := DropIfUnknownVersion(frame, log)
+	assert.True(t, dropped, "frame with an older protocol_version must be dropped")
 	assert.NotEmpty(t, log.warnings, "a version-mismatch drop must emit a WARN")
 	log.atLeastOneVersionHint(t)
 }

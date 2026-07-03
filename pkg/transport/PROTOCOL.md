@@ -30,28 +30,35 @@ The schema lives in `pkg/transport/proto/transport.proto`; the generated
 
 ## 2. Message-Type Table (resolves OPEN QUESTION 1)
 
-Seven message types in v0.1.0, grouped by their natural stream type:
+Eight message types across v0.1.0 and v2, grouped by their natural stream
+type:
 
-| Message | Direction | Stream | Purpose | Key Fields |
-|---------|-----------|--------|---------|------------|
-| `Heartbeat` | telemetry (uni) | Telemetry | Periodic liveness beacon | `sender_node_id`, `monotonic_clock_ms` |
-| `TelemetryBatch` | telemetry (uni) | Telemetry | Batch of N metric samples | `sender_node_id`, `samples[]` (name, type, value) |
-| `Alert` | telemetry (uni) | Telemetry | Security event forwarding | `sender_node_id`, `rule_id`, `severity`, `payload` |
-| `Ping` | control (bi) | Control | Liveness probe with RTT measurement | `nonce`, `monotonic_clock_ms` |
-| `Pong` | control (bi) | Control | Ping response | `nonce`, `receiver_monotonic_clock_ms` |
-| `RuleUpdate` | control (bi) | Control | Publish a new/modified rule | `sender_node_id`, `rule_id`, `payload` |
-| `RuleUpdateAck` | control (bi) | Control | Rule application confirmation | `rule_id`, `status` (APPLIED/REJECTED), `reason` |
+| Message | Version | Direction | Stream | Purpose | Key Fields |
+|---------|---------|-----------|--------|---------|------------|
+| `Heartbeat` | v0.1.0+ | telemetry (uni) | Telemetry | Periodic liveness beacon | `sender_node_id`, `monotonic_clock_ms` |
+| `TelemetryBatch` | v0.1.0+ | telemetry (uni) | Telemetry | Batch of N metric samples | `sender_node_id`, `samples[]` (name, type, value) |
+| `Alert` | v0.1.0 only | telemetry (uni) | Telemetry | Security event forwarding | `sender_node_id`, `rule_id`, `severity`, `payload` |
+| `EventForward` | v2 | telemetry (uni) | Telemetry | Distributed NCS: opaque queue payload forward | `sender_node_id`, `queue_name`, `event_kind`, `payload` |
+| `Ping` | v0.1.0+ | control (bi) | Control | Liveness probe with RTT measurement | `nonce`, `monotonic_clock_ms` |
+| `Pong` | v0.1.0+ | control (bi) | Control | Ping response | `nonce`, `receiver_monotonic_clock_ms` |
+| `RuleUpdate` | v0.1.0+ | control (bi) | Control | Publish a new/modified rule | `sender_node_id`, `rule_id`, `payload` |
+| `RuleUpdateAck` | v0.1.0+ | control (bi) | Control | Rule application confirmation | `rule_id`, `status` (APPLIED/REJECTED), `reason` |
 
 **Source of truth:** `pkg/transport/proto/transport.proto`. The table above is
 a summary; the `.proto` file defines field numbers, types, and semantics.
 
-**Telemetry messages** (Heartbeat, TelemetryBatch, Alert) are fire-and-forget,
-sent on unidirectional streams. The sender does not expect a response at the
-transport level.
+**Telemetry messages** (Heartbeat, TelemetryBatch, Alert, EventForward) are
+fire-and-forget, sent on unidirectional streams. The sender does not expect a
+response at the transport level.
 
 **Control messages** (Ping, Pong, RuleUpdate, RuleUpdateAck) are
 request/response, sent on bidirectional streams. A Ping expects a Pong; a
 RuleUpdate expects a RuleUpdateAck.
+
+**`Alert` is v0.1.0-only** — v2 nodes never emit it (superseded by
+`EventForward` for the Distributed NCS use case, §10). It remains in the
+schema purely for decode-compatibility with a v1 peer mid rolling-upgrade;
+see §6.
 
 ---
 
@@ -205,16 +212,22 @@ without overlap. Bit 0 (client- vs server-initiated) is not used for dispatch.
 
 ---
 
-## 6. Versioning (DECISION D27 §3, D29)
+## 6. Versioning (DECISION D27 §3, D29; Flow 004)
 
-- **Current protocol version:** `1` (v0.1.0).
-- Every `Frame` carries `protocol_version = 1`.
+- **Current protocol version:** `2` (Flow 004). v0.1.0 shipped `1`.
+- Every `Frame` carries `protocol_version`.
 - A frame with an unsupported version is **dropped** and logged at **WARN**
-  (not ERROR — protocol evolution is expected).
-- No version negotiation in v0.1.0. A node that receives an unknown version
-  simply drops the frame and continues.
+  (not ERROR — protocol evolution is expected). This applies symmetrically:
+  a v2 node drops a v1 frame's `protocol_version` mismatch just as a v1 node
+  drops a v2 frame's — both directions of a rolling upgrade degrade
+  gracefully, not just the forward one.
+- No version negotiation. A node that receives an unknown version simply
+  drops the frame and continues.
 - The `protocol_version` field is field number 1 in the `Frame` protobuf
   message and is reserved in every future version.
+- **v1 → v2 (Flow 004):** `EventForward` added (§2, §10). `Alert` is retained
+  in the schema for decode-compatibility but is v0.1.0-only — v2 nodes never
+  emit it. No other v0.1.0 message type's wire shape changed.
 
 ---
 
@@ -249,13 +262,130 @@ without overlap. Bit 0 (client- vs server-initiated) is not used for dispatch.
 
 ---
 
-## 9. References
+## 10. EventForward & Distributed NCS (Flow 004)
+
+`EventForward` is the wire primitive behind **Distributed NCS**: extending
+arxsentinel's in-process Named Channel Switch (a named-queue pub/sub between
+pipeline sinks and sources/executors) with a network-backed queue type
+(`queue.type: transport` in `pkg/executor/queue`). A sink on one node pushes
+bytes into a locally-named queue; those bytes travel here, over the mesh, and
+arrive at a receiver's identically-named queue on another node — the two ends
+never see anything QUIC- or protobuf-shaped, only `[]byte` in and `[]byte`
+out, exactly like the existing memory/bbolt/redis backends.
+
+### queue_name routing
+
+```proto
+message EventForward {
+  string sender_node_id = 1;
+  uint64 monotonic_clock_ms = 2;
+  string queue_name = 3;
+  EventKind event_kind = 4;
+  bytes payload = 5;
+}
+```
+
+- **`queue_name`** is the sender's local queue name, carried verbatim. The
+  receiver's `Transport.RegisterInboundQueue(name, handler)` registers a
+  handler for a specific name; an incoming frame is routed to the handler
+  whose registered name equals `queue_name`. This is a **flat namespace,
+  operator-managed** — the transport does not validate that a name exists
+  anywhere, does not reserve names, and does not translate between different
+  names on either side. The sender's queue name and the receiver's inbound
+  registration name **must match exactly**, or the frame is dropped (see
+  [OPERATIONS.md](OPERATIONS.md) for the mismatch-diagnosis procedure).
+- No queue-existence handshake: a sender can `SendToPeer` frames for a
+  `queue_name` the receiver has not registered yet (or ever). Those frames
+  are dropped — visibly, via a counter and a rate-limited WARN (see below),
+  not silently.
+
+### event_kind — a dispatch hint, not a transport concern
+
+```proto
+enum EventKind {
+  EVENT_KIND_UNSPECIFIED = 0;
+  RAW_LINE = 1;
+  SCORED_EVENT = 2;
+}
+```
+
+`event_kind` lets the product distinguish two payload shapes without
+inspecting bytes: `RAW_LINE` for a pre-detection log line forwarded to a
+remote detector chain, `SCORED_EVENT` for a post-detection `ThreatEvent`
+forwarded to a remote executor. The transport never reads this field — it
+exists purely so a receiving source plugin can decode `payload` correctly
+without a type-sniffing heuristic. `EVENT_KIND_UNSPECIFIED` (the proto3
+default) is treated as "decode as raw, best effort" by convention, not by
+transport-level enforcement.
+
+### Opaque payload (D30 Flow 003 invariant, reaffirmed)
+
+`payload` is exactly what `TransportQueue.Push` was given and exactly what
+`TransportQueue.Pop` returns — the transport never marshals, unmarshals, or
+inspects it. Wire-schema ownership (what bytes actually mean) is entirely the
+product's — `arxsentinel`'s `internal/threat/format` package defines the
+`SCORED_EVENT` shape (`sentinelThreatLine` JSON) and a `raw-line` formatter
+defines the `RAW_LINE` shape. This is the same boundary Flow 083's
+RESOLVED-D invariant established for the in-process NCS path; Distributed NCS
+extends the queue's reach across the network without weakening it.
+
+### Demux via RegisterInboundQueue
+
+```go
+tr, _ := transport.New(cfg)
+go tr.Run(ctx)
+
+// Receiver side: register once per Distributed NCS queue name.
+type myHandler struct{ recvCh chan []byte }
+func (h *myHandler) HandleInbound(f *pb.Frame) error {
+    ef := f.GetBody().(*pb.Frame_EventForward).EventForward
+    h.recvCh <- ef.GetPayload()
+    return nil
+}
+_ = tr.RegisterInboundQueue("edge-raw", &myHandler{recvCh: make(chan []byte, 1000)})
+
+// Sender side: forward bytes to a peer's "edge-raw" queue.
+_ = tr.SendToPeer(ctx, "node-b.example.net:4097", &pb.Frame{
+    ProtocolVersion: transport.CurrentProtocolVersion,
+    Body: &pb.Frame_EventForward{EventForward: &pb.EventForward{
+        QueueName: "edge-raw",
+        EventKind: pb.EventKind_RAW_LINE,
+        Payload:   []byte(`{"line":"..."}`),
+    }},
+})
+```
+
+In practice, `arxsentinel` operators do not call `SendToPeer` /
+`RegisterInboundQueue` directly — `pkg/executor/queue.TransportQueue` wraps
+both behind the ordinary `queue.Queue` interface (`Push`/`Pop`), selected via
+`queue.type: transport` in config, so the rest of the NCS machinery (sinks,
+sources, executors) is unaware anything crossed a network.
+
+### Unregistered-queue_name visibility (Konstantin's OQ2 decision)
+
+An `EventForward` frame whose `queue_name` matches no registered
+`InboundHandler` is an **operator misconfiguration** (sender and receiver
+disagree on the queue's name) — this is deliberately **not silent**:
+`Transport.UnknownQueueDrops()` exposes a per-`queue_name` counter, and a WARN
+is logged at most once per name per 30 seconds. Contrast with a v1 `Alert` /
+`Heartbeat` / `TelemetryBatch` frame reaching a v2 node's router, which is
+silent — that is expected rolling-upgrade noise, not a misconfiguration, and
+logging it at the same level would train operators to ignore the WARN that
+actually matters. See [OPERATIONS.md](OPERATIONS.md) for the diagnosis
+procedure.
+
+---
+
+## 11. References
 
 - **Protobuf schema:** `pkg/transport/proto/transport.proto`
 - **Go implementation:** `pkg/transport/protocol.go` (encode/decode, stream
-  dispatch, version check)
+  dispatch, version check), `pkg/transport/quic.go` (`SendToPeer`,
+  `RegisterInboundQueue`, `UnknownQueueDrops`)
 - **QUIC:** [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000)
 - **TLS 1.3:** [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)
 - **Ed25519:** [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032)
 - **DECISIONS:** D22 (QUIC + TLS 1.3), D23 (Ed25519 identity), D24 (TOFU),
-  D27 (wire format), D29 (closed v0.1.0 surface)
+  D27 (wire format), D29 (closed v0.1.0 surface), D30 (opaque product
+  payload), Flow 004 D-1 through D-6 (EventForward, send-half, receive
+  router, heartbeat, Distributed NCS queue)

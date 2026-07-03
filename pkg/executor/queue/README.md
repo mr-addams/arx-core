@@ -6,7 +6,7 @@ a **`queue.Queue`** — a small interface with four methods (`Push`, `Pop`,
 Named Channel Switch. The NCS (`pkg/runtime/`) holds queues by name; the
 queue is the storage that backs a given NCS channel.
 
-Three implementations live in this package. All three implement the same
+Four implementations live in this package. All four implement the same
 `Queue` interface, so the NCS — and any plugin that calls `Pop` or
 `Push` — is backend-agnostic. Choosing a backend is a **deployment**
 decision, made through YAML (`ExecutorSourceRef.queue`), not a code
@@ -17,6 +17,7 @@ change.
 | [`memory`](#memory-queue) | in-process channel | single process | dev, tests, low-latency in-process fan-in |
 | [`bbolt`](#bbolt-queue) | file on disk | single writer, multiple readers (same file) | prod bare-metal / Docker; persistence without an external service |
 | [`redis`](#redis-queue) | Redis list | distributed, multi-replica | k8s / multi-replica deployments that need a shared queue |
+| [`transport`](#transport-queue-distributed-ncs) | QUIC mesh (`arx-core/pkg/transport`) | cross-node, cross-network | Distributed NCS — a sink on one node, a source/executor on another |
 
 The full selection criteria — when to pick which backend — are in
 [**Queue Backend Selection Guide**](#queue-backend-selection-guide)
@@ -183,6 +184,87 @@ shared across replicas.
 
 ---
 
+## Transport Queue (Distributed NCS)
+
+`NewTransportQueue(name, peerHost, mode string, tr *transport.Transport, log logger.Logger) (*TransportQueue, error)`
+— events forwarded over `arx-core/pkg/transport`'s QUIC mesh (Flow 004) to a
+named queue on a **different node's** process. This is the only backend
+that crosses a network boundary between two independent `arx-core`
+instances rather than sharing storage between processes on the same host
+or in the same cluster.
+
+`tr` must be a running `*transport.Transport` (`Enabled: true`, `Run`
+already called) — obtained by the caller (`RegisterSinkFromConfig`) from
+`pkg/transportbridge.GetDefault()`, which the product bootstrap sets right
+after `transport.New`. `queue.type: transport` in a config whose
+`transport.enabled` is `false` (or unset) fails fast with an actionable
+error at registration, not a confusing nil-pointer three calls deep.
+
+- **Capacity:** bounded, in-memory on both ends (`transportQueueBufferSize`
+  = 1000, not configurable — parity with `memory`'s
+  `DefaultBufferSize`). No disk or Redis involved.
+- **Persistence:** none by default. A `Push` that cannot be delivered
+  (peer offline, buffer full) is dropped and counted, never retried — the
+  same "silent loss on overflow" posture as `memory`. See
+  `pkg/transport/OPERATIONS.md` for a bbolt-composition pattern that adds
+  survive-restart persistence on top of a transport queue without any new
+  code in this package.
+- **Multi-reader / multi-writer:** no — one `queue_name` maps to exactly
+  one registered `InboundHandler` per receiving `*transport.Transport`
+  (`ErrAlreadyRegistered` on a duplicate). This is a point-to-point
+  primitive, not a fan-out bus.
+- **Cross-process:** **yes, across a network** — the defining feature. The
+  sender and receiver are two separate `arx-core` processes (typically on
+  two separate hosts), connected over the mesh established by
+  `pkg/transport` (Ed25519 identity, TOFU trust, TLS 1.3).
+
+### Mode
+
+Unlike the other three backends, a transport queue has a **direction**,
+set via `Mode` (`""`/`"both"` | `"send"` | `"recv"`):
+
+| Mode | Push | Pop | `Peer` required? |
+|------|------|-----|-------------------|
+| `send` | forwards to `Peer` | `ErrNotSupported` | yes |
+| `recv` | `ErrNotSupported` | reads delivered frames | no |
+| `both` (default) | forwards to `Peer` | reads delivered frames | yes |
+
+The Distributed NCS pattern is `send` on the sink's node, `recv` on the
+source/executor's node, **both configured with the same `name`** — the
+sender's queue name is what the receiver must register under (see
+`pkg/transport/PROTOCOL.md` §10 for the wire-level routing rule and
+`pkg/transport/OPERATIONS.md` §4 for the diagnosis procedure when the
+names don't match).
+
+### When it shines
+
+- **Distributed detection.** A log-collecting node forwards raw lines to
+  a detector node's chain, which runs its own executors — no shared
+  filesystem or Redis instance needed between them.
+- **Centralised response.** Multiple edge nodes detect locally and
+  forward scored `ThreatEvent`s to one node that owns the executor
+  (Cloudflare/MikroTik/nginx credentials live in one place).
+- **No new infrastructure.** If `pkg/transport` is already enabled for
+  node-to-node telemetry, Distributed NCS is a config-only addition — no
+  Redis, no shared disk, no VPN beyond what the mesh already provides.
+
+### When it bites
+
+- **Network partition = queue outage.** Unlike `redis` (external, usually
+  HA) or `bbolt` (local disk), a transport queue's availability is exactly
+  the availability of the QUIC connection to that one specific peer. A
+  redial happens automatically (`pkg/transport`'s backoff), but frames
+  queued during the outage are dropped, not buffered.
+- **`queue_name` typos are silent-ish.** A mismatch between sender and
+  receiver names does not error at either `NewTransportQueue` call — it
+  shows up only as a growing drop counter / rate-limited WARN on the
+  receiver. See the diagnosis procedure linked above.
+- **One handler per name, per process.** Cannot fan out the same
+  `queue_name` to two different local consumers on the receiving node —
+  register two differently-named queues on the sender side instead.
+
+---
+
 ## Configuration
 
 `ExecutorSourceRef.queue` selects the backend and its parameters.
@@ -192,11 +274,13 @@ with the default buffer.
 ```go
 // pkg/executor/queue/config.go
 type QueueConfig struct {
-    Type   QueueType `yaml:"type"`             // memory | bbolt | redis
+    Type   QueueType `yaml:"type"`             // memory | bbolt | redis | transport
     Path   string    `yaml:"path,omitempty"`   // bbolt: .db file path
     Bucket string    `yaml:"bucket,omitempty"` // bbolt: bucket name (Required — caller must set explicitly; core has no default, Phase 5)
     URL    string    `yaml:"url,omitempty"`    // redis: redis://[user:pass@]host:port[/db]
     Key    string    `yaml:"key,omitempty"`    // redis: list key (Required — caller must set explicitly; core has no default, Phase 5)
+    Peer   string    `yaml:"peer,omitempty"`   // transport: remote node host (Required unless mode=recv)
+    Mode   string    `yaml:"mode,omitempty"`   // transport: send | recv | both (default: both)
 }
 ```
 
@@ -228,6 +312,18 @@ executors:
           type: redis
           url: redis://redis.svc:6379
           key: arx-core:queue:cf-stream
+
+  # Transport — Distributed NCS, forwards to a peer over pkg/transport.
+  # Requires transport.enabled: true at the top level (see
+  # pkg/transport/README.md). This is the SEND side; the receiving
+  # node configures the same name with mode: recv (no peer needed).
+  - name: cf-block
+    sources:
+      - name: edge-raw
+        queue:
+          type: transport
+          peer: node-b.internal:4097
+          mode: send
 ```
 
 The configuration is consumed by the NCS in `pkg/runtime/`, which
@@ -309,6 +405,37 @@ horizontal scale.
 - Adding Redis would be the first external dependency in an
   otherwise self-contained deployment.
 
+### Rule 4 — Use `transport` for cross-node Distributed NCS
+
+`transport` is the only backend whose two ends are **independent
+`arx-core` processes on different nodes**, connected over
+`arx-core/pkg/transport`'s QUIC mesh rather than shared storage. It answers
+a different question than Rules 1–3 (which all assume the sink and its
+consumer live in the same infrastructure, sharing a disk, a Redis instance,
+or a process): "how does node A's pipeline hand events to node B's
+detector/executor?"
+
+**Use `transport` for:**
+
+- A collector node forwarding raw log lines to a separate detector node.
+- Multiple edge nodes forwarding scored `ThreatEvent`s to one node that
+  owns executor credentials (Cloudflare/MikroTik/nginx).
+- Any topology where `pkg/transport` is already enabled for node-to-node
+  telemetry and you want to reuse that mesh instead of standing up Redis
+  or a shared filesystem between the two nodes.
+
+**Skip `transport` when:**
+
+- The sink and its consumer are on the same node — use `memory`/`bbolt`
+  instead, there is no network to cross.
+- Multiple `arx-core` replicas on the same cluster need to share a queue
+  — that is `redis`'s job (fan-out to any reader), not `transport`'s
+  (point-to-point, one registered handler per name).
+- `pkg/transport` is not otherwise part of your deployment — standing it
+  up (identity, TOFU, fingerprint exchange) purely to move one queue's
+  events is more operational overhead than a Redis instance for that
+  narrow use case.
+
 ### Decision matrix
 
 | Scenario | Backend |
@@ -316,6 +443,7 @@ horizontal scale.
 | Local dev / tests | `memory` |
 | Single-replica prod, no crash recovery | `memory` |
 | Single-replica prod, must survive restart | `bbolt` |
+| Distributed NCS: sink on node A, consumer on node B | `transport` |
 | Multi-replica prod, k8s, shared state | `redis` |
 | Cross-host / cross-DC pipelines | `redis` |
 | Air-gapped prod, no external services | `bbolt` |
@@ -355,10 +483,13 @@ natural deployment location.
 
 ## Operational notes
 
-- **Backpressure.** All three backends surface `ErrQueueFull` from
+- **Backpressure.** All four backends surface `ErrQueueFull` from
   `Push`. Sinks that care drop or block per their own policy. If
   you see a growing `Dropped` counter, increase buffer size
-  (memory), provision more disk (bbolt), or scale Redis (redis).
+  (memory), provision more disk (bbolt), scale Redis (redis), or
+  check peer connectivity (transport — see
+  `pkg/transport/OPERATIONS.md` §4 for `queue_name` mismatch
+  diagnosis specifically).
 - **Graceful shutdown.** `Close` is idempotent on every backend.
   The pipeline's shutdown sequence cancels the application context
   first, waits for `Pop` callers to return, and only then calls
@@ -378,6 +509,11 @@ natural deployment location.
 - **Redis observability.** `LLEN arx-core:queue:<name>` reports
   the current depth; `LRANGE … 0 9` peeks at the ten oldest
   events. Standard Redis monitoring applies.
+- **Transport observability.** `Transport.UnknownQueueDrops()` (on the
+  receiving node's `*transport.Transport`) reports per-`queue_name` drop
+  counts for frames that arrived before — or without — a matching
+  `RegisterInboundQueue` call. See `pkg/transport/PROTOCOL.md` §10 and
+  `pkg/transport/OPERATIONS.md` §4.
 
 ---
 
@@ -385,6 +521,13 @@ natural deployment location.
 
 - `pkg/runtime/` — the NCS itself, including the writer-first /
   reader-second startup contract.
+- `pkg/transport/README.md`, `pkg/transport/PROTOCOL.md` §10,
+  `pkg/transport/OPERATIONS.md` §4 — the `transport` backend's underlying
+  mesh: identity, TOFU, handshake, `EventForward` wire format, and
+  `queue_name` routing/diagnosis.
+- `pkg/transportbridge/README.md` — how a running `*transport.Transport`
+  reaches `NewTransportQueue` without this package importing the product
+  bootstrap.
 - `pkg/executor/registry.go` — `RegisterExecutor` / `RegisterSink`,
   the entry points plugins use to wire executors and sinks into
   the runtime.
