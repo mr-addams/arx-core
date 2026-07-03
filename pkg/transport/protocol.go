@@ -208,11 +208,16 @@ func IsControlStream(id uint64) bool {
 
 // CurrentProtocolVersion is the protocol_version value this node emits and
 // accepts. It is exposed as a const (not a build flag, not a var) because
-// the value is part of the on-wire contract: a v0.1.0 node will reject a
-// peer that advertises the same const as a different number. Bumping it
-// is a wire-format change and MUST be reviewed against DECISION D29 (closed
-// v0.1.0 surface, evolution is forward-only).
-const CurrentProtocolVersion uint32 = 1
+// the value is part of the on-wire contract: a node will reject a peer
+// that advertises a different number. Bumping it is a wire-format change
+// and MUST be reviewed against DECISION D29 (closed v0.1.0 surface,
+// evolution is forward-only via new flows, not silent edits).
+//
+// Bumped 1 -> 2 in Flow 004 (EventForward, the Distributed NCS wire
+// primitive). v2 nodes drop v1 frames and vice versa — see
+// DropIfUnknownVersion — which is the expected, logged behavior during a
+// rolling upgrade across a mesh.
+const CurrentProtocolVersion uint32 = 2
 
 // Logger is the minimal logging surface the transport package uses
 // to surface both protocol anomalies (version-mismatch WARN, P3) and
