@@ -229,6 +229,38 @@ type Peer struct {
 	// backoff (delay = backoffInitial * 2^attempts, clamped at
 	// backoffMax). Reset to 0 on every successful dial.
 	attempts int
+
+	// conn is the currently active QUIC connection, or nil when the
+	// Peer is idle/dialing/backing off (Flow 004 B2 / D-2). Set by
+	// peer.run right after a successful dial, cleared when the R3
+	// dispatch loop returns (conn gone — redialing). Read by
+	// Transport.SendToPeer (via sendCh, not conn directly — see
+	// sendCh below) to decide whether a send is even possible.
+	//
+	// conn is separate state from peerState: peerState answers
+	// "what is this peer doing" for observability, conn/sendCh
+	// answer "can I send a frame right now" for SendToPeer. The two
+	// transition together (both set under sendMu in peer.run) but
+	// are read independently — State() takes mu, SendToPeer takes
+	// sendMu — so a caller polling State() never blocks a send and
+	// vice versa.
+	conn *quic.Conn
+
+	// sendCh is the outbound frame queue for the send-half (F1+F2,
+	// D-2). nil whenever conn is nil (the two fields are set/cleared
+	// together). Allocated with capacity sendBufferSize right after
+	// a successful dial; sendLoop (B4) drains it and writes frames
+	// to conn. Transport.SendToPeer (B5) is the only writer.
+	sendCh chan sendJob
+
+	// sendMu guards conn and sendCh. Separate from the peerState
+	// mutex (mu) because send-half reads (SendToPeer snapshotting
+	// sendCh) must never contend with state-machine reads/writes
+	// (State(), setState()) — the two are logically independent
+	// concerns that happen to live on the same struct. peer.run is
+	// the only writer of conn/sendCh; SendToPeer is the only other
+	// reader.
+	sendMu sync.Mutex
 }
 
 // NewPeer constructs a *Peer from a PeerConfig and applies the
@@ -457,11 +489,28 @@ func (p *Peer) run(
 			continue
 		}
 
-		// Successful dial. Reset the attempt counter and
-		// run the dispatch loop. DispatchConn blocks
-		// until the conn closes or ctx is cancelled.
+		// Successful dial. Reset the attempt counter,
+		// stand up the send-half (Flow 004 D-2 / B3), and
+		// run the dispatch loop. DispatchConn blocks until
+		// the conn closes or ctx is cancelled.
 		p.attempts = 0
 		p.setState(peerStateConnected)
+
+		// Publish conn/sendCh together, under sendMu, BEFORE
+		// starting sendLoop and running DispatchConn.
+		// SendToPeer snapshots sendCh under the same mutex —
+		// publishing both fields atomically (one critical
+		// section) means SendToPeer never observes a
+		// half-set state (non-nil conn, nil sendCh or vice
+		// versa).
+		p.sendMu.Lock()
+		p.conn = conn
+		p.sendCh = make(chan sendJob, sendBufferSize)
+		sendCh := p.sendCh
+		p.sendMu.Unlock()
+
+		go p.sendLoop(ctx, conn, sendCh, dbg)
+
 		dbg.Debugf("peer.run: connected to %s; running dispatch loop", p.cfg.Host)
 		_ = DispatchConn(ctx, conn, telem, ctrl, dbg)
 		// Defensive close: DispatchConn should have
@@ -471,12 +520,96 @@ func (p *Peer) run(
 		// quic-go no-op, not an error.
 		_ = conn.CloseWithError(0, "peer.run: re-dialing")
 
+		// Tear down the send-half now that the conn is
+		// gone. Closing sendCh makes sendLoop's range loop
+		// drain any still-queued jobs (delivering
+		// ErrPeerUnavailable to each — see sendLoop) and
+		// return on its own; we do not join it here because
+		// the drain-and-return is bounded (sendCh has a
+		// fixed capacity, no new writer can appear after we
+		// clear p.sendCh below under the same lock) and
+		// joining would add a synchronisation point with no
+		// correctness benefit.
+		p.sendMu.Lock()
+		close(p.sendCh)
+		p.conn = nil
+		p.sendCh = nil
+		p.sendMu.Unlock()
+
 		// After dispatch returns, loop back. If ctx is
 		// done, the top-of-loop check on the next
 		// iteration exits. If ctx is live, we redial
 		// immediately — dispatch return is the "peer
 		// went away" condition, not a failure.
 		p.attempts = 0
+	}
+}
+
+// sendLoop is the send-half worker goroutine for one connected Peer
+// (Flow 004 D-2 / B4). It drains sendCh, opening a fresh QUIC
+// unidirectional stream per job (EventForward frames are small and
+// independent — one stream per frame keeps the framing simple and
+// matches the telemetry stream's fire-and-forget semantics, D27 §2).
+//
+// Once a real QUIC error occurs (stream open or write failure), the
+// underlying conn is presumed broken: further jobs are drained with
+// ErrPeerUnavailable instead of attempting a real send, so a caller
+// blocked in SendToPeer never waits out the full ctx deadline just to
+// learn what peer.run already knows (the conn is dead and about to be
+// redialed). The single `for job := range sendCh` loop is also the
+// exit mechanism: when peer.run closes sendCh after DispatchConn
+// returns, the range drains any remaining buffered jobs (delivering
+// ErrPeerUnavailable to each, since conn's fate is already sealed at
+// that point) and then returns — no separate "on close" branch is
+// needed, that is exactly what Go's closed-channel range semantics do.
+//
+// ackCh is always buffered (capacity 1, see sendJob), so every send to
+// job.ackCh below is non-blocking regardless of whether SendToPeer's
+// caller is still listening.
+func (p *Peer) sendLoop(ctx context.Context, conn *quic.Conn, sendCh chan sendJob, dbg peerDebugLogger) {
+	broken := false
+	for job := range sendCh {
+		if broken {
+			job.ackCh <- ErrPeerUnavailable
+			continue
+		}
+
+		stream, err := conn.OpenUniStreamSync(ctx)
+		if err != nil {
+			dbg.Debugf("peer.sendLoop: open uni-stream to %s failed: %v", p.cfg.Host, err)
+			job.ackCh <- fmt.Errorf("sendLoop: open uni-stream: %w", err)
+			broken = true
+			continue
+		}
+
+		enc, err := EncodeFrame(job.frame)
+		if err != nil {
+			// Not a conn problem — the frame itself failed to
+			// encode (should not happen for a well-formed
+			// *pb.Frame, but EncodeFrame can fail on an
+			// oversized body). Close the now-unused stream and
+			// keep the conn alive for the next job.
+			_ = stream.Close()
+			job.ackCh <- err
+			continue
+		}
+
+		// io.Writer contract: err == nil implies n == len(enc),
+		// so a single Write call is a complete write — no
+		// manual retry loop needed (quic-go's SendStream
+		// implements the standard contract).
+		if _, err := stream.Write(enc); err != nil {
+			dbg.Debugf("peer.sendLoop: write to %s failed: %v", p.cfg.Host, err)
+			job.ackCh <- fmt.Errorf("sendLoop: write frame: %w", err)
+			broken = true
+			continue
+		}
+
+		// Best-effort close: the frame is already on the wire:
+		// a Close error here does not un-send it, so it is not
+		// reported as a job failure.
+		_ = stream.Close()
+		job.ackCh <- nil
 	}
 }
 

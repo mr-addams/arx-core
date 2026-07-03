@@ -85,6 +85,8 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+
+	pb "github.com/mr-addams/arx-core/pkg/transport/proto"
 )
 
 // ========================== Q3 — protocol-level constants ==========================
@@ -207,6 +209,25 @@ type Transport struct {
 	// peer list.
 	peers []PeerConfig
 
+	// roster is the RUNTIME peer roster, keyed by host (Flow 004
+	// F3 finding): RosterFromConfig(t.peers) builds a []*Peer, but
+	// Run previously discarded it as a local variable once the
+	// per-peer goroutines started — leaving no way for SendToPeer
+	// to look up a live *Peer (and its send-channel) by host. Run
+	// populates this map right after building the roster slice,
+	// under rosterMu; SendToPeer reads it the same way. nil until
+	// Run is called (or after Run returns), which SendToPeer
+	// reports as ErrTransportNotRunning rather than a nil-map
+	// lookup silently returning "not found".
+	roster map[string]*Peer
+
+	// rosterMu guards roster. Run is the sole writer (populate on
+	// start, clear on exit); SendToPeer is the reader. RWMutex
+	// because SendToPeer calls are expected to be far more
+	// frequent than the two Run-side writes per Transport
+	// lifetime.
+	rosterMu sync.RWMutex
+
 	// listener is the QUIC listener returned by quic.ListenAddr.
 	// nil until Listen (Q3) is called. Declared here as a typed
 	// field — not as a `any` or as a function-local — so future
@@ -276,6 +297,61 @@ type Transport struct {
 	// caller is newTestTransportWithChallengeSigner in quic_test.go.
 	challengeSigner *Identity
 }
+
+// Sentinel errors for the Flow 004 send-half (SendToPeer / sendLoop).
+// Declared as package-level vars (not ad hoc fmt.Errorf strings) so a
+// caller can errors.Is-match the specific failure mode — e.g. a
+// TransportQueue distinguishing "peer offline, keep counting drops"
+// (ErrPeerUnavailable / ErrPeerBufferFull) from "wire-up bug, this
+// should never happen in production" (ErrUnknownPeer / ErrTransportNotRunning).
+var (
+	// ErrTransportNotRunning is returned by SendToPeer when called
+	// before Run has populated the roster, or after Run has
+	// returned (roster cleared). Distinct from ErrUnknownPeer: this
+	// is a caller-side lifecycle bug (calling SendToPeer on a
+	// Transport that was never started, or one that already shut
+	// down), not a missing peer entry.
+	ErrTransportNotRunning = errors.New("transport: SendToPeer: transport is not running")
+
+	// ErrUnknownPeer is returned by SendToPeer when peerHost does
+	// not match any entry in the configured peer roster (Config.Peers).
+	ErrUnknownPeer = errors.New("transport: SendToPeer: unknown peer host")
+
+	// ErrPeerUnavailable is returned by SendToPeer when the peer is
+	// known but not currently connected (idle or in backoff — no
+	// live sendCh). Also returned to any sendJob still queued when
+	// its peer's connection drops mid-flight (peer.run closes
+	// sendCh on redial). This is the normal "peer is down right
+	// now" condition, not a wire-up bug.
+	ErrPeerUnavailable = errors.New("transport: SendToPeer: peer is not connected")
+
+	// ErrPeerBufferFull is returned by SendToPeer when the peer is
+	// connected but its per-peer send buffer (sendBufferSize) is
+	// saturated — the sendLoop goroutine is not draining fast
+	// enough (or the QUIC connection itself is backpressured).
+	// Parity with queue.ErrQueueFull: the caller (typically
+	// TransportQueue) counts this as a drop rather than blocking.
+	ErrPeerBufferFull = errors.New("transport: SendToPeer: peer send buffer is full")
+)
+
+// sendJob is one outbound frame queued on a Peer's sendCh, plus the
+// channel sendLoop uses to report the outcome back to the caller of
+// SendToPeer. ackCh is always buffered (capacity 1) so sendLoop's send
+// never blocks even if SendToPeer's caller has already given up on ctx
+// cancellation and stopped reading.
+type sendJob struct {
+	frame *pb.Frame
+	ackCh chan error
+}
+
+// sendBufferSize is the per-peer outbound send buffer depth (D-2). It
+// is deliberately smaller than a TransportQueue's DefaultBufferSize
+// (1000) — the queue-side buffer is the primary shock absorber for a
+// burst of Push calls; sendBufferSize is a second, tighter buffer
+// specifically for frames already accepted by a Peer's sendLoop but not
+// yet written to the wire. Not configurable in v0 (Karpathy #2:
+// simplicity first, no premature per-deployment tuning knob).
+const sendBufferSize = 100
 
 // New constructs a Transport from cfg.
 //
@@ -687,6 +763,26 @@ func (t *Transport) Run(ctx context.Context) error {
 		p.dialer = dialWrapper
 	}
 
+	// Populate the RUNTIME roster map (Flow 004 B1 / F3 finding)
+	// so SendToPeer has something to look up. This must happen
+	// BEFORE the peer.run goroutines start below: SendToPeer could
+	// otherwise race a lookup against a peer that has already
+	// begun dialing but is not yet in the map. Cleared on Run exit
+	// (deferred) so a SendToPeer call after shutdown gets
+	// ErrTransportNotRunning instead of stale *Peer entries whose
+	// goroutines have already returned.
+	t.rosterMu.Lock()
+	t.roster = make(map[string]*Peer, len(roster))
+	for _, p := range roster {
+		t.roster[p.Host()] = p
+	}
+	t.rosterMu.Unlock()
+	defer func() {
+		t.rosterMu.Lock()
+		t.roster = nil
+		t.rosterMu.Unlock()
+	}()
+
 	// Start the Q3 accept loop in a goroutine. The
 	// accept loop blocks until the listener is closed
 	// or ctx is cancelled; on either signal it returns.
@@ -723,6 +819,71 @@ func (t *Transport) Run(ctx context.Context) error {
 	// ceremony.
 	<-ctx.Done()
 	return nil
+}
+
+// SendToPeer sends frame to the peer identified by peerHost over that
+// peer's established connection (Flow 004 D-2, B5). It is the public
+// entry point for the send-half: the only way an application-level
+// caller (e.g. a TransportQueue, Group E) gets a frame onto the wire.
+//
+// peerHost must match a Host entry in Config.Peers exactly — SendToPeer
+// does not dial on demand; it only sends over a connection peer.run
+// already established (or is currently trying to (re)establish). This
+// mirrors D25: v0 does not support ad hoc unconfigured sends.
+//
+// Failure modes, in the order they are checked:
+//
+//   - Transport never started (Run not called yet, or already
+//     returned): ErrTransportNotRunning.
+//   - peerHost is not in the configured roster: ErrUnknownPeer.
+//   - The peer is known but not currently connected (idle or backing
+//     off — peer.run has not published a sendCh yet, or cleared it
+//     after a disconnect): ErrPeerUnavailable.
+//   - The peer is connected but its per-peer send buffer
+//     (sendBufferSize) is saturated: ErrPeerBufferFull.
+//   - ctx is cancelled while waiting for sendLoop's outcome:
+//     ctx.Err().
+//
+// A nil error means sendLoop successfully wrote the frame to the wire
+// (not that the peer processed it — EventForward, like the rest of
+// the telemetry surface, is fire-and-forget at the transport level;
+// D27 §2).
+func (t *Transport) SendToPeer(ctx context.Context, peerHost string, frame *pb.Frame) error {
+	t.rosterMu.RLock()
+	roster := t.roster
+	t.rosterMu.RUnlock()
+	if roster == nil {
+		return ErrTransportNotRunning
+	}
+	p, ok := roster[peerHost]
+	if !ok {
+		return ErrUnknownPeer
+	}
+
+	// Snapshot sendCh under the Peer's own mutex — peer.run is the
+	// only writer, and it publishes conn+sendCh together (see
+	// peer.run's send-half wiring in peer.go), so a non-nil sendCh
+	// here implies a live conn.
+	p.sendMu.Lock()
+	sendCh := p.sendCh
+	p.sendMu.Unlock()
+	if sendCh == nil {
+		return ErrPeerUnavailable
+	}
+
+	job := sendJob{frame: frame, ackCh: make(chan error, 1)}
+	select {
+	case sendCh <- job:
+	default:
+		return ErrPeerBufferFull
+	}
+
+	select {
+	case err := <-job.ackCh:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // acceptLoop is the per-Run accept-loop wrapper. It is

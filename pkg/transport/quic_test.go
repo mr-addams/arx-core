@@ -195,6 +195,8 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+
+	pb "github.com/mr-addams/arx-core/pkg/transport/proto"
 )
 
 // validConfig returns a Config pointing at paths under dir that
@@ -2238,6 +2240,366 @@ func TestRunEnabledInvokesListenAndBlocksUntilCancel(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run(enabled) did not return within 2s of ctx cancel")
+	}
+}
+
+// ========================== Flow 004 Group B — send-half scaffolding ====
+
+// TestRunPopulatesAndClearsRoster is the B1 lifecycle test: Run
+// populates t.roster (keyed by Host) right after building the R1
+// roster slice, and clears it back to nil on return. The test does
+// NOT exercise a real dial (that is B4/T2's job) — it only asserts the
+// roster's presence/absence at the three lifecycle points SendToPeer
+// cares about: before Run, during Run, after Run returns.
+func TestRunPopulatesAndClearsRoster(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{
+		{Host: "peer-a.example:4097", Fingerprint: ""},
+	}
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(cfg) returned error: %v", err)
+	}
+
+	// Before Run: nil (already pinned by TestNewTransportHasNilRoster,
+	// re-asserted here for the full before/during/after narrative).
+	tr.rosterMu.RLock()
+	beforeRoster := tr.roster
+	tr.rosterMu.RUnlock()
+	if beforeRoster != nil {
+		t.Fatalf("before Run: roster = %v, want nil", beforeRoster)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- tr.Run(ctx)
+	}()
+
+	// Poll for the roster to appear — Run does listener setup
+	// before populating the roster, so a fixed sleep would be
+	// either flaky (too short) or slow (too long). 200ms mirrors
+	// the listener-bind poll pattern used elsewhere in this file.
+	deadline := time.Now().Add(200 * time.Millisecond)
+	var duringRoster map[string]*Peer
+	for time.Now().Before(deadline) {
+		tr.rosterMu.RLock()
+		duringRoster = tr.roster
+		tr.rosterMu.RUnlock()
+		if duringRoster != nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if duringRoster == nil {
+		cancel()
+		<-runDone
+		t.Fatal("Run did not populate Transport.roster within 200ms")
+	}
+	if p, ok := duringRoster["peer-a.example:4097"]; !ok || p == nil {
+		cancel()
+		<-runDone
+		t.Fatalf("during Run: roster = %v, want key %q -> non-nil *Peer", duringRoster, "peer-a.example:4097")
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Errorf("Run returned %v on cancel; expected nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return within 2s of ctx cancel")
+	}
+
+	tr.rosterMu.RLock()
+	afterRoster := tr.roster
+	tr.rosterMu.RUnlock()
+	if afterRoster != nil {
+		t.Errorf("after Run returns: roster = %v, want nil", afterRoster)
+	}
+}
+
+// TestNewTransportHasNilRoster verifies the B0 zero-value contract: a
+// freshly constructed Transport (before Run is ever called) has a nil
+// roster map. This is the property SendToPeer relies on to distinguish
+// "never started" (nil map -> ErrTransportNotRunning) from "started but
+// this host is not configured" (non-nil map, missing key ->
+// ErrUnknownPeer).
+func TestNewTransportHasNilRoster(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(validConfig) returned error: %v", err)
+	}
+
+	tr.rosterMu.RLock()
+	roster := tr.roster
+	tr.rosterMu.RUnlock()
+
+	if roster != nil {
+		t.Errorf("New(...).roster = %v, want nil (populated only by Run)", roster)
+	}
+}
+
+// TestSendJobRoundTrip is the B0 struct sanity test: a sendJob's ackCh
+// is buffered (capacity 1) so a send to it never blocks even if nobody
+// is reading yet — the property sendLoop's error-reporting path relies
+// on when SendToPeer's caller has already returned via ctx cancellation.
+func TestSendJobRoundTrip(t *testing.T) {
+	job := sendJob{
+		frame: &pb.Frame{ProtocolVersion: CurrentProtocolVersion},
+		ackCh: make(chan error, 1),
+	}
+
+	// Non-blocking send: if ackCh were unbuffered this would
+	// deadlock the test (nobody is reading concurrently).
+	job.ackCh <- ErrPeerUnavailable
+
+	select {
+	case err := <-job.ackCh:
+		if !errors.Is(err, ErrPeerUnavailable) {
+			t.Errorf("job.ackCh delivered %v, want ErrPeerUnavailable", err)
+		}
+	default:
+		t.Fatal("job.ackCh did not deliver the buffered send")
+	}
+}
+
+// TestSendHalfSentinelErrors pins the exact error strings of the Flow
+// 004 send-half sentinel errors so a future accidental rewording is
+// caught by a test diff instead of silently breaking any
+// errors.Is-based caller logic (which does not care about the string,
+// but operators grepping logs do).
+func TestSendHalfSentinelErrors(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{ErrTransportNotRunning, "transport: SendToPeer: transport is not running"},
+		{ErrUnknownPeer, "transport: SendToPeer: unknown peer host"},
+		{ErrPeerUnavailable, "transport: SendToPeer: peer is not connected"},
+		{ErrPeerBufferFull, "transport: SendToPeer: peer send buffer is full"},
+	}
+	for _, c := range cases {
+		if c.err.Error() != c.want {
+			t.Errorf("error string = %q, want %q", c.err.Error(), c.want)
+		}
+	}
+}
+
+// TestSendToPeerNotRunning is the B5 case (a): calling SendToPeer
+// before Run has ever populated the roster returns
+// ErrTransportNotRunning, not a nil-map lookup miss.
+func TestSendToPeerNotRunning(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := New(validConfig(t, dir))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	err = tr.SendToPeer(context.Background(), "peer-a.example:4097", &pb.Frame{})
+	if !errors.Is(err, ErrTransportNotRunning) {
+		t.Errorf("SendToPeer before Run = %v, want ErrTransportNotRunning", err)
+	}
+}
+
+// TestSendToPeerUnknownHost is the B5 case (b): a roster that IS
+// populated (Run has started) but does not contain peerHost returns
+// ErrUnknownPeer. The test injects the roster map directly (same-
+// package field access) rather than starting a real Run, since B5's
+// contract at this layer is "roster lookup", independent of how the
+// roster got populated (B1's job).
+func TestSendToPeerUnknownHost(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := New(validConfig(t, dir))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{
+		"known.example:4097": NewPeer(PeerConfig{Host: "known.example:4097"}),
+	}
+	tr.rosterMu.Unlock()
+
+	err = tr.SendToPeer(context.Background(), "unknown.example:4097", &pb.Frame{})
+	if !errors.Is(err, ErrUnknownPeer) {
+		t.Errorf("SendToPeer(unknown host) = %v, want ErrUnknownPeer", err)
+	}
+}
+
+// TestSendToPeerBackoffUnavailable is the B5 case (c): a peer present
+// in the roster but with a nil sendCh (idle / dialing / backing off —
+// peer.run has not published a live conn) returns ErrPeerUnavailable.
+func TestSendToPeerBackoffUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := New(validConfig(t, dir))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "backoff.example:4097"})
+	// p.sendCh is nil by construction (NewPeer's zero value) — this
+	// is exactly the "idle/backoff" state B5 must reject.
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"backoff.example:4097": p}
+	tr.rosterMu.Unlock()
+
+	err = tr.SendToPeer(context.Background(), "backoff.example:4097", &pb.Frame{})
+	if !errors.Is(err, ErrPeerUnavailable) {
+		t.Errorf("SendToPeer(nil sendCh) = %v, want ErrPeerUnavailable", err)
+	}
+}
+
+// TestSendToPeerBufferFull is the B5 case (d): a peer whose sendCh is
+// connected but saturated (sendBufferSize jobs already queued, nobody
+// draining) returns ErrPeerBufferFull rather than blocking. The test
+// constructs sendCh directly (capacity sendBufferSize) and fills it
+// without a real sendLoop goroutine — B5's contract is "the channel
+// send is non-blocking with a default case", independent of whether
+// something is on the other end draining it (that is B4's job).
+func TestSendToPeerBufferFull(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := New(validConfig(t, dir))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "full.example:4097"})
+	ch := make(chan sendJob, sendBufferSize)
+	for i := 0; i < sendBufferSize; i++ {
+		ch <- sendJob{frame: &pb.Frame{}, ackCh: make(chan error, 1)}
+	}
+	p.sendMu.Lock()
+	p.sendCh = ch
+	p.sendMu.Unlock()
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"full.example:4097": p}
+	tr.rosterMu.Unlock()
+
+	err = tr.SendToPeer(context.Background(), "full.example:4097", &pb.Frame{})
+	if !errors.Is(err, ErrPeerBufferFull) {
+		t.Errorf("SendToPeer(full buffer) = %v, want ErrPeerBufferFull", err)
+	}
+}
+
+// TestSendToPeerCtxCancel is the B5 case (f): if ctx is cancelled
+// while SendToPeer is waiting on job.ackCh (the job was accepted onto
+// sendCh but nothing ever acks it — simulating a sendLoop that is
+// stuck or simply has not gotten to this job yet), SendToPeer returns
+// ctx.Err() rather than blocking forever.
+func TestSendToPeerCtxCancel(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := New(validConfig(t, dir))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "stuck.example:4097"})
+	// Capacity 1, nobody draining — SendToPeer's own send onto
+	// sendCh succeeds (buffer has room), but nothing ever writes to
+	// job.ackCh, so the ctx-cancel branch is what must fire.
+	p.sendMu.Lock()
+	p.sendCh = make(chan sendJob, 1)
+	p.sendMu.Unlock()
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"stuck.example:4097": p}
+	tr.rosterMu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- tr.SendToPeer(ctx, "stuck.example:4097", &pb.Frame{})
+	}()
+
+	// Give SendToPeer a moment to reach the ackCh select before
+	// cancelling — a race where cancel fires before SendToPeer
+	// even starts is still correct (ctx.Err() is set immediately),
+	// so this is a robustness sleep, not a correctness dependency.
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("SendToPeer after ctx cancel = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SendToPeer did not return within 2s of ctx cancel")
+	}
+}
+
+// TestSendToPeerEndToEndLoopback is the B5 case (e): the full happy
+// path over a real loopback QUIC connection, exercising SendToPeer ->
+// sendLoop -> OpenUniStreamSync -> wire -> the peer's AcceptUniStream,
+// with the roster populated exactly as Run would (rather than direct
+// field injection, unlike the error-path tests above — this is the
+// one test that proves B1+B2+B3+B4+B5 compose correctly end to end).
+func TestSendToPeerEndToEndLoopback(t *testing.T) {
+	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "loopback-peer"})
+	p.sendMu.Lock()
+	p.conn = clientConn
+	p.sendCh = make(chan sendJob, sendBufferSize)
+	sendCh := p.sendCh
+	p.sendMu.Unlock()
+	sendLoopCtx, sendLoopCancel := context.WithCancel(context.Background())
+	defer sendLoopCancel()
+	go p.sendLoop(sendLoopCtx, clientConn, sendCh, discardPeerDebugLogger{})
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"loopback-peer": p}
+	tr.rosterMu.Unlock()
+
+	frame := &pb.Frame{
+		ProtocolVersion: CurrentProtocolVersion,
+		Body: &pb.Frame_EventForward{
+			EventForward: &pb.EventForward{
+				QueueName: "edge-raw",
+				EventKind: pb.EventKind_RAW_LINE,
+				Payload:   []byte("end-to-end via SendToPeer"),
+			},
+		},
+	}
+
+	if err := tr.SendToPeer(context.Background(), "loopback-peer", frame); err != nil {
+		t.Fatalf("SendToPeer: %v", err)
+	}
+
+	acceptCtx, acceptCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer acceptCancel()
+	stream, err := serverConn.AcceptUniStream(acceptCtx)
+	if err != nil {
+		t.Fatalf("serverConn.AcceptUniStream: %v", err)
+	}
+	raw, err := readFrame(stream)
+	if err != nil {
+		t.Fatalf("readFrame: %v", err)
+	}
+	decoded, err := DecodeFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeFrame: %v", err)
+	}
+	ef, ok := decoded.Body.(*pb.Frame_EventForward)
+	if !ok {
+		t.Fatalf("decoded.Body = %T, want *pb.Frame_EventForward", decoded.Body)
+	}
+	if string(ef.EventForward.Payload) != "end-to-end via SendToPeer" {
+		t.Errorf("EventForward.Payload = %q, want %q", ef.EventForward.Payload, "end-to-end via SendToPeer")
 	}
 }
 

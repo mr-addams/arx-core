@@ -62,7 +62,9 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -184,6 +186,51 @@ func TestNewPeerBackoffDefaults(t *testing.T) {
 	}
 	if p.dialer != nil {
 		t.Errorf("dialer should be nil after NewPeer; got %v", p.dialer)
+	}
+}
+
+// TestNewPeerSendHalfIdleState is the Flow 004 B2 zero-value contract:
+// a freshly constructed Peer has both conn and sendCh nil (the "idle,
+// nothing to send to" state SendToPeer checks for). The two fields are
+// asserted together because B3/B4 always set/clear them as a pair —
+// a Peer with one nil and the other non-nil would be an invariant
+// violation this test would not catch on its own, so the pair-check is
+// deliberate.
+func TestNewPeerSendHalfIdleState(t *testing.T) {
+	p := NewPeer(PeerConfig{Host: "x", Fingerprint: "y"})
+
+	p.sendMu.Lock()
+	conn, sendCh := p.conn, p.sendCh
+	p.sendMu.Unlock()
+
+	if conn != nil {
+		t.Errorf("NewPeer(...).conn = %v, want nil", conn)
+	}
+	if sendCh != nil {
+		t.Errorf("NewPeer(...).sendCh = %v, want nil", sendCh)
+	}
+}
+
+// TestPeerSendHalfFieldsUnderMutex is a direct read/write-under-sendMu
+// sanity check: setting conn/sendCh under sendMu and reading them back
+// under sendMu round-trips correctly. This is the Go test-injection
+// pattern the file-level comment documents (peer_test.go is in package
+// transport, so unexported field assignment is the standard way to
+// set up B3/B4's preconditions without a real QUIC dial).
+func TestPeerSendHalfFieldsUnderMutex(t *testing.T) {
+	p := NewPeer(PeerConfig{Host: "x"})
+	ch := make(chan sendJob, sendBufferSize)
+
+	p.sendMu.Lock()
+	p.sendCh = ch
+	p.sendMu.Unlock()
+
+	p.sendMu.Lock()
+	got := p.sendCh
+	p.sendMu.Unlock()
+
+	if got != ch {
+		t.Errorf("sendCh read back = %v, want the channel set above (%v)", got, ch)
 	}
 }
 
@@ -382,6 +429,375 @@ func TestPeerRunNilDialerErrors(t *testing.T) {
 	err := p.run(context.Background(), nil, nil, nil)
 	if err == nil {
 		t.Fatal("peer.run with nil dialer returned nil; expected a wire-up error")
+	}
+}
+
+// ========================== Flow 004 Group B tests ==========================
+//
+// B3/B4 need a REAL *quic.Conn pair — sendLoop calls concrete
+// *quic.Conn methods (OpenUniStreamSync), not an interface, so a
+// bytes.Buffer-style unit test (as R3's DispatchStream tests use) is
+// not possible here. setupSendHalfLoopback stands up a genuine
+// loopback QUIC connection by replicating Transport.Listen's TLS/accept
+// wiring directly (rather than calling Listen itself), because Listen
+// hands each accepted conn to handleAcceptedConn — which Group C has
+// not yet wired to expose the raw conn to a test. Accepting directly
+// off the *quic.Listener gives the test the server-side *quic.Conn it
+// needs to read the uni-streams sendLoop writes.
+
+// setupSendHalfLoopback stands up one real client/server QUIC
+// connection pair for Group B tests. client is the *quic.Conn returned
+// by Dial (what peer.run would hand to sendLoop in production); server
+// is the raw accepted *quic.Conn (what a Group C router will consume
+// once wired). cleanup tears down both conns and the listener.
+func setupSendHalfLoopback(t *testing.T) (client *quic.Conn, server *quic.Conn, cleanup func()) {
+	t.Helper()
+
+	serverDir := t.TempDir()
+	clientDir := t.TempDir()
+
+	serverCfg := validConfig(t, serverDir)
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+	clientCfg := validConfig(t, clientDir)
+	clientTr, err := New(clientCfg)
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	// Mirrors Transport.Listen's TLS/GetConfigForClient wiring
+	// exactly (quic.go ~line 1672-1690) so the handshake behaves
+	// identically to production — the only difference is this test
+	// calls listener.Accept itself instead of routing through
+	// Listen's internal loop + handleAcceptedConn, so it can hold
+	// onto the server-side *quic.Conn.
+	tlsConf := serverTr.buildTLSConfig("")
+	tlsConf.GetConfigForClient = func(info *tls.ClientHelloInfo) (*tls.Config, error) {
+		host := ""
+		if info.Conn != nil {
+			host = info.Conn.RemoteAddr().String()
+		}
+		return serverTr.buildTLSConfig(host), nil
+	}
+	listener, err := quic.ListenAddr(serverCfg.Listen, tlsConf, serverTr.buildQUICConfig())
+	if err != nil {
+		t.Fatalf("quic.ListenAddr: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// Accept + the SERVER side of the mutual signed-challenge
+	// handshake must run concurrently with the client's Dial call
+	// below — Dial blocks inside its own (client-role)
+	// runMutualChallenge until the server side responds, exactly
+	// as production's Listen -> handleAcceptedConn does. Bypassing
+	// Listen (to get our hands on the raw server *quic.Conn) means
+	// this test must replicate that one call itself, or Dial hangs
+	// forever waiting for a server that never showed up to the
+	// challenge exchange.
+	type serverResult struct {
+		conn *quic.Conn
+		err  error
+	}
+	serverCh := make(chan serverResult, 1)
+	go func() {
+		conn, err := listener.Accept(ctx)
+		if err != nil {
+			serverCh <- serverResult{nil, err}
+			return
+		}
+		if _, err := serverTr.runMutualChallenge(ctx, conn, "server"); err != nil {
+			serverCh <- serverResult{nil, fmt.Errorf("server runMutualChallenge: %w", err)}
+			return
+		}
+		serverCh <- serverResult{conn, nil}
+	}()
+
+	clientConn, err := clientTr.Dial(ctx, PeerConfig{Host: listener.Addr().String()})
+	if err != nil {
+		cancel()
+		t.Fatalf("Dial: %v", err)
+	}
+
+	var serverConn *quic.Conn
+	select {
+	case res := <-serverCh:
+		if res.err != nil {
+			cancel()
+			t.Fatalf("server-side accept/challenge: %v", res.err)
+		}
+		serverConn = res.conn
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("server did not complete accept + challenge within 5s")
+	}
+
+	cleanup = func() {
+		cancel()
+		_ = clientConn.CloseWithError(0, "test cleanup")
+		_ = serverConn.CloseWithError(0, "test cleanup")
+		_ = listener.Close()
+	}
+	return clientConn, serverConn, cleanup
+}
+
+// TestPeerRunConnectedStateHasSendCh is the B3 integration test: once
+// peer.run successfully dials (via a fakeDialer wired to a real
+// loopback conn), conn/sendCh are non-nil while the dispatch loop is
+// running, and both revert to nil once ctx cancellation tears the
+// dispatch loop down. This is peer.run's half of the send-half
+// contract; sendLoop's own frame-handling logic is covered separately
+// below (TestSendLoop*).
+func TestPeerRunConnectedStateHasSendCh(t *testing.T) {
+	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	p := NewPeer(PeerConfig{Host: "loopback-peer"})
+	p.dialer = &oneShotDialer{conn: clientConn}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- p.run(ctx, nil, nil, nil)
+	}()
+
+	// Poll until peer.run has published conn/sendCh — it does so
+	// right after the dial succeeds, before running DispatchConn.
+	deadline := time.Now().Add(2 * time.Second)
+	var gotConn *quic.Conn
+	var gotSendCh chan sendJob
+	for time.Now().Before(deadline) {
+		p.sendMu.Lock()
+		gotConn, gotSendCh = p.conn, p.sendCh
+		p.sendMu.Unlock()
+		if gotConn != nil && gotSendCh != nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if gotConn == nil || gotSendCh == nil {
+		cancel()
+		<-runDone
+		t.Fatalf("peer.run did not publish conn/sendCh within 2s (conn=%v sendCh=%v)", gotConn, gotSendCh)
+	}
+
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("peer.run did not return within 2s of ctx cancel")
+	}
+
+	p.sendMu.Lock()
+	afterConn, afterSendCh := p.conn, p.sendCh
+	p.sendMu.Unlock()
+	if afterConn != nil {
+		t.Errorf("after peer.run returns: conn = %v, want nil", afterConn)
+	}
+	if afterSendCh != nil {
+		t.Errorf("after peer.run returns: sendCh = %v, want nil", afterSendCh)
+	}
+
+	_ = serverConn // accepted but unused in this test — TestSendLoop* reads from it
+}
+
+// oneShotDialer is a B3-test dialer that returns a single pre-built
+// *quic.Conn once, then errors on any further call — enough to drive
+// peer.run through exactly one successful dial without a real second
+// redial attempt racing the test's assertions.
+type oneShotDialer struct {
+	conn *quic.Conn
+	used atomic.Bool
+}
+
+func (d *oneShotDialer) Dial(ctx context.Context, peer PeerConfig) (*quic.Conn, error) {
+	if d.used.CompareAndSwap(false, true) {
+		return d.conn, nil
+	}
+	// Block until ctx is cancelled instead of busy-erroring — a
+	// real redial after the test's assertions have already run
+	// would otherwise spin peer.run's backoff loop pointlessly
+	// fast (dial "succeeds" with a used-up nil, or errors
+	// instantly) right as the test is tearing down.
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestSendLoopDeliversFrame is the B4 happy-path test: a job pushed
+// onto sendCh is written to the wire as a real EventForward frame, and
+// the server side (a bare AcceptUniStream + DecodeFrame read, no
+// router — Group C is not wired yet) receives byte-identical content.
+// ackCh receives nil (success).
+func TestSendLoopDeliversFrame(t *testing.T) {
+	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	p := NewPeer(PeerConfig{Host: "loopback-peer"})
+	sendCh := make(chan sendJob, sendBufferSize)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go p.sendLoop(ctx, clientConn, sendCh, discardPeerDebugLogger{})
+
+	frame := &pb.Frame{
+		ProtocolVersion: CurrentProtocolVersion,
+		Body: &pb.Frame_EventForward{
+			EventForward: &pb.EventForward{
+				SenderNodeId: "node-A",
+				QueueName:    "edge-raw",
+				EventKind:    pb.EventKind_RAW_LINE,
+				Payload:      []byte("hello from sendLoop"),
+			},
+		},
+	}
+	ackCh := make(chan error, 1)
+	sendCh <- sendJob{frame: frame, ackCh: ackCh}
+
+	select {
+	case err := <-ackCh:
+		if err != nil {
+			t.Fatalf("sendLoop ackCh delivered error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sendLoop did not ack the job within 5s")
+	}
+
+	// Read the frame off the server side directly (no router —
+	// Group C is a later task). AcceptUniStream + readFrame +
+	// DecodeFrame is the same primitive DispatchStream uses
+	// internally.
+	acceptCtx, acceptCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer acceptCancel()
+	stream, err := serverConn.AcceptUniStream(acceptCtx)
+	if err != nil {
+		t.Fatalf("serverConn.AcceptUniStream: %v", err)
+	}
+	raw, err := readFrame(stream)
+	if err != nil {
+		t.Fatalf("readFrame: %v", err)
+	}
+	decoded, err := DecodeFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeFrame: %v", err)
+	}
+	ef, ok := decoded.Body.(*pb.Frame_EventForward)
+	if !ok {
+		t.Fatalf("decoded.Body = %T, want *pb.Frame_EventForward", decoded.Body)
+	}
+	if ef.EventForward.QueueName != "edge-raw" {
+		t.Errorf("EventForward.QueueName = %q, want %q", ef.EventForward.QueueName, "edge-raw")
+	}
+	if string(ef.EventForward.Payload) != "hello from sendLoop" {
+		t.Errorf("EventForward.Payload = %q, want %q", ef.EventForward.Payload, "hello from sendLoop")
+	}
+}
+
+// TestSendLoopQUICErrorReportsAckAndBreaksConn is the B4 failure path:
+// once the conn is closed out from under sendLoop, OpenUniStreamSync
+// fails, the job's ackCh receives a wrapped error, and — per the
+// "broken" latch — a SECOND job queued afterward gets ErrPeerUnavailable
+// without sendLoop attempting another real send.
+func TestSendLoopQUICErrorReportsAckAndBreaksConn(t *testing.T) {
+	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+	_ = serverConn
+
+	p := NewPeer(PeerConfig{Host: "loopback-peer"})
+	sendCh := make(chan sendJob, sendBufferSize)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go p.sendLoop(ctx, clientConn, sendCh, discardPeerDebugLogger{})
+
+	// Kill the conn so the next OpenUniStreamSync fails.
+	_ = clientConn.CloseWithError(0, "test: force conn failure")
+
+	frame := &pb.Frame{ProtocolVersion: CurrentProtocolVersion, Body: &pb.Frame_EventForward{
+		EventForward: &pb.EventForward{QueueName: "q1", Payload: []byte("x")},
+	}}
+
+	ack1 := make(chan error, 1)
+	sendCh <- sendJob{frame: frame, ackCh: ack1}
+	select {
+	case err := <-ack1:
+		if err == nil {
+			t.Fatal("sendLoop ackCh delivered nil error on a closed conn; expected an open-stream error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sendLoop did not ack the first job within 5s")
+	}
+
+	ack2 := make(chan error, 1)
+	sendCh <- sendJob{frame: frame, ackCh: ack2}
+	select {
+	case err := <-ack2:
+		if !errors.Is(err, ErrPeerUnavailable) {
+			t.Errorf("second job ackCh = %v, want ErrPeerUnavailable (conn already marked broken)", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sendLoop did not ack the second job within 5s")
+	}
+}
+
+// TestSendLoopChannelCloseDrainsWithErrPeerUnavailable is the B4
+// "sendCh close (redial)" path: jobs still queued when sendCh is
+// closed (peer.run's cleanup, simulated directly here) are drained
+// with ErrPeerUnavailable, and sendLoop returns (goroutine leak-free —
+// verified by the test waiting on a done channel rather than just
+// trusting the close call).
+func TestSendLoopChannelCloseDrainsWithErrPeerUnavailable(t *testing.T) {
+	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+	_ = serverConn
+
+	p := NewPeer(PeerConfig{Host: "loopback-peer"})
+	sendCh := make(chan sendJob, sendBufferSize)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Kill the conn up front so sendLoop marks itself "broken" on
+	// the first job and drains the rest without attempting real
+	// sends — isolates the close-drain path from network timing.
+	_ = clientConn.CloseWithError(0, "test: force conn failure")
+
+	loopDone := make(chan struct{})
+	go func() {
+		p.sendLoop(ctx, clientConn, sendCh, discardPeerDebugLogger{})
+		close(loopDone)
+	}()
+
+	frame := &pb.Frame{ProtocolVersion: CurrentProtocolVersion, Body: &pb.Frame_EventForward{
+		EventForward: &pb.EventForward{QueueName: "q1", Payload: []byte("x")},
+	}}
+
+	// First job trips the "broken" latch (real open-stream error).
+	primeAck := make(chan error, 1)
+	sendCh <- sendJob{frame: frame, ackCh: primeAck}
+	<-primeAck
+
+	// Queue two more jobs, then close — both must drain with
+	// ErrPeerUnavailable, and sendLoop must return.
+	ack1 := make(chan error, 1)
+	ack2 := make(chan error, 1)
+	sendCh <- sendJob{frame: frame, ackCh: ack1}
+	sendCh <- sendJob{frame: frame, ackCh: ack2}
+	close(sendCh)
+
+	for i, ch := range []chan error{ack1, ack2} {
+		select {
+		case err := <-ch:
+			if !errors.Is(err, ErrPeerUnavailable) {
+				t.Errorf("job %d ackCh = %v, want ErrPeerUnavailable", i, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("job %d was not acked within 5s of sendCh close", i)
+		}
+	}
+
+	select {
+	case <-loopDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sendLoop did not return within 5s of sendCh close (goroutine leak)")
 	}
 }
 
