@@ -7,15 +7,18 @@
 // protocol.go's //go:generate directive) or directly with protoc against this
 // file.
 //
-// Versioning: every Frame carries protocol_version. v0.1.0 frames use
-// protocol_version = 1. A node that receives an unsupported version drops
-// the frame and logs at WARN (D27 §3). The wire format itself is closed for
-// v0.1.0 (D29): adding message types requires a flow and a protocol_version
-// bump, not a silent schema edit.
+// Versioning: every Frame carries protocol_version. v0.1.0 frames used
+// protocol_version = 1; v2 (Flow 004) bumped it to 2 when EventForward was
+// added. A node that receives an unsupported version drops the frame and
+// logs at WARN (D27 §3). The wire format is closed per version (D29):
+// adding message types requires a flow and a protocol_version bump, not a
+// silent schema edit. v2 nodes never emit Alert (superseded by
+// EventForward for the Distributed NCS use case) but retain it in the
+// schema for decode-compatibility with v1 peers during a rolling upgrade.
 //
 // Message types are grouped by their natural stream (D27 §2):
 //   - Telemetry stream (uni, high-frequency, fire-and-forget): Heartbeat,
-//     TelemetryBatch, Alert.
+//     TelemetryBatch, Alert (v1 legacy), EventForward (v2).
 //   - Control stream (bi, request/response, low-frequency, ordered): Ping,
 //     Pong, RuleUpdate, RuleUpdateAck.
 //
@@ -54,6 +57,7 @@ message Frame {
     Pong pong = 21;
     RuleUpdate rule_update = 22;
     RuleUpdateAck rule_update_ack = 23;
+    EventForward event_forward = 30;
   }
 }
 
@@ -283,4 +287,57 @@ enum AckStatus {
   APPLIED_UNSPECIFIED = 0;  // proto3 default; same wire as APPLIED.
   APPLIED = 1;              // Rule was successfully applied.
   REJECTED = 2;             // Rule was rejected; see RuleUpdateAck.reason.
+}
+
+// EventForward carries an opaque NCS-queue payload from a sender's named
+// queue to a receiver's matching queue, over the mesh (protocol_version 2,
+// Flow 004). It is the wire primitive behind "Distributed NCS": the
+// arxsentinel product's Named Channel Switch (in-process pub/sub between
+// pipeline sinks and sources/executors) gets a network-backed queue type
+// by wrapping Push/Pop bytes in this message.
+//
+// Rationale for a dedicated message type over stretching Alert: Alert is
+// threat-shaped (rule_id, severity) — carrying a pre-detection raw log
+// line through it would leave those fields meaningless. EventForward has
+// no threat-specific fields; queue_name and event_kind are the only
+// routing hints, and payload is fully opaque to the transport (the
+// product owns the wire schema on both sides, same invariant as Alert).
+message EventForward {
+  // sender_node_id follows the same convention as Heartbeat. Correlation
+  // aid; the transport does not interpret it (TLS handshake already
+  // verified the peer's identity via TOFU).
+  string sender_node_id = 1;
+
+  // monotonic_clock_ms is the sender's monotonic clock at send time, same
+  // convention as Heartbeat (delta-measurement aid, not wall-clock).
+  uint64 monotonic_clock_ms = 2;
+
+  // queue_name is the NCS queue name on the sender's side. The receiver's
+  // router (Transport.RegisterInboundQueue) dispatches the frame to the
+  // matching queue by this name. The transport does not validate that a
+  // queue by this name exists — an unmatched queue_name is a receiver-side
+  // operator misconfiguration, not a transport error.
+  string queue_name = 3;
+
+  // event_kind is a product-owned dispatch hint distinguishing a
+  // pre-detection raw event forward from a post-detection scored result.
+  // The transport does not interpret it — the receiving source plugin
+  // reads it to decide how to decode payload.
+  EventKind event_kind = 4;
+
+  // payload is the NCS queue's opaque byte payload, unchanged end to end.
+  // The product's Formatter (sender side) and consumer (receiver side) own
+  // the wire schema; the transport never inspects these bytes.
+  bytes payload = 5;
+}
+
+// EventKind distinguishes the two payload shapes EventForward carries in
+// v2. proto3 enums are forward-compatible: an unrecognized value at the
+// receiver is dropped only if the whole message is rejected elsewhere —
+// here it simply falls through as UNSPECIFIED, which the product treats
+// as "decode as raw, best effort".
+enum EventKind {
+  EVENT_KIND_UNSPECIFIED = 0;  // proto3 default; same wire as RAW_LINE.
+  RAW_LINE = 1;                // Pre-detection: raw log line / parsed event.
+  SCORED_EVENT = 2;            // Post-detection: a scored ThreatEvent.
 }

@@ -7,15 +7,18 @@
 // protocol.go's //go:generate directive) or directly with protoc against this
 // file.
 //
-// Versioning: every Frame carries protocol_version. v0.1.0 frames use
-// protocol_version = 1. A node that receives an unsupported version drops
-// the frame and logs at WARN (D27 §3). The wire format itself is closed for
-// v0.1.0 (D29): adding message types requires a flow and a protocol_version
-// bump, not a silent schema edit.
+// Versioning: every Frame carries protocol_version. v0.1.0 frames used
+// protocol_version = 1; v2 (Flow 004) bumped it to 2 when EventForward was
+// added. A node that receives an unsupported version drops the frame and
+// logs at WARN (D27 §3). The wire format is closed per version (D29):
+// adding message types requires a flow and a protocol_version bump, not a
+// silent schema edit. v2 nodes never emit Alert (superseded by
+// EventForward for the Distributed NCS use case) but retain it in the
+// schema for decode-compatibility with v1 peers during a rolling upgrade.
 //
 // Message types are grouped by their natural stream (D27 §2):
 //   - Telemetry stream (uni, high-frequency, fire-and-forget): Heartbeat,
-//     TelemetryBatch, Alert.
+//     TelemetryBatch, Alert (v1 legacy), EventForward (v2).
 //   - Control stream (bi, request/response, low-frequency, ordered): Ping,
 //     Pong, RuleUpdate, RuleUpdateAck.
 //
@@ -202,6 +205,60 @@ func (AckStatus) EnumDescriptor() ([]byte, []int) {
 	return file_transport_proto_rawDescGZIP(), []int{2}
 }
 
+// EventKind distinguishes the two payload shapes EventForward carries in
+// v2. proto3 enums are forward-compatible: an unrecognized value at the
+// receiver is dropped only if the whole message is rejected elsewhere —
+// here it simply falls through as UNSPECIFIED, which the product treats
+// as "decode as raw, best effort".
+type EventKind int32
+
+const (
+	EventKind_EVENT_KIND_UNSPECIFIED EventKind = 0 // proto3 default; same wire as RAW_LINE.
+	EventKind_RAW_LINE               EventKind = 1 // Pre-detection: raw log line / parsed event.
+	EventKind_SCORED_EVENT           EventKind = 2 // Post-detection: a scored ThreatEvent.
+)
+
+// Enum value maps for EventKind.
+var (
+	EventKind_name = map[int32]string{
+		0: "EVENT_KIND_UNSPECIFIED",
+		1: "RAW_LINE",
+		2: "SCORED_EVENT",
+	}
+	EventKind_value = map[string]int32{
+		"EVENT_KIND_UNSPECIFIED": 0,
+		"RAW_LINE":               1,
+		"SCORED_EVENT":           2,
+	}
+)
+
+func (x EventKind) Enum() *EventKind {
+	p := new(EventKind)
+	*p = x
+	return p
+}
+
+func (x EventKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (EventKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_transport_proto_enumTypes[3].Descriptor()
+}
+
+func (EventKind) Type() protoreflect.EnumType {
+	return &file_transport_proto_enumTypes[3]
+}
+
+func (x EventKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use EventKind.Descriptor instead.
+func (EventKind) EnumDescriptor() ([]byte, []int) {
+	return file_transport_proto_rawDescGZIP(), []int{3}
+}
+
 // Frame is the top-level on-wire envelope sent over both telemetry and
 // control streams.
 //
@@ -229,6 +286,7 @@ type Frame struct {
 	//	*Frame_Pong
 	//	*Frame_RuleUpdate
 	//	*Frame_RuleUpdateAck
+	//	*Frame_EventForward
 	Body          isFrame_Body `protobuf_oneof:"body"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -341,6 +399,15 @@ func (x *Frame) GetRuleUpdateAck() *RuleUpdateAck {
 	return nil
 }
 
+func (x *Frame) GetEventForward() *EventForward {
+	if x != nil {
+		if x, ok := x.Body.(*Frame_EventForward); ok {
+			return x.EventForward
+		}
+	}
+	return nil
+}
+
 type isFrame_Body interface {
 	isFrame_Body()
 }
@@ -373,6 +440,10 @@ type Frame_RuleUpdateAck struct {
 	RuleUpdateAck *RuleUpdateAck `protobuf:"bytes,23,opt,name=rule_update_ack,json=ruleUpdateAck,proto3,oneof"`
 }
 
+type Frame_EventForward struct {
+	EventForward *EventForward `protobuf:"bytes,30,opt,name=event_forward,json=eventForward,proto3,oneof"`
+}
+
 func (*Frame_Heartbeat) isFrame_Body() {}
 
 func (*Frame_TelemetryBatch) isFrame_Body() {}
@@ -386,6 +457,8 @@ func (*Frame_Pong) isFrame_Body() {}
 func (*Frame_RuleUpdate) isFrame_Body() {}
 
 func (*Frame_RuleUpdateAck) isFrame_Body() {}
+
+func (*Frame_EventForward) isFrame_Body() {}
 
 // Heartbeat is a periodic liveness beacon sent on a unidirectional telemetry
 // stream.
@@ -1004,11 +1077,117 @@ func (x *RuleUpdateAck) GetReason() string {
 	return ""
 }
 
+// EventForward carries an opaque NCS-queue payload from a sender's named
+// queue to a receiver's matching queue, over the mesh (protocol_version 2,
+// Flow 004). It is the wire primitive behind "Distributed NCS": the
+// arxsentinel product's Named Channel Switch (in-process pub/sub between
+// pipeline sinks and sources/executors) gets a network-backed queue type
+// by wrapping Push/Pop bytes in this message.
+//
+// Rationale for a dedicated message type over stretching Alert: Alert is
+// threat-shaped (rule_id, severity) — carrying a pre-detection raw log
+// line through it would leave those fields meaningless. EventForward has
+// no threat-specific fields; queue_name and event_kind are the only
+// routing hints, and payload is fully opaque to the transport (the
+// product owns the wire schema on both sides, same invariant as Alert).
+type EventForward struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// sender_node_id follows the same convention as Heartbeat. Correlation
+	// aid; the transport does not interpret it (TLS handshake already
+	// verified the peer's identity via TOFU).
+	SenderNodeId string `protobuf:"bytes,1,opt,name=sender_node_id,json=senderNodeId,proto3" json:"sender_node_id,omitempty"`
+	// monotonic_clock_ms is the sender's monotonic clock at send time, same
+	// convention as Heartbeat (delta-measurement aid, not wall-clock).
+	MonotonicClockMs uint64 `protobuf:"varint,2,opt,name=monotonic_clock_ms,json=monotonicClockMs,proto3" json:"monotonic_clock_ms,omitempty"`
+	// queue_name is the NCS queue name on the sender's side. The receiver's
+	// router (Transport.RegisterInboundQueue) dispatches the frame to the
+	// matching queue by this name. The transport does not validate that a
+	// queue by this name exists — an unmatched queue_name is a receiver-side
+	// operator misconfiguration, not a transport error.
+	QueueName string `protobuf:"bytes,3,opt,name=queue_name,json=queueName,proto3" json:"queue_name,omitempty"`
+	// event_kind is a product-owned dispatch hint distinguishing a
+	// pre-detection raw event forward from a post-detection scored result.
+	// The transport does not interpret it — the receiving source plugin
+	// reads it to decide how to decode payload.
+	EventKind EventKind `protobuf:"varint,4,opt,name=event_kind,json=eventKind,proto3,enum=arx.transport.v1.EventKind" json:"event_kind,omitempty"`
+	// payload is the NCS queue's opaque byte payload, unchanged end to end.
+	// The product's Formatter (sender side) and consumer (receiver side) own
+	// the wire schema; the transport never inspects these bytes.
+	Payload       []byte `protobuf:"bytes,5,opt,name=payload,proto3" json:"payload,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EventForward) Reset() {
+	*x = EventForward{}
+	mi := &file_transport_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EventForward) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EventForward) ProtoMessage() {}
+
+func (x *EventForward) ProtoReflect() protoreflect.Message {
+	mi := &file_transport_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EventForward.ProtoReflect.Descriptor instead.
+func (*EventForward) Descriptor() ([]byte, []int) {
+	return file_transport_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *EventForward) GetSenderNodeId() string {
+	if x != nil {
+		return x.SenderNodeId
+	}
+	return ""
+}
+
+func (x *EventForward) GetMonotonicClockMs() uint64 {
+	if x != nil {
+		return x.MonotonicClockMs
+	}
+	return 0
+}
+
+func (x *EventForward) GetQueueName() string {
+	if x != nil {
+		return x.QueueName
+	}
+	return ""
+}
+
+func (x *EventForward) GetEventKind() EventKind {
+	if x != nil {
+		return x.EventKind
+	}
+	return EventKind_EVENT_KIND_UNSPECIFIED
+}
+
+func (x *EventForward) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
 var File_transport_proto protoreflect.FileDescriptor
 
 const file_transport_proto_rawDesc = "" +
 	"\n" +
-	"\x0ftransport.proto\x12\x10arx.transport.v1\"\xdd\x03\n" +
+	"\x0ftransport.proto\x12\x10arx.transport.v1\"\xa4\x04\n" +
 	"\x05Frame\x12)\n" +
 	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12;\n" +
 	"\theartbeat\x18\n" +
@@ -1019,7 +1198,8 @@ const file_transport_proto_rawDesc = "" +
 	"\x04pong\x18\x15 \x01(\v2\x16.arx.transport.v1.PongH\x00R\x04pong\x12?\n" +
 	"\vrule_update\x18\x16 \x01(\v2\x1c.arx.transport.v1.RuleUpdateH\x00R\n" +
 	"ruleUpdate\x12I\n" +
-	"\x0frule_update_ack\x18\x17 \x01(\v2\x1f.arx.transport.v1.RuleUpdateAckH\x00R\rruleUpdateAckB\x06\n" +
+	"\x0frule_update_ack\x18\x17 \x01(\v2\x1f.arx.transport.v1.RuleUpdateAckH\x00R\rruleUpdateAck\x12E\n" +
+	"\revent_forward\x18\x1e \x01(\v2\x1e.arx.transport.v1.EventForwardH\x00R\feventForwardB\x06\n" +
 	"\x04body\"_\n" +
 	"\tHeartbeat\x12$\n" +
 	"\x0esender_node_id\x18\x01 \x01(\tR\fsenderNodeId\x12,\n" +
@@ -1052,7 +1232,15 @@ const file_transport_proto_rawDesc = "" +
 	"\rRuleUpdateAck\x12\x17\n" +
 	"\arule_id\x18\x01 \x01(\tR\x06ruleId\x123\n" +
 	"\x06status\x18\x02 \x01(\x0e2\x1b.arx.transport.v1.AckStatusR\x06status\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason*=\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\"\xd7\x01\n" +
+	"\fEventForward\x12$\n" +
+	"\x0esender_node_id\x18\x01 \x01(\tR\fsenderNodeId\x12,\n" +
+	"\x12monotonic_clock_ms\x18\x02 \x01(\x04R\x10monotonicClockMs\x12\x1d\n" +
+	"\n" +
+	"queue_name\x18\x03 \x01(\tR\tqueueName\x12:\n" +
+	"\n" +
+	"event_kind\x18\x04 \x01(\x0e2\x1b.arx.transport.v1.EventKindR\teventKind\x12\x18\n" +
+	"\apayload\x18\x05 \x01(\fR\apayload*=\n" +
 	"\n" +
 	"MetricType\x12\x17\n" +
 	"\x13COUNTER_UNSPECIFIED\x10\x00\x12\v\n" +
@@ -1066,7 +1254,11 @@ const file_transport_proto_rawDesc = "" +
 	"\tAckStatus\x12\x17\n" +
 	"\x13APPLIED_UNSPECIFIED\x10\x00\x12\v\n" +
 	"\aAPPLIED\x10\x01\x12\f\n" +
-	"\bREJECTED\x10\x02B3Z1github.com/mr-addams/arx-core/pkg/transport/protob\x06proto3"
+	"\bREJECTED\x10\x02*G\n" +
+	"\tEventKind\x12\x1a\n" +
+	"\x16EVENT_KIND_UNSPECIFIED\x10\x00\x12\f\n" +
+	"\bRAW_LINE\x10\x01\x12\x10\n" +
+	"\fSCORED_EVENT\x10\x02B3Z1github.com/mr-addams/arx-core/pkg/transport/protob\x06proto3"
 
 var (
 	file_transport_proto_rawDescOnce sync.Once
@@ -1080,39 +1272,43 @@ func file_transport_proto_rawDescGZIP() []byte {
 	return file_transport_proto_rawDescData
 }
 
-var file_transport_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_transport_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_transport_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
+var file_transport_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_transport_proto_goTypes = []any{
 	(MetricType)(0),        // 0: arx.transport.v1.MetricType
 	(AlertSeverity)(0),     // 1: arx.transport.v1.AlertSeverity
 	(AckStatus)(0),         // 2: arx.transport.v1.AckStatus
-	(*Frame)(nil),          // 3: arx.transport.v1.Frame
-	(*Heartbeat)(nil),      // 4: arx.transport.v1.Heartbeat
-	(*TelemetryBatch)(nil), // 5: arx.transport.v1.TelemetryBatch
-	(*MetricSample)(nil),   // 6: arx.transport.v1.MetricSample
-	(*Alert)(nil),          // 7: arx.transport.v1.Alert
-	(*Ping)(nil),           // 8: arx.transport.v1.Ping
-	(*Pong)(nil),           // 9: arx.transport.v1.Pong
-	(*RuleUpdate)(nil),     // 10: arx.transport.v1.RuleUpdate
-	(*RuleUpdateAck)(nil),  // 11: arx.transport.v1.RuleUpdateAck
+	(EventKind)(0),         // 3: arx.transport.v1.EventKind
+	(*Frame)(nil),          // 4: arx.transport.v1.Frame
+	(*Heartbeat)(nil),      // 5: arx.transport.v1.Heartbeat
+	(*TelemetryBatch)(nil), // 6: arx.transport.v1.TelemetryBatch
+	(*MetricSample)(nil),   // 7: arx.transport.v1.MetricSample
+	(*Alert)(nil),          // 8: arx.transport.v1.Alert
+	(*Ping)(nil),           // 9: arx.transport.v1.Ping
+	(*Pong)(nil),           // 10: arx.transport.v1.Pong
+	(*RuleUpdate)(nil),     // 11: arx.transport.v1.RuleUpdate
+	(*RuleUpdateAck)(nil),  // 12: arx.transport.v1.RuleUpdateAck
+	(*EventForward)(nil),   // 13: arx.transport.v1.EventForward
 }
 var file_transport_proto_depIdxs = []int32{
-	4,  // 0: arx.transport.v1.Frame.heartbeat:type_name -> arx.transport.v1.Heartbeat
-	5,  // 1: arx.transport.v1.Frame.telemetry_batch:type_name -> arx.transport.v1.TelemetryBatch
-	7,  // 2: arx.transport.v1.Frame.alert:type_name -> arx.transport.v1.Alert
-	8,  // 3: arx.transport.v1.Frame.ping:type_name -> arx.transport.v1.Ping
-	9,  // 4: arx.transport.v1.Frame.pong:type_name -> arx.transport.v1.Pong
-	10, // 5: arx.transport.v1.Frame.rule_update:type_name -> arx.transport.v1.RuleUpdate
-	11, // 6: arx.transport.v1.Frame.rule_update_ack:type_name -> arx.transport.v1.RuleUpdateAck
-	6,  // 7: arx.transport.v1.TelemetryBatch.samples:type_name -> arx.transport.v1.MetricSample
-	0,  // 8: arx.transport.v1.MetricSample.type:type_name -> arx.transport.v1.MetricType
-	1,  // 9: arx.transport.v1.Alert.severity:type_name -> arx.transport.v1.AlertSeverity
-	2,  // 10: arx.transport.v1.RuleUpdateAck.status:type_name -> arx.transport.v1.AckStatus
-	11, // [11:11] is the sub-list for method output_type
-	11, // [11:11] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	5,  // 0: arx.transport.v1.Frame.heartbeat:type_name -> arx.transport.v1.Heartbeat
+	6,  // 1: arx.transport.v1.Frame.telemetry_batch:type_name -> arx.transport.v1.TelemetryBatch
+	8,  // 2: arx.transport.v1.Frame.alert:type_name -> arx.transport.v1.Alert
+	9,  // 3: arx.transport.v1.Frame.ping:type_name -> arx.transport.v1.Ping
+	10, // 4: arx.transport.v1.Frame.pong:type_name -> arx.transport.v1.Pong
+	11, // 5: arx.transport.v1.Frame.rule_update:type_name -> arx.transport.v1.RuleUpdate
+	12, // 6: arx.transport.v1.Frame.rule_update_ack:type_name -> arx.transport.v1.RuleUpdateAck
+	13, // 7: arx.transport.v1.Frame.event_forward:type_name -> arx.transport.v1.EventForward
+	7,  // 8: arx.transport.v1.TelemetryBatch.samples:type_name -> arx.transport.v1.MetricSample
+	0,  // 9: arx.transport.v1.MetricSample.type:type_name -> arx.transport.v1.MetricType
+	1,  // 10: arx.transport.v1.Alert.severity:type_name -> arx.transport.v1.AlertSeverity
+	2,  // 11: arx.transport.v1.RuleUpdateAck.status:type_name -> arx.transport.v1.AckStatus
+	3,  // 12: arx.transport.v1.EventForward.event_kind:type_name -> arx.transport.v1.EventKind
+	13, // [13:13] is the sub-list for method output_type
+	13, // [13:13] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_transport_proto_init() }
@@ -1128,14 +1324,15 @@ func file_transport_proto_init() {
 		(*Frame_Pong)(nil),
 		(*Frame_RuleUpdate)(nil),
 		(*Frame_RuleUpdateAck)(nil),
+		(*Frame_EventForward)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_transport_proto_rawDesc), len(file_transport_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   9,
+			NumEnums:      4,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

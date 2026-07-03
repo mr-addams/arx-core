@@ -191,10 +191,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
+
+	pb "github.com/mr-addams/arx-core/pkg/transport/proto"
 )
 
 // validConfig returns a Config pointing at paths under dir that
@@ -2238,6 +2241,956 @@ func TestRunEnabledInvokesListenAndBlocksUntilCancel(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run(enabled) did not return within 2s of ctx cancel")
+	}
+}
+
+// ========================== Flow 004 Group B — send-half scaffolding ====
+
+// TestRunPopulatesAndClearsRoster is the B1 lifecycle test: Run
+// populates t.roster (keyed by Host) right after building the R1
+// roster slice, and clears it back to nil on return. The test does
+// NOT exercise a real dial (that is B4/T2's job) — it only asserts the
+// roster's presence/absence at the three lifecycle points SendToPeer
+// cares about: before Run, during Run, after Run returns.
+func TestRunPopulatesAndClearsRoster(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{
+		{Host: "peer-a.example:4097", Fingerprint: ""},
+	}
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(cfg) returned error: %v", err)
+	}
+
+	// Before Run: nil (already pinned by TestNewTransportHasNilRoster,
+	// re-asserted here for the full before/during/after narrative).
+	tr.rosterMu.RLock()
+	beforeRoster := tr.roster
+	tr.rosterMu.RUnlock()
+	if beforeRoster != nil {
+		t.Fatalf("before Run: roster = %v, want nil", beforeRoster)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- tr.Run(ctx)
+	}()
+
+	// Poll for the roster to appear — Run does listener setup
+	// before populating the roster, so a fixed sleep would be
+	// either flaky (too short) or slow (too long). 200ms mirrors
+	// the listener-bind poll pattern used elsewhere in this file.
+	deadline := time.Now().Add(200 * time.Millisecond)
+	var duringRoster map[string]*Peer
+	for time.Now().Before(deadline) {
+		tr.rosterMu.RLock()
+		duringRoster = tr.roster
+		tr.rosterMu.RUnlock()
+		if duringRoster != nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if duringRoster == nil {
+		cancel()
+		<-runDone
+		t.Fatal("Run did not populate Transport.roster within 200ms")
+	}
+	if p, ok := duringRoster["peer-a.example:4097"]; !ok || p == nil {
+		cancel()
+		<-runDone
+		t.Fatalf("during Run: roster = %v, want key %q -> non-nil *Peer", duringRoster, "peer-a.example:4097")
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Errorf("Run returned %v on cancel; expected nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return within 2s of ctx cancel")
+	}
+
+	tr.rosterMu.RLock()
+	afterRoster := tr.roster
+	tr.rosterMu.RUnlock()
+	if afterRoster != nil {
+		t.Errorf("after Run returns: roster = %v, want nil", afterRoster)
+	}
+}
+
+// TestNewTransportHasNilRoster verifies the B0 zero-value contract: a
+// freshly constructed Transport (before Run is ever called) has a nil
+// roster map. This is the property SendToPeer relies on to distinguish
+// "never started" (nil map -> ErrTransportNotRunning) from "started but
+// this host is not configured" (non-nil map, missing key ->
+// ErrUnknownPeer).
+func TestNewTransportHasNilRoster(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(validConfig) returned error: %v", err)
+	}
+
+	tr.rosterMu.RLock()
+	roster := tr.roster
+	tr.rosterMu.RUnlock()
+
+	if roster != nil {
+		t.Errorf("New(...).roster = %v, want nil (populated only by Run)", roster)
+	}
+}
+
+// TestSendJobRoundTrip is the B0 struct sanity test: a sendJob's ackCh
+// is buffered (capacity 1) so a send to it never blocks even if nobody
+// is reading yet — the property sendLoop's error-reporting path relies
+// on when SendToPeer's caller has already returned via ctx cancellation.
+func TestSendJobRoundTrip(t *testing.T) {
+	job := sendJob{
+		frame: &pb.Frame{ProtocolVersion: CurrentProtocolVersion},
+		ackCh: make(chan error, 1),
+	}
+
+	// Non-blocking send: if ackCh were unbuffered this would
+	// deadlock the test (nobody is reading concurrently).
+	job.ackCh <- ErrPeerUnavailable
+
+	select {
+	case err := <-job.ackCh:
+		if !errors.Is(err, ErrPeerUnavailable) {
+			t.Errorf("job.ackCh delivered %v, want ErrPeerUnavailable", err)
+		}
+	default:
+		t.Fatal("job.ackCh did not deliver the buffered send")
+	}
+}
+
+// TestSendHalfSentinelErrors pins the exact error strings of the Flow
+// 004 send-half sentinel errors so a future accidental rewording is
+// caught by a test diff instead of silently breaking any
+// errors.Is-based caller logic (which does not care about the string,
+// but operators grepping logs do).
+func TestSendHalfSentinelErrors(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{ErrTransportNotRunning, "transport: SendToPeer: transport is not running"},
+		{ErrUnknownPeer, "transport: SendToPeer: unknown peer host"},
+		{ErrPeerUnavailable, "transport: SendToPeer: peer is not connected"},
+		{ErrPeerBufferFull, "transport: SendToPeer: peer send buffer is full"},
+	}
+	for _, c := range cases {
+		if c.err.Error() != c.want {
+			t.Errorf("error string = %q, want %q", c.err.Error(), c.want)
+		}
+	}
+}
+
+// TestSendToPeerNotRunning is the B5 case (a): calling SendToPeer
+// before Run has ever populated the roster returns
+// ErrTransportNotRunning, not a nil-map lookup miss.
+func TestSendToPeerNotRunning(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := New(validConfig(t, dir))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	err = tr.SendToPeer(context.Background(), "peer-a.example:4097", &pb.Frame{})
+	if !errors.Is(err, ErrTransportNotRunning) {
+		t.Errorf("SendToPeer before Run = %v, want ErrTransportNotRunning", err)
+	}
+}
+
+// TestSendToPeerUnknownHost is the B5 case (b): a roster that IS
+// populated (Run has started) but does not contain peerHost returns
+// ErrUnknownPeer. The test injects the roster map directly (same-
+// package field access) rather than starting a real Run, since B5's
+// contract at this layer is "roster lookup", independent of how the
+// roster got populated (B1's job).
+func TestSendToPeerUnknownHost(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := New(validConfig(t, dir))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{
+		"known.example:4097": NewPeer(PeerConfig{Host: "known.example:4097"}),
+	}
+	tr.rosterMu.Unlock()
+
+	err = tr.SendToPeer(context.Background(), "unknown.example:4097", &pb.Frame{})
+	if !errors.Is(err, ErrUnknownPeer) {
+		t.Errorf("SendToPeer(unknown host) = %v, want ErrUnknownPeer", err)
+	}
+}
+
+// TestSendToPeerBackoffUnavailable is the B5 case (c): a peer present
+// in the roster but with a nil sendCh (idle / dialing / backing off —
+// peer.run has not published a live conn) returns ErrPeerUnavailable.
+func TestSendToPeerBackoffUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := New(validConfig(t, dir))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "backoff.example:4097"})
+	// p.lanes is nil by construction (NewPeer's zero value) — this
+	// is exactly the "idle/backoff" state B5 must reject.
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"backoff.example:4097": p}
+	tr.rosterMu.Unlock()
+
+	err = tr.SendToPeer(context.Background(), "backoff.example:4097", &pb.Frame{})
+	if !errors.Is(err, ErrPeerUnavailable) {
+		t.Errorf("SendToPeer(nil lanes) = %v, want ErrPeerUnavailable", err)
+	}
+}
+
+// TestSendToPeerBufferFull is the B5 case (d): a peer whose lane is
+// connected but saturated (sendBufferSize jobs already queued, nobody
+// draining) returns ErrPeerBufferFull rather than blocking. The test
+// constructs the "" lane directly (capacity sendBufferSize, matching
+// laneKeyForFrame's default for a frame with no EventForward body) and
+// fills it without a real sendLaneLoop goroutine — B5's contract is
+// "the channel send is non-blocking with a default case", independent
+// of whether something is on the other end draining it (that is B4's
+// job).
+func TestSendToPeerBufferFull(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := New(validConfig(t, dir))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "full.example:4097"})
+	ch := make(chan sendJob, sendBufferSize)
+	for i := 0; i < sendBufferSize; i++ {
+		ch <- sendJob{frame: &pb.Frame{}, ackCh: make(chan error, 1)}
+	}
+	p.sendMu.Lock()
+	p.lanes = map[string]chan sendJob{"": ch}
+	p.sendMu.Unlock()
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"full.example:4097": p}
+	tr.rosterMu.Unlock()
+
+	err = tr.SendToPeer(context.Background(), "full.example:4097", &pb.Frame{})
+	if !errors.Is(err, ErrPeerBufferFull) {
+		t.Errorf("SendToPeer(full buffer) = %v, want ErrPeerBufferFull", err)
+	}
+}
+
+// TestSendToPeerLaneIsolation is the per-queue_name isolation fix's
+// core proof (post-Group-B review): two TransportQueue-style streams
+// with different queue_names targeting the SAME peer no longer share
+// one buffer. Saturating "q1"'s lane (pre-filled, no goroutine
+// draining it — a deliberately "orphaned" lane, distinct from q2's
+// which gets a real, working sendLaneLoop over a real loopback conn)
+// must NOT prevent a send on "q2" from succeeding — before this fix,
+// both streams funnelled through one shared 100-slot channel and q1's
+// saturation would have made q2's SendToPeer return ErrPeerBufferFull
+// too, even though q2's own traffic was light.
+//
+// Uses a real loopback conn (not a nil placeholder) for q2's lane
+// because laneFor spawns sendLaneLoop unconditionally on first use —
+// a nil conn would nil-deref inside that goroutine the moment q2's
+// frame is delivered to it, which is not a scenario production code
+// can reach (peer.run always publishes conn/lanes/connCtx/connDbg
+// together in one critical section) and would just be a test-harness
+// bug, not a real finding.
+func TestSendToPeerLaneIsolation(t *testing.T) {
+	clientConn, _, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	dir := t.TempDir()
+	tr, err := New(validConfig(t, dir))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "shared.example:4097"})
+	q1Ch := make(chan sendJob, sendBufferSize)
+	for i := 0; i < sendBufferSize; i++ {
+		q1Ch <- sendJob{frame: &pb.Frame{}, ackCh: make(chan error, 1)}
+	}
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
+	p.sendMu.Lock()
+	p.conn = clientConn
+	p.connCtx = connCtx
+	p.connDbg = discardPeerDebugLogger{}
+	// "q1" is pre-saturated with no drain goroutine (isolated failure
+	// mode under test — orphaned on purpose). "q2" is deliberately
+	// ABSENT from the map: laneFor must be able to create it lazily,
+	// with its own real sendLaneLoop, even though another lane on
+	// the same Peer is already full, proving the two lanes do not
+	// share capacity or a creation-time lock that a stuck lane could
+	// hold.
+	p.lanes = map[string]chan sendJob{"q1": q1Ch}
+	p.sendMu.Unlock()
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"shared.example:4097": p}
+	tr.rosterMu.Unlock()
+
+	q1Frame := &pb.Frame{Body: &pb.Frame_EventForward{EventForward: &pb.EventForward{QueueName: "q1"}}}
+	if err := tr.SendToPeer(context.Background(), "shared.example:4097", q1Frame); !errors.Is(err, ErrPeerBufferFull) {
+		t.Fatalf("SendToPeer(q1, saturated) = %v, want ErrPeerBufferFull (test setup invariant)", err)
+	}
+
+	// q2 gets a real, working sendLaneLoop (real conn) — its frame
+	// should be accepted onto its own fresh lane and actually
+	// delivered, unaffected by q1's saturation.
+	q2Frame := &pb.Frame{
+		ProtocolVersion: CurrentProtocolVersion,
+		Body:            &pb.Frame_EventForward{EventForward: &pb.EventForward{QueueName: "q2", Payload: []byte("isolated")}},
+	}
+	if err := tr.SendToPeer(context.Background(), "shared.example:4097", q2Frame); err != nil {
+		t.Fatalf("SendToPeer(q2) = %v, want nil (q1's saturation must not leak into q2's lane)", err)
+	}
+
+	// Confirm q2 really did get its OWN lane, distinct from q1's.
+	p.sendMu.Lock()
+	q2Ch, ok := p.lanes["q2"]
+	q1ChAfter := p.lanes["q1"]
+	p.sendMu.Unlock()
+	if !ok {
+		t.Fatal("laneFor did not create a \"q2\" lane")
+	}
+	if q2Ch == q1ChAfter {
+		t.Fatal("\"q1\" and \"q2\" resolved to the SAME channel — isolation is broken")
+	}
+	if len(q1ChAfter) != sendBufferSize {
+		t.Errorf("q1 lane len = %d, want unchanged at %d (q2 traffic must not drain q1's lane)", len(q1ChAfter), sendBufferSize)
+	}
+}
+
+// TestSendToPeerCtxCancel is the B5 case (f): if ctx is cancelled
+// while SendToPeer is waiting on job.ackCh (the job was accepted onto
+// its lane but nothing ever acks it — simulating a sendLaneLoop that
+// is stuck or simply has not gotten to this job yet), SendToPeer
+// returns ctx.Err() rather than blocking forever.
+func TestSendToPeerCtxCancel(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := New(validConfig(t, dir))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "stuck.example:4097"})
+	// Capacity 1, nobody draining — SendToPeer's own send onto the
+	// "" lane succeeds (buffer has room), but nothing ever writes to
+	// job.ackCh, so the ctx-cancel branch is what must fire.
+	p.sendMu.Lock()
+	p.lanes = map[string]chan sendJob{"": make(chan sendJob, 1)}
+	p.sendMu.Unlock()
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"stuck.example:4097": p}
+	tr.rosterMu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- tr.SendToPeer(ctx, "stuck.example:4097", &pb.Frame{})
+	}()
+
+	// Give SendToPeer a moment to reach the ackCh select before
+	// cancelling — a race where cancel fires before SendToPeer
+	// even starts is still correct (ctx.Err() is set immediately),
+	// so this is a robustness sleep, not a correctness dependency.
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("SendToPeer after ctx cancel = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SendToPeer did not return within 2s of ctx cancel")
+	}
+}
+
+// TestSendToPeerEndToEndLoopback is the B5 case (e): the full happy
+// path over a real loopback QUIC connection, exercising SendToPeer ->
+// sendLaneLoop -> OpenUniStreamSync -> wire -> the peer's
+// AcceptUniStream, with the roster populated exactly as Run would
+// (rather than direct field injection, unlike the error-path tests
+// above — this is the one test that proves B1+B2+B3+B4+B5 compose
+// correctly end to end).
+func TestSendToPeerEndToEndLoopback(t *testing.T) {
+	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "loopback-peer"})
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
+	p.sendMu.Lock()
+	p.conn = clientConn
+	// Empty, ready-to-populate lanes map — matching what peer.run
+	// publishes right after a successful dial. laneFor (invoked by
+	// SendToPeer below) lazily creates the actual lane channel AND
+	// spawns its sendLaneLoop goroutine on first use, exactly as
+	// production does; this test does not need to pre-create or
+	// hand-spawn anything.
+	p.lanes = make(map[string]chan sendJob)
+	p.connCtx = connCtx
+	p.connDbg = discardPeerDebugLogger{}
+	p.sendMu.Unlock()
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"loopback-peer": p}
+	tr.rosterMu.Unlock()
+
+	frame := &pb.Frame{
+		ProtocolVersion: CurrentProtocolVersion,
+		Body: &pb.Frame_EventForward{
+			EventForward: &pb.EventForward{
+				QueueName: "edge-raw",
+				EventKind: pb.EventKind_RAW_LINE,
+				Payload:   []byte("end-to-end via SendToPeer"),
+			},
+		},
+	}
+
+	if err := tr.SendToPeer(context.Background(), "loopback-peer", frame); err != nil {
+		t.Fatalf("SendToPeer: %v", err)
+	}
+
+	acceptCtx, acceptCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer acceptCancel()
+	stream, err := serverConn.AcceptUniStream(acceptCtx)
+	if err != nil {
+		t.Fatalf("serverConn.AcceptUniStream: %v", err)
+	}
+	raw, err := readFrame(stream)
+	if err != nil {
+		t.Fatalf("readFrame: %v", err)
+	}
+	decoded, err := DecodeFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeFrame: %v", err)
+	}
+	ef, ok := decoded.Body.(*pb.Frame_EventForward)
+	if !ok {
+		t.Fatalf("decoded.Body = %T, want *pb.Frame_EventForward", decoded.Body)
+	}
+	if string(ef.EventForward.Payload) != "end-to-end via SendToPeer" {
+		t.Errorf("EventForward.Payload = %q, want %q", ef.EventForward.Payload, "end-to-end via SendToPeer")
+	}
+}
+
+// ========================== Flow 004 Group C — receive router ====
+
+// captureInboundHandler is a C1 test double: records every frame it
+// receives so a test can assert exactly what the router delivered.
+type captureInboundHandler struct {
+	mu     sync.Mutex
+	frames []*pb.Frame
+}
+
+func (h *captureInboundHandler) HandleInbound(frame *pb.Frame) error {
+	h.mu.Lock()
+	h.frames = append(h.frames, frame)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *captureInboundHandler) received() []*pb.Frame {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]*pb.Frame, len(h.frames))
+	copy(out, h.frames)
+	return out
+}
+
+// TestRegisterInboundQueueRoundTrip is the C1 happy path: register
+// then lookupInbound returns the same handler.
+func TestRegisterInboundQueueRoundTrip(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	h := &captureInboundHandler{}
+
+	if err := tr.RegisterInboundQueue("edge-raw", h); err != nil {
+		t.Fatalf("RegisterInboundQueue: %v", err)
+	}
+	got := tr.lookupInbound("edge-raw")
+	if got != InboundHandler(h) {
+		t.Errorf("lookupInbound(%q) = %v, want %v", "edge-raw", got, h)
+	}
+}
+
+// TestRegisterInboundQueueDuplicateErrors is the C1 duplicate-name
+// case: a second registration under the same name is rejected rather
+// than silently overwriting the first (which would make frames meant
+// for the first registrant vanish into the second).
+func TestRegisterInboundQueueDuplicateErrors(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := tr.RegisterInboundQueue("edge-raw", &captureInboundHandler{}); err != nil {
+		t.Fatalf("first RegisterInboundQueue: %v", err)
+	}
+	err = tr.RegisterInboundQueue("edge-raw", &captureInboundHandler{})
+	if !errors.Is(err, ErrAlreadyRegistered) {
+		t.Errorf("second RegisterInboundQueue = %v, want ErrAlreadyRegistered", err)
+	}
+}
+
+// TestDeregisterInboundQueueRemovesHandler is the C1 teardown path:
+// after DeregisterInboundQueue, lookupInbound returns nil for that
+// name. DeregisterInboundQueue on a never-registered name is a no-op
+// (idempotent teardown).
+func TestDeregisterInboundQueueRemovesHandler(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := tr.RegisterInboundQueue("edge-raw", &captureInboundHandler{}); err != nil {
+		t.Fatalf("RegisterInboundQueue: %v", err)
+	}
+
+	tr.DeregisterInboundQueue("edge-raw")
+	if got := tr.lookupInbound("edge-raw"); got != nil {
+		t.Errorf("lookupInbound after Deregister = %v, want nil", got)
+	}
+
+	// Idempotent: deregistering an unknown name must not panic.
+	tr.DeregisterInboundQueue("never-registered")
+}
+
+// TestLookupInboundBeforeAnyRegistration is the C1 lazy-init edge:
+// lookupInbound on a fresh Transport (inbound map still nil) returns
+// nil rather than panicking on a nil-map read.
+func TestLookupInboundBeforeAnyRegistration(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got := tr.lookupInbound("anything"); got != nil {
+		t.Errorf("lookupInbound before any registration = %v, want nil", got)
+	}
+}
+
+// TestRegisterInboundQueueWorksBeforeRun is the C1 lifecycle-
+// independence contract: unlike roster (Run-scoped), inbound
+// registration works whether or not Run has ever been called — a
+// TransportQueue may be constructed by the product bootstrap before
+// or after transport.Run starts.
+func TestRegisterInboundQueueWorksBeforeRun(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// No Run call at all — roster stays nil (SendToPeer would
+	// reject), but RegisterInboundQueue must still succeed.
+	if err := tr.RegisterInboundQueue("edge-raw", &captureInboundHandler{}); err != nil {
+		t.Errorf("RegisterInboundQueue before Run = %v, want nil", err)
+	}
+}
+
+// TestInboundRouterConcurrentAccess is the C1 race-free contract:
+// concurrent RegisterInboundQueue (distinct names), lookupInbound, and
+// DeregisterInboundQueue calls do not race. Run under -race.
+func TestInboundRouterConcurrentAccess(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name := fmt.Sprintf("queue-%d", i)
+			_ = tr.RegisterInboundQueue(name, &captureInboundHandler{})
+			_ = tr.lookupInbound(name)
+			tr.DeregisterInboundQueue(name)
+		}()
+	}
+	wg.Wait()
+}
+
+// TestRecordUnknownQueueDropCountsAndRateLimitsWarn is the C1a
+// contract: every call increments the per-name counter, but the WARN
+// log is emitted at most once per unknownQueueWarnInterval — verified
+// here by monkey-patching the interval down to something a test can
+// wait out without a real 30s sleep... actually, we drive the rate
+// limit via the recorded unknownQueueWarnAt timestamp directly
+// (same-package field access) rather than sleeping, so the test stays
+// fast and deterministic.
+func TestRecordUnknownQueueDropCountsAndRateLimitsWarn(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	log := &captureLogger{}
+	tr = tr.WithLogger(log)
+
+	for i := 0; i < 5; i++ {
+		tr.recordUnknownQueueDrop("typo")
+	}
+
+	drops := tr.UnknownQueueDrops()
+	if drops["typo"] != 5 {
+		t.Errorf("UnknownQueueDrops()[%q] = %d, want 5", "typo", drops["typo"])
+	}
+	if len(log.warnings) != 1 {
+		t.Fatalf("len(log.warnings) = %d, want exactly 1 (rate-limited)", len(log.warnings))
+	}
+
+	// Rewind the rate-limit clock past the interval (same-package
+	// field access — the deterministic alternative to a real sleep)
+	// and confirm the 6th call emits a second WARN.
+	tr.inboundMu.Lock()
+	tr.unknownQueueWarnAt["typo"] = time.Now().Add(-unknownQueueWarnInterval - time.Second)
+	tr.inboundMu.Unlock()
+
+	tr.recordUnknownQueueDrop("typo")
+	drops = tr.UnknownQueueDrops()
+	if drops["typo"] != 6 {
+		t.Errorf("UnknownQueueDrops()[%q] = %d, want 6", "typo", drops["typo"])
+	}
+	if len(log.warnings) != 2 {
+		t.Errorf("len(log.warnings) = %d, want 2 after rate-limit window elapsed", len(log.warnings))
+	}
+}
+
+// ========================== Flow 004 Group D — heartbeat sender ====
+
+// TestHeartbeatLoopSendsFrames is the D5 happy path: heartbeatLoop
+// sends a Heartbeat frame to every peer in its roster on each tick.
+// The test shrinks the package-level heartbeatInterval var (the
+// established same-package test-injection pattern peer.go's backoff
+// fields already use) so it does not need to wait out the real 10s
+// production interval. Verification reads the raw wire frame directly
+// (no router involved — routerTelemetryHandler intentionally has no
+// consumer for Heartbeat, see its type doc) via AcceptUniStream, the
+// same primitive TestSendLoopDeliversFrame (B4) uses.
+func TestHeartbeatLoopSendsFrames(t *testing.T) {
+	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	original := heartbeatInterval
+	heartbeatInterval = 20 * time.Millisecond
+	t.Cleanup(func() { heartbeatInterval = original })
+
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "loopback-peer"})
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
+	p.sendMu.Lock()
+	p.conn = clientConn
+	// Empty, ready-to-populate lanes map, matching peer.run's post-
+	// dial publish. Heartbeat frames have no EventForward body, so
+	// laneKeyForFrame routes them to the "" lane, which laneFor (via
+	// heartbeatLoop -> SendToPeer) creates lazily on first use — no
+	// manual channel or goroutine needed here.
+	p.lanes = make(map[string]chan sendJob)
+	p.connCtx = connCtx
+	p.connDbg = discardPeerDebugLogger{}
+	p.sendMu.Unlock()
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"loopback-peer": p}
+	tr.rosterMu.Unlock()
+
+	heartbeatCtx, heartbeatCancel := context.WithCancel(context.Background())
+	loopDone := make(chan struct{})
+	go func() {
+		tr.heartbeatLoop(heartbeatCtx, []*Peer{p})
+		close(loopDone)
+	}()
+
+	acceptCtx, acceptCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer acceptCancel()
+	stream, err := serverConn.AcceptUniStream(acceptCtx)
+	if err != nil {
+		t.Fatalf("serverConn.AcceptUniStream: %v", err)
+	}
+	raw, err := readFrame(stream)
+	if err != nil {
+		t.Fatalf("readFrame: %v", err)
+	}
+	decoded, err := DecodeFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeFrame: %v", err)
+	}
+	hb, ok := decoded.Body.(*pb.Frame_Heartbeat)
+	if !ok {
+		t.Fatalf("decoded.Body = %T, want *pb.Frame_Heartbeat", decoded.Body)
+	}
+	if hb.Heartbeat.SenderNodeId != tr.Identity().Fingerprint() {
+		t.Errorf("Heartbeat.SenderNodeId = %q, want %q", hb.Heartbeat.SenderNodeId, tr.Identity().Fingerprint())
+	}
+	if decoded.ProtocolVersion != CurrentProtocolVersion {
+		t.Errorf("Heartbeat frame ProtocolVersion = %d, want %d", decoded.ProtocolVersion, CurrentProtocolVersion)
+	}
+
+	// ctx cancel stops the ticker; the goroutine must return
+	// (leak-free), verified by waiting on loopDone rather than just
+	// trusting the cancel call.
+	heartbeatCancel()
+	select {
+	case <-loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeatLoop did not return within 2s of ctx cancel (goroutine leak)")
+	}
+}
+
+// TestHeartbeatLoopSkipsUnavailablePeerSilently is the D5 "best
+// effort" contract: a peer with no live sendCh (idle/backoff — the
+// same state TestSendToPeerBackoffUnavailable exercises directly on
+// SendToPeer) does not make heartbeatLoop panic, error, or block; the
+// tick is simply skipped for that peer and the loop continues.
+func TestHeartbeatLoopSkipsUnavailablePeerSilently(t *testing.T) {
+	original := heartbeatInterval
+	heartbeatInterval = 20 * time.Millisecond
+	t.Cleanup(func() { heartbeatInterval = original })
+
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// p.lanes is nil by construction — SendToPeer will return
+	// ErrPeerUnavailable for every tick.
+	p := NewPeer(PeerConfig{Host: "offline-peer"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	loopDone := make(chan struct{})
+	go func() {
+		tr.heartbeatLoop(ctx, []*Peer{p})
+		close(loopDone)
+	}()
+
+	// Let a few ticks elapse — the goroutine must survive them
+	// without panicking (the only real assertion here: no crash,
+	// no deadlock).
+	time.Sleep(80 * time.Millisecond)
+
+	cancel()
+	select {
+	case <-loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeatLoop did not return within 2s of ctx cancel (goroutine leak)")
+	}
+}
+
+// TestHandleAcceptedConnRoutesEventForward is the C3 end-to-end
+// integration test: a REAL server Transport.Listen (not bypassed, so
+// handleAcceptedConn's rewritten dispatch is actually exercised) plus
+// a real client SendToPeer delivers an EventForward frame to the
+// server-side registered InboundHandler. This is the test that proves
+// B (send-half) + C1/C1a (router storage) + C2 (dispatch logic) + C3
+// (listener wiring) compose correctly — R3's listener-side follow-up,
+// closed.
+//
+// A second frame for an unregistered queue_name is also sent, proving
+// the unknown-queue path (C1a) is reachable through the same real
+// listener path, not just through routerTelemetryHandler called
+// directly (as TestRouterTelemetryHandlerUnregisteredQueueRecordsDrop
+// already covers in isolation).
+func TestHandleAcceptedConnRoutesEventForward(t *testing.T) {
+	serverDir := t.TempDir()
+	clientDir := t.TempDir()
+
+	serverTr, err := New(validConfig(t, serverDir))
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+	clientTr, err := New(validConfig(t, clientDir))
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	// Register the InboundHandler BEFORE any frame can possibly
+	// arrive (Dial has not even started yet) — this keeps the test
+	// deterministic rather than racing registration against
+	// delivery.
+	h := &captureInboundHandler{}
+	if err := serverTr.RegisterInboundQueue("edge-raw", h); err != nil {
+		t.Fatalf("RegisterInboundQueue: %v", err)
+	}
+
+	listenCtx, cancelListen := context.WithCancel(context.Background())
+	t.Cleanup(cancelListen)
+	listenErrCh := make(chan error, 1)
+	go func() {
+		listenErrCh <- serverTr.Listen(listenCtx)
+	}()
+
+	// Poll for the listener to bind (same pattern as
+	// TestListenDialLoopbackHandshake).
+	deadline := time.Now().Add(2 * time.Second)
+	var addr *net.UDPAddr
+	for time.Now().Before(deadline) {
+		serverTr.listenerMu.Lock()
+		ln := serverTr.listener
+		serverTr.listenerMu.Unlock()
+		if ln != nil {
+			udp, ok := ln.Addr().(*net.UDPAddr)
+			if !ok {
+				t.Fatalf("listener.Addr() is %T, want *net.UDPAddr", ln.Addr())
+			}
+			addr = udp
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == nil {
+		t.Fatal("server listener did not bind within 2s")
+	}
+	target := addr.String()
+
+	clientConn, err := clientTr.Dial(context.Background(), PeerConfig{Host: target})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = clientConn.CloseWithError(0, "test cleanup") })
+
+	// Wire the client side's send-half by hand (same pattern as
+	// TestSendToPeerEndToEndLoopback) — this test's focus is the
+	// SERVER side's C3 wiring, so the client side is set up as
+	// minimally as possible rather than running a full peer.run.
+	// This test sends frames under two different queue_names below
+	// ("edge-raw" and "no-such-queue"), so lanes must be created
+	// lazily per frame (laneFor) rather than pre-wired to one fixed
+	// channel/goroutine.
+	p := NewPeer(PeerConfig{Host: target})
+	connCtx, connCancel := context.WithCancel(context.Background())
+	t.Cleanup(connCancel)
+	p.sendMu.Lock()
+	p.conn = clientConn
+	p.lanes = make(map[string]chan sendJob)
+	p.connCtx = connCtx
+	p.connDbg = discardPeerDebugLogger{}
+	p.sendMu.Unlock()
+
+	clientTr.rosterMu.Lock()
+	clientTr.roster = map[string]*Peer{target: p}
+	clientTr.rosterMu.Unlock()
+
+	// Registered-queue frame: must reach h.
+	okFrame := &pb.Frame{
+		ProtocolVersion: CurrentProtocolVersion,
+		Body: &pb.Frame_EventForward{
+			EventForward: &pb.EventForward{QueueName: "edge-raw", Payload: []byte("routed via C3")},
+		},
+	}
+	if err := clientTr.SendToPeer(context.Background(), target, okFrame); err != nil {
+		t.Fatalf("SendToPeer(registered queue): %v", err)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(h.received()) > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := h.received()
+	if len(got) != 1 {
+		t.Fatalf("handler received %d frames within 5s, want 1", len(got))
+	}
+	ef, ok := got[0].Body.(*pb.Frame_EventForward)
+	if !ok {
+		t.Fatalf("received frame Body = %T, want *pb.Frame_EventForward", got[0].Body)
+	}
+	if string(ef.EventForward.Payload) != "routed via C3" {
+		t.Errorf("payload = %q, want %q", ef.EventForward.Payload, "routed via C3")
+	}
+
+	// Unregistered-queue frame: must NOT reach h, and must bump the
+	// server's unknown-queue drop counter — reachable through the
+	// real listener path, not just a direct routerTelemetryHandler
+	// call.
+	badFrame := &pb.Frame{
+		ProtocolVersion: CurrentProtocolVersion,
+		Body: &pb.Frame_EventForward{
+			EventForward: &pb.EventForward{QueueName: "no-such-queue", Payload: []byte("should drop")},
+		},
+	}
+	if err := clientTr.SendToPeer(context.Background(), target, badFrame); err != nil {
+		t.Fatalf("SendToPeer(unregistered queue): %v", err)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if serverTr.UnknownQueueDrops()["no-such-queue"] > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if drops := serverTr.UnknownQueueDrops()["no-such-queue"]; drops != 1 {
+		t.Errorf("server UnknownQueueDrops()[%q] = %d, want 1", "no-such-queue", drops)
+	}
+	if got := h.received(); len(got) != 1 {
+		t.Errorf("handler received %d frames after the unregistered-queue send, want still 1 (unaffected)", len(got))
+	}
+
+	// Teardown: cancel the listen ctx and confirm Listen returns
+	// cleanly (goroutine leak-free — handleAcceptedConn's DispatchConn
+	// call must observe ctx cancellation and exit, not hang).
+	cancelListen()
+	select {
+	case err := <-listenErrCh:
+		if err != nil {
+			t.Errorf("Listen returned %v on cancel; want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Listen did not return within 2s of ctx cancel")
+	}
+}
+
+// TestUnknownQueueDropsSnapshotIsACopy is the C1a isolation contract:
+// UnknownQueueDrops returns independent int64 values, not shared
+// pointers — mutating the returned map must not affect the transport's
+// internal counters (or a future call's snapshot).
+func TestUnknownQueueDropsSnapshotIsACopy(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	tr.recordUnknownQueueDrop("q1")
+
+	snap := tr.UnknownQueueDrops()
+	snap["q1"] = 9999
+	snap["q2"] = 42
+
+	fresh := tr.UnknownQueueDrops()
+	if fresh["q1"] != 1 {
+		t.Errorf("mutating a snapshot affected internal state: fresh[q1] = %d, want 1", fresh["q1"])
+	}
+	if _, ok := fresh["q2"]; ok {
+		t.Error("mutating a snapshot injected a new key into internal state")
 	}
 }
 
