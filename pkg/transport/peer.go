@@ -743,6 +743,53 @@ type noopTelemetryHandler struct{}
 
 func (noopTelemetryHandler) HandleTelemetry(*pb.Frame) error { return nil }
 
+// routerTelemetryHandler is the Flow 004 C2 receive-side router. It
+// replaces noopTelemetryHandler on the LISTENER side (handleAcceptedConn,
+// C3) — the F4 finding's fix: v0.1.0 shipped no telemetry-frame
+// storage or demux at all on that side, only a stub that kept the
+// conn open. routerTelemetryHandler dispatches by EventForward's
+// queue_name to whichever InboundHandler (typically a TransportQueue,
+// Group E) registered for that name via Transport.RegisterInboundQueue.
+//
+// Two distinct "drop" outcomes, both returning nil (never propagated
+// as an error — one bad or unmatched frame must not tear down the
+// stream):
+//
+//   - EventForward with an unregistered queue_name: an operator
+//     misconfiguration (sender and receiver disagree on the queue's
+//     name). Per Konstantin's OQ2 decision this is NOT silent —
+//     recordUnknownQueueDrop (C1a) counts it and rate-limit-WARNs.
+//   - Any v0.1.0 legacy frame (Heartbeat, TelemetryBatch, Alert) or
+//     an unrecognised future body type: silent. A v2 node never emits
+//     these on the telemetry stream (only EventForward), so seeing
+//     one means the peer is running v0.1.0 (rolling-upgrade, an
+//     EXPECTED transient state, not a misconfiguration) — logging it
+//     the same way as the unknown-queue_name case would train
+//     operators to ignore the WARN that actually matters.
+type routerTelemetryHandler struct {
+	t *Transport
+}
+
+func (r routerTelemetryHandler) HandleTelemetry(frame *pb.Frame) error {
+	switch body := frame.GetBody().(type) {
+	case *pb.Frame_EventForward:
+		h := r.t.lookupInbound(body.EventForward.GetQueueName())
+		if h == nil {
+			r.t.recordUnknownQueueDrop(body.EventForward.GetQueueName())
+			return nil
+		}
+		return h.HandleInbound(frame)
+	case *pb.Frame_Heartbeat, *pb.Frame_TelemetryBatch, *pb.Frame_Alert:
+		// v0.1.0 legacy — silent, forward-compat rolling-upgrade
+		// (see type doc). Explicitly listed (rather than falling
+		// through to default) so a future reader sees at a glance
+		// which frame types this covers.
+		return nil
+	default:
+		return nil
+	}
+}
+
 // noopControlHandler is the v0.1.0 default ControlHandler. It
 // returns (nil, nil) for every frame — "received, no reply". A
 // Ping therefore gets no Pong; a RuleUpdate gets no Ack. This

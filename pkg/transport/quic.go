@@ -82,6 +82,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -228,6 +229,53 @@ type Transport struct {
 	// lifetime.
 	rosterMu sync.RWMutex
 
+	// inbound is the Flow 004 C1 receive-side router table: queue_name
+	// -> InboundHandler. Populated by RegisterInboundQueue (a
+	// TransportQueue, Group E, registers itself here for its
+	// configured name), read by routerTelemetryHandler on every
+	// incoming EventForward frame to find where to deliver it. nil
+	// until the first RegisterInboundQueue call — unlike roster,
+	// this map is NOT tied to Run's lifecycle: registration can
+	// happen before or after Run starts (a TransportQueue may be
+	// constructed by the product's bootstrap in either order), so
+	// lazy-init on first use is the correct contract, not a Run-time
+	// populate/clear pair.
+	inbound map[string]InboundHandler
+
+	// inboundMu guards inbound, unknownQueueDrops, and
+	// unknownQueueWarnAt — the three maps together form the receive-
+	// side router's state. One mutex for all three (rather than a
+	// separate lock per map) because C1a's recordUnknownQueueDrop
+	// always touches the drop-counter maps in the same critical
+	// section as a lookupInbound miss, and giving them independent
+	// locks would buy no real concurrency (the router already
+	// serialises per-frame dispatch through DispatchStream's
+	// per-stream goroutine) at the cost of a second lock to reason
+	// about.
+	inboundMu sync.RWMutex
+
+	// unknownQueueDrops counts frames dropped because their
+	// EventForward.queue_name matched no registered InboundHandler
+	// (Flow 004 C1a, per Konstantin's OQ2 decision: this drop is an
+	// operator misconfiguration, not a silent/expected condition
+	// like a v1-legacy frame, so it MUST be observable — D-3's
+	// "threat events cannot be lost silently" principle). Keyed by
+	// queue_name so a specific mismatch (e.g. a typo'd name) is
+	// diagnosable rather than folded into one opaque total. Pointer
+	// values so UnknownQueueDrops() can hand back a snapshot without
+	// copying an atomic.Int64 by value (which would race the copy
+	// itself).
+	unknownQueueDrops map[string]*atomic.Int64
+
+	// unknownQueueWarnAt is the per-queue_name rate-limit clock for
+	// the WARN log recordUnknownQueueDrop emits. Without rate-
+	// limiting, a misconfigured sender retrying at wire speed would
+	// flood the log; capping at one WARN per name per 30s keeps the
+	// signal actionable (see recordUnknownQueueDrop) while the
+	// counter (unknownQueueDrops) still tracks every single drop for
+	// operators who scrape metrics instead of tailing logs.
+	unknownQueueWarnAt map[string]time.Time
+
 	// listener is the QUIC listener returned by quic.ListenAddr.
 	// nil until Listen (Q3) is called. Declared here as a typed
 	// field — not as a `any` or as a function-local — so future
@@ -332,6 +380,16 @@ var (
 	// Parity with queue.ErrQueueFull: the caller (typically
 	// TransportQueue) counts this as a drop rather than blocking.
 	ErrPeerBufferFull = errors.New("transport: SendToPeer: peer send buffer is full")
+
+	// ErrAlreadyRegistered is returned by RegisterInboundQueue when
+	// name is already registered (Flow 004 C1). Distributed NCS v0
+	// is one queue_name -> one InboundHandler; a second registration
+	// under the same name is a wire-up bug (e.g. two TransportQueue
+	// instances configured with the same name), not something the
+	// router should silently overwrite — an overwrite would make
+	// frames intended for the first registrant vanish into the
+	// second one instead.
+	ErrAlreadyRegistered = errors.New("transport: RegisterInboundQueue: name already registered")
 )
 
 // sendJob is one outbound frame queued on a Peer's sendCh, plus the
@@ -884,6 +942,128 @@ func (t *Transport) SendToPeer(ctx context.Context, peerHost string, frame *pb.F
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// InboundHandler is the Flow 004 C1 receive-side router's delivery
+// interface. A caller (typically a TransportQueue, Group E) registers
+// one InboundHandler per queue_name via RegisterInboundQueue;
+// routerTelemetryHandler dispatches each incoming EventForward frame
+// to the matching handler by looking up its queue_name.
+//
+// HandleInbound receives the fully-decoded *pb.Frame (not just the
+// payload bytes) so a handler that needs metadata (sender_node_id,
+// event_kind) has it without re-threading extra parameters through
+// the router. A non-nil error is logged by the caller (matching
+// TelemetryHandler's contract in peer.go) but does not tear down the
+// connection — one bad frame must not take down the whole stream.
+type InboundHandler interface {
+	HandleInbound(frame *pb.Frame) error
+}
+
+// RegisterInboundQueue registers h to receive every incoming
+// EventForward frame whose queue_name equals name (Flow 004 C1). It is
+// the receive-side counterpart to SendToPeer: a sender addresses
+// frames by queue_name, and RegisterInboundQueue is how a receiver
+// tells the transport which handler owns that name.
+//
+// Returns ErrAlreadyRegistered if name is already registered — v0
+// Distributed NCS is one handler per name; a caller that wants to
+// replace a registration must DeregisterInboundQueue first.
+//
+// Safe to call before or after Run — inbound is lazily initialised on
+// first use, independent of the roster's Run-scoped lifecycle (see
+// the inbound field comment).
+func (t *Transport) RegisterInboundQueue(name string, h InboundHandler) error {
+	t.inboundMu.Lock()
+	defer t.inboundMu.Unlock()
+	if t.inbound == nil {
+		t.inbound = make(map[string]InboundHandler)
+	}
+	if _, exists := t.inbound[name]; exists {
+		return ErrAlreadyRegistered
+	}
+	t.inbound[name] = h
+	return nil
+}
+
+// DeregisterInboundQueue removes name's registration, if any. A no-op
+// if name was never registered (idempotent — a caller tearing down a
+// TransportQueue does not need to track whether registration
+// succeeded earlier).
+func (t *Transport) DeregisterInboundQueue(name string) {
+	t.inboundMu.Lock()
+	defer t.inboundMu.Unlock()
+	delete(t.inbound, name)
+}
+
+// lookupInbound returns the InboundHandler registered for name, or
+// nil if none is registered (including the case where inbound itself
+// is still nil — no registration has ever happened). Unexported: the
+// only caller is routerTelemetryHandler.HandleTelemetry (peer.go, C2).
+func (t *Transport) lookupInbound(name string) InboundHandler {
+	t.inboundMu.RLock()
+	defer t.inboundMu.RUnlock()
+	if t.inbound == nil {
+		return nil
+	}
+	return t.inbound[name]
+}
+
+// unknownQueueWarnInterval is the rate-limit window for
+// recordUnknownQueueDrop's WARN log, per queue_name (Flow 004 C1a).
+const unknownQueueWarnInterval = 30 * time.Second
+
+// recordUnknownQueueDrop registers one dropped EventForward frame
+// whose queue_name matched no registered InboundHandler (Flow 004 C1a,
+// per Konstantin's OQ2 decision). Unlike the v1-legacy silent-drop
+// path in routerTelemetryHandler, this drop is ALWAYS counted, and is
+// logged at WARN at most once per queue_name per
+// unknownQueueWarnInterval — frequent enough that an operator
+// debugging a fresh misconfiguration sees it quickly, rate-limited
+// enough that a sender retrying at wire speed against a typo'd
+// queue_name cannot flood the log.
+//
+// Unexported: the only caller is routerTelemetryHandler.HandleTelemetry.
+func (t *Transport) recordUnknownQueueDrop(name string) {
+	t.inboundMu.Lock()
+	defer t.inboundMu.Unlock()
+
+	if t.unknownQueueDrops == nil {
+		t.unknownQueueDrops = make(map[string]*atomic.Int64)
+	}
+	counter, ok := t.unknownQueueDrops[name]
+	if !ok {
+		counter = &atomic.Int64{}
+		t.unknownQueueDrops[name] = counter
+	}
+	total := counter.Add(1)
+
+	if t.unknownQueueWarnAt == nil {
+		t.unknownQueueWarnAt = make(map[string]time.Time)
+	}
+	last := t.unknownQueueWarnAt[name]
+	if t.logger != nil && time.Since(last) >= unknownQueueWarnInterval {
+		t.logger.Warnf("inbound frame for unregistered queue %q dropped (total %d); "+
+			"check queue_name match between sender and receiver", name, total)
+		t.unknownQueueWarnAt[name] = time.Now()
+	}
+}
+
+// UnknownQueueDrops returns a snapshot of the per-queue_name drop
+// counters recorded by recordUnknownQueueDrop (Flow 004 C1a). Intended
+// for diagnostics and metrics export — an operator or a health-check
+// endpoint can poll this to detect a queue_name mismatch without
+// tailing logs. The returned map is a copy (plain int64 values, not
+// shared *atomic.Int64 pointers), so the caller can read or mutate it
+// freely without racing the transport's internal state.
+func (t *Transport) UnknownQueueDrops() map[string]int64 {
+	t.inboundMu.RLock()
+	defer t.inboundMu.RUnlock()
+	out := make(map[string]int64, len(t.unknownQueueDrops))
+	for name, counter := range t.unknownQueueDrops {
+		out[name] = counter.Load()
+	}
+	return out
 }
 
 // acceptLoop is the per-Run accept-loop wrapper. It is
@@ -1913,20 +2093,26 @@ func (t *Transport) handleAcceptedConn(ctx context.Context, conn *quic.Conn) {
 	}
 	_ = peerPub // peerPub captured for future protocol use (R3)
 
-	// Handshake done. In Q3 we keep the conn open
-	// until either ctx is cancelled or the conn
-	// errors on its own; R-group will replace this
-	// stub with a hand-off to the protocol dispatch
-	// loop. We block on a select that exits when
-	// either signal fires, so the goroutine does
-	// not leak.
-	select {
-	case <-ctx.Done():
-		_ = conn.CloseWithError(0, "server shutdown")
-	case <-conn.Context().Done():
-		// Peer closed or conn errored; nothing
-		// to do, the conn is already closing.
-	}
+	// Handshake done. Hand off to the protocol dispatch loop with
+	// the Flow 004 C2 router as the telemetry handler — this is the
+	// F4 finding's fix: Q3/R3 left this a stub that just kept the
+	// conn open (see the historical comment this replaces), so every
+	// incoming EventForward frame on the listener side had nowhere
+	// to go. DispatchConn blocks until the conn closes or ctx is
+	// cancelled, same as peer.run's dialer-side call — R3's listener-
+	// side follow-up is closed as of Flow 004.
+	//
+	// No control handler is wired (noopControlHandler): v0.1.0's
+	// control-plane surface (Ping/Pong, RuleUpdate/RuleUpdateAck) is
+	// out of Flow 004's scope — only the telemetry/EventForward path
+	// was the F4 gap.
+	_ = DispatchConn(ctx, conn, routerTelemetryHandler{t: t}, noopControlHandler{}, discardPeerDebugLogger{})
+	// Defensive close, mirroring peer.run's own post-DispatchConn
+	// cleanup: DispatchConn should already have closed the conn on
+	// its exit path, but a double-close is a quic-go no-op, not an
+	// error, so this is cheap insurance against a future DispatchConn
+	// change that forgets.
+	_ = conn.CloseWithError(0, "server: dispatch loop returned")
 }
 
 // Dial opens a QUIC connection to peer.Host, runs the

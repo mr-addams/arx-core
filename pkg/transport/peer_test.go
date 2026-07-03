@@ -801,6 +801,97 @@ func TestSendLoopChannelCloseDrainsWithErrPeerUnavailable(t *testing.T) {
 	}
 }
 
+// TestRouterTelemetryHandlerDispatchesRegisteredQueue is the C2 happy
+// path: an EventForward frame whose queue_name matches a registered
+// InboundHandler is delivered to it verbatim.
+func TestRouterTelemetryHandlerDispatchesRegisteredQueue(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	h := &captureInboundHandler{}
+	if err := tr.RegisterInboundQueue("edge-raw", h); err != nil {
+		t.Fatalf("RegisterInboundQueue: %v", err)
+	}
+	router := routerTelemetryHandler{t: tr}
+
+	frame := &pb.Frame{
+		ProtocolVersion: CurrentProtocolVersion,
+		Body: &pb.Frame_EventForward{
+			EventForward: &pb.EventForward{QueueName: "edge-raw", Payload: []byte("hi")},
+		},
+	}
+	if err := router.HandleTelemetry(frame); err != nil {
+		t.Fatalf("HandleTelemetry: %v", err)
+	}
+
+	got := h.received()
+	if len(got) != 1 || got[0] != frame {
+		t.Errorf("handler received %v, want exactly [frame]", got)
+	}
+}
+
+// TestRouterTelemetryHandlerUnregisteredQueueRecordsDrop is the C2 +
+// C1a integration: an EventForward frame for an unregistered
+// queue_name is NOT delivered anywhere, returns nil (graceful), and
+// increments the unknown-queue drop counter — the visible-misconfig
+// path per Konstantin's OQ2 decision.
+func TestRouterTelemetryHandlerUnregisteredQueueRecordsDrop(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	router := routerTelemetryHandler{t: tr}
+
+	frame := &pb.Frame{
+		ProtocolVersion: CurrentProtocolVersion,
+		Body: &pb.Frame_EventForward{
+			EventForward: &pb.EventForward{QueueName: "typo-name", Payload: []byte("hi")},
+		},
+	}
+	if err := router.HandleTelemetry(frame); err != nil {
+		t.Errorf("HandleTelemetry(unregistered queue) = %v, want nil (graceful drop)", err)
+	}
+
+	drops := tr.UnknownQueueDrops()
+	if drops["typo-name"] != 1 {
+		t.Errorf("UnknownQueueDrops()[%q] = %d, want 1", "typo-name", drops["typo-name"])
+	}
+}
+
+// TestRouterTelemetryHandlerLegacyFramesSilent is the C2 forward-
+// compat path: v0.1.0 legacy frame types (Heartbeat, TelemetryBatch,
+// Alert) are dropped silently — no InboundHandler call, no
+// unknown-queue counter increment, nil error. This is the "rolling
+// upgrade, not misconfig" branch (see routerTelemetryHandler's type
+// doc) — asserting the counter stays at zero is what actually proves
+// this path is distinct from the unregistered-queue_name path above.
+func TestRouterTelemetryHandlerLegacyFramesSilent(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	router := routerTelemetryHandler{t: tr}
+
+	frames := []*pb.Frame{
+		{ProtocolVersion: 1, Body: &pb.Frame_Heartbeat{Heartbeat: &pb.Heartbeat{SenderNodeId: "n"}}},
+		{ProtocolVersion: 1, Body: &pb.Frame_TelemetryBatch{TelemetryBatch: &pb.TelemetryBatch{SenderNodeId: "n"}}},
+		{ProtocolVersion: 1, Body: &pb.Frame_Alert{Alert: &pb.Alert{SenderNodeId: "n", RuleId: "r"}}},
+	}
+	for _, frame := range frames {
+		t.Run(bodyTypeName(frame.Body), func(t *testing.T) {
+			if err := router.HandleTelemetry(frame); err != nil {
+				t.Errorf("HandleTelemetry(%s) = %v, want nil", bodyTypeName(frame.Body), err)
+			}
+		})
+	}
+
+	drops := tr.UnknownQueueDrops()
+	if len(drops) != 0 {
+		t.Errorf("UnknownQueueDrops() = %v after legacy frames, want empty (legacy path must not touch the drop counter)", drops)
+	}
+}
+
 // ========================== R3 tests ==========================
 
 // captureTelemetryHandler is the test-injection variant

@@ -191,6 +191,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2600,6 +2601,373 @@ func TestSendToPeerEndToEndLoopback(t *testing.T) {
 	}
 	if string(ef.EventForward.Payload) != "end-to-end via SendToPeer" {
 		t.Errorf("EventForward.Payload = %q, want %q", ef.EventForward.Payload, "end-to-end via SendToPeer")
+	}
+}
+
+// ========================== Flow 004 Group C — receive router ====
+
+// captureInboundHandler is a C1 test double: records every frame it
+// receives so a test can assert exactly what the router delivered.
+type captureInboundHandler struct {
+	mu     sync.Mutex
+	frames []*pb.Frame
+}
+
+func (h *captureInboundHandler) HandleInbound(frame *pb.Frame) error {
+	h.mu.Lock()
+	h.frames = append(h.frames, frame)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *captureInboundHandler) received() []*pb.Frame {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]*pb.Frame, len(h.frames))
+	copy(out, h.frames)
+	return out
+}
+
+// TestRegisterInboundQueueRoundTrip is the C1 happy path: register
+// then lookupInbound returns the same handler.
+func TestRegisterInboundQueueRoundTrip(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	h := &captureInboundHandler{}
+
+	if err := tr.RegisterInboundQueue("edge-raw", h); err != nil {
+		t.Fatalf("RegisterInboundQueue: %v", err)
+	}
+	got := tr.lookupInbound("edge-raw")
+	if got != InboundHandler(h) {
+		t.Errorf("lookupInbound(%q) = %v, want %v", "edge-raw", got, h)
+	}
+}
+
+// TestRegisterInboundQueueDuplicateErrors is the C1 duplicate-name
+// case: a second registration under the same name is rejected rather
+// than silently overwriting the first (which would make frames meant
+// for the first registrant vanish into the second).
+func TestRegisterInboundQueueDuplicateErrors(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := tr.RegisterInboundQueue("edge-raw", &captureInboundHandler{}); err != nil {
+		t.Fatalf("first RegisterInboundQueue: %v", err)
+	}
+	err = tr.RegisterInboundQueue("edge-raw", &captureInboundHandler{})
+	if !errors.Is(err, ErrAlreadyRegistered) {
+		t.Errorf("second RegisterInboundQueue = %v, want ErrAlreadyRegistered", err)
+	}
+}
+
+// TestDeregisterInboundQueueRemovesHandler is the C1 teardown path:
+// after DeregisterInboundQueue, lookupInbound returns nil for that
+// name. DeregisterInboundQueue on a never-registered name is a no-op
+// (idempotent teardown).
+func TestDeregisterInboundQueueRemovesHandler(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := tr.RegisterInboundQueue("edge-raw", &captureInboundHandler{}); err != nil {
+		t.Fatalf("RegisterInboundQueue: %v", err)
+	}
+
+	tr.DeregisterInboundQueue("edge-raw")
+	if got := tr.lookupInbound("edge-raw"); got != nil {
+		t.Errorf("lookupInbound after Deregister = %v, want nil", got)
+	}
+
+	// Idempotent: deregistering an unknown name must not panic.
+	tr.DeregisterInboundQueue("never-registered")
+}
+
+// TestLookupInboundBeforeAnyRegistration is the C1 lazy-init edge:
+// lookupInbound on a fresh Transport (inbound map still nil) returns
+// nil rather than panicking on a nil-map read.
+func TestLookupInboundBeforeAnyRegistration(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got := tr.lookupInbound("anything"); got != nil {
+		t.Errorf("lookupInbound before any registration = %v, want nil", got)
+	}
+}
+
+// TestRegisterInboundQueueWorksBeforeRun is the C1 lifecycle-
+// independence contract: unlike roster (Run-scoped), inbound
+// registration works whether or not Run has ever been called — a
+// TransportQueue may be constructed by the product bootstrap before
+// or after transport.Run starts.
+func TestRegisterInboundQueueWorksBeforeRun(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// No Run call at all — roster stays nil (SendToPeer would
+	// reject), but RegisterInboundQueue must still succeed.
+	if err := tr.RegisterInboundQueue("edge-raw", &captureInboundHandler{}); err != nil {
+		t.Errorf("RegisterInboundQueue before Run = %v, want nil", err)
+	}
+}
+
+// TestInboundRouterConcurrentAccess is the C1 race-free contract:
+// concurrent RegisterInboundQueue (distinct names), lookupInbound, and
+// DeregisterInboundQueue calls do not race. Run under -race.
+func TestInboundRouterConcurrentAccess(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name := fmt.Sprintf("queue-%d", i)
+			_ = tr.RegisterInboundQueue(name, &captureInboundHandler{})
+			_ = tr.lookupInbound(name)
+			tr.DeregisterInboundQueue(name)
+		}()
+	}
+	wg.Wait()
+}
+
+// TestRecordUnknownQueueDropCountsAndRateLimitsWarn is the C1a
+// contract: every call increments the per-name counter, but the WARN
+// log is emitted at most once per unknownQueueWarnInterval — verified
+// here by monkey-patching the interval down to something a test can
+// wait out without a real 30s sleep... actually, we drive the rate
+// limit via the recorded unknownQueueWarnAt timestamp directly
+// (same-package field access) rather than sleeping, so the test stays
+// fast and deterministic.
+func TestRecordUnknownQueueDropCountsAndRateLimitsWarn(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	log := &captureLogger{}
+	tr = tr.WithLogger(log)
+
+	for i := 0; i < 5; i++ {
+		tr.recordUnknownQueueDrop("typo")
+	}
+
+	drops := tr.UnknownQueueDrops()
+	if drops["typo"] != 5 {
+		t.Errorf("UnknownQueueDrops()[%q] = %d, want 5", "typo", drops["typo"])
+	}
+	if len(log.warnings) != 1 {
+		t.Fatalf("len(log.warnings) = %d, want exactly 1 (rate-limited)", len(log.warnings))
+	}
+
+	// Rewind the rate-limit clock past the interval (same-package
+	// field access — the deterministic alternative to a real sleep)
+	// and confirm the 6th call emits a second WARN.
+	tr.inboundMu.Lock()
+	tr.unknownQueueWarnAt["typo"] = time.Now().Add(-unknownQueueWarnInterval - time.Second)
+	tr.inboundMu.Unlock()
+
+	tr.recordUnknownQueueDrop("typo")
+	drops = tr.UnknownQueueDrops()
+	if drops["typo"] != 6 {
+		t.Errorf("UnknownQueueDrops()[%q] = %d, want 6", "typo", drops["typo"])
+	}
+	if len(log.warnings) != 2 {
+		t.Errorf("len(log.warnings) = %d, want 2 after rate-limit window elapsed", len(log.warnings))
+	}
+}
+
+// TestHandleAcceptedConnRoutesEventForward is the C3 end-to-end
+// integration test: a REAL server Transport.Listen (not bypassed, so
+// handleAcceptedConn's rewritten dispatch is actually exercised) plus
+// a real client SendToPeer delivers an EventForward frame to the
+// server-side registered InboundHandler. This is the test that proves
+// B (send-half) + C1/C1a (router storage) + C2 (dispatch logic) + C3
+// (listener wiring) compose correctly — R3's listener-side follow-up,
+// closed.
+//
+// A second frame for an unregistered queue_name is also sent, proving
+// the unknown-queue path (C1a) is reachable through the same real
+// listener path, not just through routerTelemetryHandler called
+// directly (as TestRouterTelemetryHandlerUnregisteredQueueRecordsDrop
+// already covers in isolation).
+func TestHandleAcceptedConnRoutesEventForward(t *testing.T) {
+	serverDir := t.TempDir()
+	clientDir := t.TempDir()
+
+	serverTr, err := New(validConfig(t, serverDir))
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+	clientTr, err := New(validConfig(t, clientDir))
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	// Register the InboundHandler BEFORE any frame can possibly
+	// arrive (Dial has not even started yet) — this keeps the test
+	// deterministic rather than racing registration against
+	// delivery.
+	h := &captureInboundHandler{}
+	if err := serverTr.RegisterInboundQueue("edge-raw", h); err != nil {
+		t.Fatalf("RegisterInboundQueue: %v", err)
+	}
+
+	listenCtx, cancelListen := context.WithCancel(context.Background())
+	t.Cleanup(cancelListen)
+	listenErrCh := make(chan error, 1)
+	go func() {
+		listenErrCh <- serverTr.Listen(listenCtx)
+	}()
+
+	// Poll for the listener to bind (same pattern as
+	// TestListenDialLoopbackHandshake).
+	deadline := time.Now().Add(2 * time.Second)
+	var addr *net.UDPAddr
+	for time.Now().Before(deadline) {
+		serverTr.listenerMu.Lock()
+		ln := serverTr.listener
+		serverTr.listenerMu.Unlock()
+		if ln != nil {
+			udp, ok := ln.Addr().(*net.UDPAddr)
+			if !ok {
+				t.Fatalf("listener.Addr() is %T, want *net.UDPAddr", ln.Addr())
+			}
+			addr = udp
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == nil {
+		t.Fatal("server listener did not bind within 2s")
+	}
+	target := addr.String()
+
+	clientConn, err := clientTr.Dial(context.Background(), PeerConfig{Host: target})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = clientConn.CloseWithError(0, "test cleanup") })
+
+	// Wire the client side's send-half by hand (same pattern as
+	// TestSendToPeerEndToEndLoopback) — this test's focus is the
+	// SERVER side's C3 wiring, so the client side is set up as
+	// minimally as possible rather than running a full peer.run.
+	p := NewPeer(PeerConfig{Host: target})
+	p.sendMu.Lock()
+	p.conn = clientConn
+	p.sendCh = make(chan sendJob, sendBufferSize)
+	sendCh := p.sendCh
+	p.sendMu.Unlock()
+	sendLoopCtx, sendLoopCancel := context.WithCancel(context.Background())
+	t.Cleanup(sendLoopCancel)
+	go p.sendLoop(sendLoopCtx, clientConn, sendCh, discardPeerDebugLogger{})
+
+	clientTr.rosterMu.Lock()
+	clientTr.roster = map[string]*Peer{target: p}
+	clientTr.rosterMu.Unlock()
+
+	// Registered-queue frame: must reach h.
+	okFrame := &pb.Frame{
+		ProtocolVersion: CurrentProtocolVersion,
+		Body: &pb.Frame_EventForward{
+			EventForward: &pb.EventForward{QueueName: "edge-raw", Payload: []byte("routed via C3")},
+		},
+	}
+	if err := clientTr.SendToPeer(context.Background(), target, okFrame); err != nil {
+		t.Fatalf("SendToPeer(registered queue): %v", err)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(h.received()) > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := h.received()
+	if len(got) != 1 {
+		t.Fatalf("handler received %d frames within 5s, want 1", len(got))
+	}
+	ef, ok := got[0].Body.(*pb.Frame_EventForward)
+	if !ok {
+		t.Fatalf("received frame Body = %T, want *pb.Frame_EventForward", got[0].Body)
+	}
+	if string(ef.EventForward.Payload) != "routed via C3" {
+		t.Errorf("payload = %q, want %q", ef.EventForward.Payload, "routed via C3")
+	}
+
+	// Unregistered-queue frame: must NOT reach h, and must bump the
+	// server's unknown-queue drop counter — reachable through the
+	// real listener path, not just a direct routerTelemetryHandler
+	// call.
+	badFrame := &pb.Frame{
+		ProtocolVersion: CurrentProtocolVersion,
+		Body: &pb.Frame_EventForward{
+			EventForward: &pb.EventForward{QueueName: "no-such-queue", Payload: []byte("should drop")},
+		},
+	}
+	if err := clientTr.SendToPeer(context.Background(), target, badFrame); err != nil {
+		t.Fatalf("SendToPeer(unregistered queue): %v", err)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if serverTr.UnknownQueueDrops()["no-such-queue"] > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if drops := serverTr.UnknownQueueDrops()["no-such-queue"]; drops != 1 {
+		t.Errorf("server UnknownQueueDrops()[%q] = %d, want 1", "no-such-queue", drops)
+	}
+	if got := h.received(); len(got) != 1 {
+		t.Errorf("handler received %d frames after the unregistered-queue send, want still 1 (unaffected)", len(got))
+	}
+
+	// Teardown: cancel the listen ctx and confirm Listen returns
+	// cleanly (goroutine leak-free — handleAcceptedConn's DispatchConn
+	// call must observe ctx cancellation and exit, not hang).
+	cancelListen()
+	select {
+	case err := <-listenErrCh:
+		if err != nil {
+			t.Errorf("Listen returned %v on cancel; want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Listen did not return within 2s of ctx cancel")
+	}
+}
+
+// TestUnknownQueueDropsSnapshotIsACopy is the C1a isolation contract:
+// UnknownQueueDrops returns independent int64 values, not shared
+// pointers — mutating the returned map must not affect the transport's
+// internal counters (or a future call's snapshot).
+func TestUnknownQueueDropsSnapshotIsACopy(t *testing.T) {
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	tr.recordUnknownQueueDrop("q1")
+
+	snap := tr.UnknownQueueDrops()
+	snap["q1"] = 9999
+	snap["q2"] = 42
+
+	fresh := tr.UnknownQueueDrops()
+	if fresh["q1"] != 1 {
+		t.Errorf("mutating a snapshot affected internal state: fresh[q1] = %d, want 1", fresh["q1"])
+	}
+	if _, ok := fresh["q2"]; ok {
+		t.Error("mutating a snapshot injected a new key into internal state")
 	}
 }
 
