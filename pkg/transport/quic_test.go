@@ -2785,6 +2785,126 @@ func TestRecordUnknownQueueDropCountsAndRateLimitsWarn(t *testing.T) {
 	}
 }
 
+// ========================== Flow 004 Group D — heartbeat sender ====
+
+// TestHeartbeatLoopSendsFrames is the D5 happy path: heartbeatLoop
+// sends a Heartbeat frame to every peer in its roster on each tick.
+// The test shrinks the package-level heartbeatInterval var (the
+// established same-package test-injection pattern peer.go's backoff
+// fields already use) so it does not need to wait out the real 10s
+// production interval. Verification reads the raw wire frame directly
+// (no router involved — routerTelemetryHandler intentionally has no
+// consumer for Heartbeat, see its type doc) via AcceptUniStream, the
+// same primitive TestSendLoopDeliversFrame (B4) uses.
+func TestHeartbeatLoopSendsFrames(t *testing.T) {
+	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	original := heartbeatInterval
+	heartbeatInterval = 20 * time.Millisecond
+	t.Cleanup(func() { heartbeatInterval = original })
+
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "loopback-peer"})
+	p.sendMu.Lock()
+	p.conn = clientConn
+	p.sendCh = make(chan sendJob, sendBufferSize)
+	sendCh := p.sendCh
+	p.sendMu.Unlock()
+	sendLoopCtx, sendLoopCancel := context.WithCancel(context.Background())
+	defer sendLoopCancel()
+	go p.sendLoop(sendLoopCtx, clientConn, sendCh, discardPeerDebugLogger{})
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"loopback-peer": p}
+	tr.rosterMu.Unlock()
+
+	heartbeatCtx, heartbeatCancel := context.WithCancel(context.Background())
+	loopDone := make(chan struct{})
+	go func() {
+		tr.heartbeatLoop(heartbeatCtx, []*Peer{p})
+		close(loopDone)
+	}()
+
+	acceptCtx, acceptCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer acceptCancel()
+	stream, err := serverConn.AcceptUniStream(acceptCtx)
+	if err != nil {
+		t.Fatalf("serverConn.AcceptUniStream: %v", err)
+	}
+	raw, err := readFrame(stream)
+	if err != nil {
+		t.Fatalf("readFrame: %v", err)
+	}
+	decoded, err := DecodeFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeFrame: %v", err)
+	}
+	hb, ok := decoded.Body.(*pb.Frame_Heartbeat)
+	if !ok {
+		t.Fatalf("decoded.Body = %T, want *pb.Frame_Heartbeat", decoded.Body)
+	}
+	if hb.Heartbeat.SenderNodeId != tr.Identity().Fingerprint() {
+		t.Errorf("Heartbeat.SenderNodeId = %q, want %q", hb.Heartbeat.SenderNodeId, tr.Identity().Fingerprint())
+	}
+	if decoded.ProtocolVersion != CurrentProtocolVersion {
+		t.Errorf("Heartbeat frame ProtocolVersion = %d, want %d", decoded.ProtocolVersion, CurrentProtocolVersion)
+	}
+
+	// ctx cancel stops the ticker; the goroutine must return
+	// (leak-free), verified by waiting on loopDone rather than just
+	// trusting the cancel call.
+	heartbeatCancel()
+	select {
+	case <-loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeatLoop did not return within 2s of ctx cancel (goroutine leak)")
+	}
+}
+
+// TestHeartbeatLoopSkipsUnavailablePeerSilently is the D5 "best
+// effort" contract: a peer with no live sendCh (idle/backoff — the
+// same state TestSendToPeerBackoffUnavailable exercises directly on
+// SendToPeer) does not make heartbeatLoop panic, error, or block; the
+// tick is simply skipped for that peer and the loop continues.
+func TestHeartbeatLoopSkipsUnavailablePeerSilently(t *testing.T) {
+	original := heartbeatInterval
+	heartbeatInterval = 20 * time.Millisecond
+	t.Cleanup(func() { heartbeatInterval = original })
+
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// p.sendCh is nil by construction — SendToPeer will return
+	// ErrPeerUnavailable for every tick.
+	p := NewPeer(PeerConfig{Host: "offline-peer"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	loopDone := make(chan struct{})
+	go func() {
+		tr.heartbeatLoop(ctx, []*Peer{p})
+		close(loopDone)
+	}()
+
+	// Let a few ticks elapse — the goroutine must survive them
+	// without panicking (the only real assertion here: no crash,
+	// no deadlock).
+	time.Sleep(80 * time.Millisecond)
+
+	cancel()
+	select {
+	case <-loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeatLoop did not return within 2s of ctx cancel (goroutine leak)")
+	}
+}
+
 // TestHandleAcceptedConnRoutesEventForward is the C3 end-to-end
 // integration test: a REAL server Transport.Listen (not bypassed, so
 // handleAcceptedConn's rewritten dispatch is actually exercised) plus

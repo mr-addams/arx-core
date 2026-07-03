@@ -759,13 +759,20 @@ func (noopTelemetryHandler) HandleTelemetry(*pb.Frame) error { return nil }
 //     misconfiguration (sender and receiver disagree on the queue's
 //     name). Per Konstantin's OQ2 decision this is NOT silent —
 //     recordUnknownQueueDrop (C1a) counts it and rate-limit-WARNs.
-//   - Any v0.1.0 legacy frame (Heartbeat, TelemetryBatch, Alert) or
-//     an unrecognised future body type: silent. A v2 node never emits
-//     these on the telemetry stream (only EventForward), so seeing
-//     one means the peer is running v0.1.0 (rolling-upgrade, an
-//     EXPECTED transient state, not a misconfiguration) — logging it
-//     the same way as the unknown-queue_name case would train
-//     operators to ignore the WARN that actually matters.
+//   - Heartbeat, TelemetryBatch, Alert, or an unrecognised future
+//     body type: silent. This covers two distinct — but equally
+//     unremarkable — situations, which is exactly why grouping them
+//     is correct rather than sloppy: (1) Alert is v0.1.0-only (v2
+//     nodes never emit it, per D-1 — EventForward superseded it), so
+//     seeing one means a v1 peer mid rolling-upgrade, an EXPECTED
+//     transient state; (2) Heartbeat IS still emitted by v2 nodes
+//     (Flow 004 D-5's sender), but has no queue_name and therefore no
+//     InboundHandler to route to — no consumer for raw liveness
+//     beacons is wired up in this flow (same "arxsentinel wires real
+//     handlers later" deferral Flow 003 already documented for
+//     Heartbeat receipt). In both cases, logging at the same level as
+//     the unknown-queue_name case would train operators to ignore the
+//     WARN that actually matters.
 type routerTelemetryHandler struct {
 	t *Transport
 }

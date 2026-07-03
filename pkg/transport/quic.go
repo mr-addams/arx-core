@@ -411,6 +411,21 @@ type sendJob struct {
 // simplicity first, no premature per-deployment tuning knob).
 const sendBufferSize = 100
 
+// processMonotonicEpoch is a fixed reference point captured once at
+// package init, used to derive a monotonic_clock_ms value for
+// outbound frames (Heartbeat's D-5 sender is the first real producer,
+// Ping/Pong's sender is a future flow). time.Since(processMonotonicEpoch)
+// reads Go's internal monotonic clock reading (attached to every
+// time.Time by runtime.nanotime, per the time package's docs) rather
+// than wall-clock time — exactly the "does not jump backwards, delta-
+// measurement only" contract every monotonic_clock_ms field in
+// PROTOCOL.md documents. A plain time.Now().UnixMilli() would be
+// wrong here: UnixMilli strips the monotonic reading and returns
+// wall-clock milliseconds, which CAN jump (NTP step, manual clock
+// change) — precisely what these fields promise the receiver they
+// will not do.
+var processMonotonicEpoch = time.Now()
+
 // New constructs a Transport from cfg.
 //
 // Steps (Q1 + K1):
@@ -867,6 +882,17 @@ func (t *Transport) Run(ctx context.Context) error {
 		}()
 	}
 
+	// Start the Flow 004 D-5 heartbeat sender. One goroutine covers
+	// every configured peer (a single shared ticker, not one per
+	// peer) — the per-peer fan-out happens inside heartbeatLoop on
+	// each tick. Started after the peer.run goroutines above so a
+	// heartbeat is never sent before a peer has had a chance to
+	// begin dialing (not a correctness requirement — SendToPeer
+	// would just return ErrPeerUnavailable either way — but it keeps
+	// the startup log ordering sensible for an operator reading it
+	// top to bottom).
+	go t.heartbeatLoop(ctx, roster)
+
 	// Block until ctx is cancelled. On cancel, return
 	// nil: the accept loop and peer goroutines will
 	// observe ctx.Done() on their next iteration and
@@ -877,6 +903,62 @@ func (t *Transport) Run(ctx context.Context) error {
 	// ceremony.
 	<-ctx.Done()
 	return nil
+}
+
+// heartbeatInterval is the tick period for the Flow 004 D-5 heartbeat
+// sender. Not exposed via Config — this is a package-level var (not a
+// const) purely so a same-package test can shrink it before calling
+// Run/heartbeatLoop (the standard test-injection pattern this package
+// already uses for peer.go's backoff fields); production code never
+// touches it. Karpathy #2: the actual v0.1.0 policy is this one fixed
+// value, not a per-deployment tuning knob.
+var heartbeatInterval = 10 * time.Second
+
+// heartbeatLoop is the Flow 004 D-5 heartbeat sender: one goroutine,
+// started by Run, that periodically sends a Heartbeat frame to every
+// configured peer. Flow 003 shipped Heartbeat as a wire message type
+// (D27 §2, "the smallest possible telemetry primitive") and the
+// RECEIVE side (routerTelemetryHandler silently accepting it), but no
+// sender — v0.1.0's TASKS explicitly deferred "arxsentinel wires real
+// handlers later", which in hindsight covered the send side too. This
+// closes that gap using the send-half B built.
+//
+// ctx cancellation stops the ticker and returns; a peer that is
+// currently unreachable (ErrPeerUnavailable) is skipped silently on
+// that tick — the transport already logs a peer's dial failures via
+// peer.run's debug trace, so a heartbeat's own failure to reach a
+// known-down peer would be pure noise, not new information. Other
+// SendToPeer errors (ErrPeerBufferFull, ctx cancellation racing the
+// send) are equally expected transient conditions and are also
+// swallowed — a heartbeat is a best-effort liveness beacon, not a
+// delivery-guaranteed message.
+func (t *Transport) heartbeatLoop(ctx context.Context, roster []*Peer) {
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+
+	senderID := t.identity.Fingerprint()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			frame := &pb.Frame{
+				ProtocolVersion: CurrentProtocolVersion,
+				Body: &pb.Frame_Heartbeat{
+					Heartbeat: &pb.Heartbeat{
+						SenderNodeId:     senderID,
+						MonotonicClockMs: uint64(time.Since(processMonotonicEpoch).Milliseconds()),
+					},
+				},
+			}
+			for _, p := range roster {
+				// Best-effort: see the function doc for why every
+				// error path here is intentionally silent.
+				_ = t.SendToPeer(ctx, p.Host(), frame)
+			}
+		}
+	}
 }
 
 // SendToPeer sends frame to the peer identified by peerHost over that
