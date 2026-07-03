@@ -190,7 +190,7 @@ func TestNewPeerBackoffDefaults(t *testing.T) {
 }
 
 // TestNewPeerSendHalfIdleState is the Flow 004 B2 zero-value contract:
-// a freshly constructed Peer has both conn and sendCh nil (the "idle,
+// a freshly constructed Peer has both conn and lanes nil (the "idle,
 // nothing to send to" state SendToPeer checks for). The two fields are
 // asserted together because B3/B4 always set/clear them as a pair —
 // a Peer with one nil and the other non-nil would be an invariant
@@ -200,21 +200,21 @@ func TestNewPeerSendHalfIdleState(t *testing.T) {
 	p := NewPeer(PeerConfig{Host: "x", Fingerprint: "y"})
 
 	p.sendMu.Lock()
-	conn, sendCh := p.conn, p.sendCh
+	conn, lanes := p.conn, p.lanes
 	p.sendMu.Unlock()
 
 	if conn != nil {
 		t.Errorf("NewPeer(...).conn = %v, want nil", conn)
 	}
-	if sendCh != nil {
-		t.Errorf("NewPeer(...).sendCh = %v, want nil", sendCh)
+	if lanes != nil {
+		t.Errorf("NewPeer(...).lanes = %v, want nil", lanes)
 	}
 }
 
 // TestPeerSendHalfFieldsUnderMutex is a direct read/write-under-sendMu
-// sanity check: setting conn/sendCh under sendMu and reading them back
-// under sendMu round-trips correctly. This is the Go test-injection
-// pattern the file-level comment documents (peer_test.go is in package
+// sanity check: setting lanes under sendMu and reading them back under
+// sendMu round-trips correctly. This is the Go test-injection pattern
+// the file-level comment documents (peer_test.go is in package
 // transport, so unexported field assignment is the standard way to
 // set up B3/B4's preconditions without a real QUIC dial).
 func TestPeerSendHalfFieldsUnderMutex(t *testing.T) {
@@ -222,15 +222,15 @@ func TestPeerSendHalfFieldsUnderMutex(t *testing.T) {
 	ch := make(chan sendJob, sendBufferSize)
 
 	p.sendMu.Lock()
-	p.sendCh = ch
+	p.lanes = map[string]chan sendJob{"q1": ch}
 	p.sendMu.Unlock()
 
 	p.sendMu.Lock()
-	got := p.sendCh
+	got := p.lanes["q1"]
 	p.sendMu.Unlock()
 
 	if got != ch {
-		t.Errorf("sendCh read back = %v, want the channel set above (%v)", got, ch)
+		t.Errorf("lanes[\"q1\"] read back = %v, want the channel set above (%v)", got, ch)
 	}
 }
 
@@ -545,11 +545,13 @@ func setupSendHalfLoopback(t *testing.T) (client *quic.Conn, server *quic.Conn, 
 
 // TestPeerRunConnectedStateHasSendCh is the B3 integration test: once
 // peer.run successfully dials (via a fakeDialer wired to a real
-// loopback conn), conn/sendCh are non-nil while the dispatch loop is
-// running, and both revert to nil once ctx cancellation tears the
-// dispatch loop down. This is peer.run's half of the send-half
-// contract; sendLoop's own frame-handling logic is covered separately
-// below (TestSendLoop*).
+// loopback conn), conn/lanes are non-nil while the dispatch loop is
+// running (lanes as an empty, ready-to-populate map — individual lane
+// channels are created lazily by laneFor, not eagerly by peer.run),
+// and both revert to nil once ctx cancellation tears the dispatch
+// loop down. This is peer.run's half of the send-half contract;
+// sendLaneLoop's own frame-handling logic is covered separately below
+// (TestSendLane*).
 func TestPeerRunConnectedStateHasSendCh(t *testing.T) {
 	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
 	defer cleanup()
@@ -563,24 +565,24 @@ func TestPeerRunConnectedStateHasSendCh(t *testing.T) {
 		runDone <- p.run(ctx, nil, nil, nil)
 	}()
 
-	// Poll until peer.run has published conn/sendCh — it does so
+	// Poll until peer.run has published conn/lanes — it does so
 	// right after the dial succeeds, before running DispatchConn.
 	deadline := time.Now().Add(2 * time.Second)
 	var gotConn *quic.Conn
-	var gotSendCh chan sendJob
+	var gotLanes map[string]chan sendJob
 	for time.Now().Before(deadline) {
 		p.sendMu.Lock()
-		gotConn, gotSendCh = p.conn, p.sendCh
+		gotConn, gotLanes = p.conn, p.lanes
 		p.sendMu.Unlock()
-		if gotConn != nil && gotSendCh != nil {
+		if gotConn != nil && gotLanes != nil {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if gotConn == nil || gotSendCh == nil {
+	if gotConn == nil || gotLanes == nil {
 		cancel()
 		<-runDone
-		t.Fatalf("peer.run did not publish conn/sendCh within 2s (conn=%v sendCh=%v)", gotConn, gotSendCh)
+		t.Fatalf("peer.run did not publish conn/lanes within 2s (conn=%v lanes=%v)", gotConn, gotLanes)
 	}
 
 	cancel()
@@ -591,16 +593,16 @@ func TestPeerRunConnectedStateHasSendCh(t *testing.T) {
 	}
 
 	p.sendMu.Lock()
-	afterConn, afterSendCh := p.conn, p.sendCh
+	afterConn, afterLanes := p.conn, p.lanes
 	p.sendMu.Unlock()
 	if afterConn != nil {
 		t.Errorf("after peer.run returns: conn = %v, want nil", afterConn)
 	}
-	if afterSendCh != nil {
-		t.Errorf("after peer.run returns: sendCh = %v, want nil", afterSendCh)
+	if afterLanes != nil {
+		t.Errorf("after peer.run returns: lanes = %v, want nil", afterLanes)
 	}
 
-	_ = serverConn // accepted but unused in this test — TestSendLoop* reads from it
+	_ = serverConn // accepted but unused in this test — TestSendLane* reads from it
 }
 
 // oneShotDialer is a B3-test dialer that returns a single pre-built
@@ -638,7 +640,7 @@ func TestSendLoopDeliversFrame(t *testing.T) {
 	sendCh := make(chan sendJob, sendBufferSize)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go p.sendLoop(ctx, clientConn, sendCh, discardPeerDebugLogger{})
+	go p.sendLaneLoop(ctx, clientConn, sendCh, discardPeerDebugLogger{})
 
 	frame := &pb.Frame{
 		ProtocolVersion: CurrentProtocolVersion,
@@ -707,7 +709,7 @@ func TestSendLoopQUICErrorReportsAckAndBreaksConn(t *testing.T) {
 	sendCh := make(chan sendJob, sendBufferSize)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go p.sendLoop(ctx, clientConn, sendCh, discardPeerDebugLogger{})
+	go p.sendLaneLoop(ctx, clientConn, sendCh, discardPeerDebugLogger{})
 
 	// Kill the conn so the next OpenUniStreamSync fails.
 	_ = clientConn.CloseWithError(0, "test: force conn failure")
@@ -762,7 +764,7 @@ func TestSendLoopChannelCloseDrainsWithErrPeerUnavailable(t *testing.T) {
 
 	loopDone := make(chan struct{})
 	go func() {
-		p.sendLoop(ctx, clientConn, sendCh, discardPeerDebugLogger{})
+		p.sendLaneLoop(ctx, clientConn, sendCh, discardPeerDebugLogger{})
 		close(loopDone)
 	}()
 

@@ -234,11 +234,11 @@ type Peer struct {
 	// Peer is idle/dialing/backing off (Flow 004 B2 / D-2). Set by
 	// peer.run right after a successful dial, cleared when the R3
 	// dispatch loop returns (conn gone — redialing). Read by
-	// Transport.SendToPeer (via sendCh, not conn directly — see
-	// sendCh below) to decide whether a send is even possible.
+	// Transport.SendToPeer (via lanes, not conn directly — see
+	// lanes below) to decide whether a send is even possible.
 	//
 	// conn is separate state from peerState: peerState answers
-	// "what is this peer doing" for observability, conn/sendCh
+	// "what is this peer doing" for observability, conn/lanes
 	// answer "can I send a frame right now" for SendToPeer. The two
 	// transition together (both set under sendMu in peer.run) but
 	// are read independently — State() takes mu, SendToPeer takes
@@ -246,20 +246,46 @@ type Peer struct {
 	// vice versa.
 	conn *quic.Conn
 
-	// sendCh is the outbound frame queue for the send-half (F1+F2,
-	// D-2). nil whenever conn is nil (the two fields are set/cleared
-	// together). Allocated with capacity sendBufferSize right after
-	// a successful dial; sendLoop (B4) drains it and writes frames
-	// to conn. Transport.SendToPeer (B5) is the only writer.
-	sendCh chan sendJob
+	// lanes is the outbound frame queue for the send-half, ONE
+	// buffered channel per lane key rather than one shared channel
+	// for the whole Peer (Flow 004 isolation fix, post-Group-B
+	// review). Each key is derived from the outbound frame
+	// (laneKeyForFrame — an EventForward's queue_name, or "" for
+	// every other frame type, e.g. Heartbeat). nil whenever conn is
+	// nil; lanes are created lazily (laneFor) on first use per
+	// connection, never pre-allocated for names that never send.
+	//
+	// Why per-lane instead of one shared channel: multiple
+	// TransportQueue instances targeting the SAME peer under
+	// different queue_names used to compete for one 100-slot buffer
+	// and one drain goroutine — a burst on one queue_name could
+	// starve another's buffer space even though the two streams are
+	// logically unrelated. Per-lane channels give each queue_name
+	// its own capacity and its own sendLaneLoop goroutine, so one
+	// busy lane cannot block or crowd out another's throughput or
+	// buffer space. The lanes share nothing but the underlying QUIC
+	// conn, which itself supports many concurrent streams.
+	lanes map[string]chan sendJob
 
-	// sendMu guards conn and sendCh. Separate from the peerState
-	// mutex (mu) because send-half reads (SendToPeer snapshotting
-	// sendCh) must never contend with state-machine reads/writes
+	// connCtx and connDbg are the peer.run-supplied ctx and debug
+	// logger, captured at connect time so laneFor can spawn a new
+	// lane's sendLaneLoop goroutine with the CORRECT connection-
+	// scoped lifetime — not the short-lived, per-call ctx a
+	// particular SendToPeer invocation happens to be using (using
+	// that would tie a long-lived worker goroutine's lifetime to
+	// one caller's ctx, which is wrong: the lane must outlive any
+	// single SendToPeer call and stop only when the connection
+	// itself goes away).
+	connCtx context.Context
+	connDbg peerDebugLogger
+
+	// sendMu guards conn, lanes, connCtx, and connDbg. Separate from
+	// the peerState mutex (mu) because send-half reads (SendToPeer /
+	// laneFor) must never contend with state-machine reads/writes
 	// (State(), setState()) — the two are logically independent
 	// concerns that happen to live on the same struct. peer.run is
-	// the only writer of conn/sendCh; SendToPeer is the only other
-	// reader.
+	// the only writer of these fields; SendToPeer (via laneFor) is
+	// the only other accessor.
 	sendMu sync.Mutex
 }
 
@@ -496,20 +522,21 @@ func (p *Peer) run(
 		p.attempts = 0
 		p.setState(peerStateConnected)
 
-		// Publish conn/sendCh together, under sendMu, BEFORE
-		// starting sendLoop and running DispatchConn.
-		// SendToPeer snapshots sendCh under the same mutex —
-		// publishing both fields atomically (one critical
-		// section) means SendToPeer never observes a
-		// half-set state (non-nil conn, nil sendCh or vice
-		// versa).
+		// Publish conn + an EMPTY lanes map together, under
+		// sendMu, BEFORE running DispatchConn. Lanes are
+		// created lazily by laneFor on first use per queue_name
+		// (or the "" control/heartbeat lane) — there is nothing
+		// to pre-spawn here, unlike the old single-sendCh
+		// design. SendToPeer (via laneFor) checks lanes != nil
+		// under the same mutex — publishing conn/lanes/connCtx/
+		// connDbg together means SendToPeer never observes a
+		// half-set state.
 		p.sendMu.Lock()
 		p.conn = conn
-		p.sendCh = make(chan sendJob, sendBufferSize)
-		sendCh := p.sendCh
+		p.lanes = make(map[string]chan sendJob)
+		p.connCtx = ctx
+		p.connDbg = dbg
 		p.sendMu.Unlock()
-
-		go p.sendLoop(ctx, conn, sendCh, dbg)
 
 		dbg.Debugf("peer.run: connected to %s; running dispatch loop", p.cfg.Host)
 		_ = DispatchConn(ctx, conn, telem, ctrl, dbg)
@@ -521,19 +548,24 @@ func (p *Peer) run(
 		_ = conn.CloseWithError(0, "peer.run: re-dialing")
 
 		// Tear down the send-half now that the conn is
-		// gone. Closing sendCh makes sendLoop's range loop
-		// drain any still-queued jobs (delivering
-		// ErrPeerUnavailable to each — see sendLoop) and
-		// return on its own; we do not join it here because
-		// the drain-and-return is bounded (sendCh has a
-		// fixed capacity, no new writer can appear after we
-		// clear p.sendCh below under the same lock) and
-		// joining would add a synchronisation point with no
-		// correctness benefit.
+		// gone. Closing every lane's channel makes each
+		// sendLaneLoop's range loop drain its own still-
+		// queued jobs (delivering ErrPeerUnavailable to
+		// each — see sendLaneLoop) and return on its own; we
+		// do not join them here for the same reason the
+		// original single-lane design did not: each lane's
+		// drain-and-return is bounded (fixed capacity, no
+		// new writer can appear once laneFor sees p.lanes ==
+		// nil), and joining would add a synchronisation
+		// point with no correctness benefit.
 		p.sendMu.Lock()
-		close(p.sendCh)
+		for _, ch := range p.lanes {
+			close(ch)
+		}
+		p.lanes = nil
 		p.conn = nil
-		p.sendCh = nil
+		p.connCtx = nil
+		p.connDbg = nil
 		p.sendMu.Unlock()
 
 		// After dispatch returns, loop back. If ctx is
@@ -545,30 +577,84 @@ func (p *Peer) run(
 	}
 }
 
-// sendLoop is the send-half worker goroutine for one connected Peer
-// (Flow 004 D-2 / B4). It drains sendCh, opening a fresh QUIC
-// unidirectional stream per job (EventForward frames are small and
-// independent — one stream per frame keeps the framing simple and
+// laneKeyForFrame derives the per-lane isolation key for an outbound
+// frame (isolation fix, post-Group-B review). An EventForward frame's
+// queue_name is a natural, already-existing partition key — different
+// TransportQueue instances targeting the same peer under different
+// names are exactly the case that needs isolation from each other.
+// Every other frame type (Heartbeat, and any future control/telemetry
+// message SendToPeer might carry) has no queue_name concept and shares
+// the "" default lane — there is only ever one Heartbeat sender per
+// peer, so no isolation concern applies there.
+func laneKeyForFrame(f *pb.Frame) string {
+	if ef, ok := f.GetBody().(*pb.Frame_EventForward); ok {
+		return ef.EventForward.GetQueueName()
+	}
+	return ""
+}
+
+// laneFor returns the buffered channel for laneKey on this Peer,
+// creating it (and its dedicated sendLaneLoop goroutine) on first use.
+// Returns ErrPeerUnavailable if the Peer has no live connection
+// (p.lanes == nil — idle, dialing, or backing off).
+//
+// Lazy creation means a Peer that only ever sends Heartbeats never
+// pays for lanes nobody uses, and a newly-configured TransportQueue
+// gets its own isolated lane the moment its first frame goes out —
+// no separate registration step, no coordination with peer.run beyond
+// what SendToPeer already does.
+func (p *Peer) laneFor(laneKey string) (chan sendJob, error) {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.lanes == nil {
+		return nil, ErrPeerUnavailable
+	}
+	if ch, ok := p.lanes[laneKey]; ok {
+		return ch, nil
+	}
+	ch := make(chan sendJob, sendBufferSize)
+	p.lanes[laneKey] = ch
+	go p.sendLaneLoop(p.connCtx, p.conn, ch, p.connDbg)
+	return ch, nil
+}
+
+// sendLaneLoop is the send-half worker goroutine for ONE lane on one
+// connected Peer (Flow 004 D-2 / B4; split into per-lane workers by
+// the isolation fix above laneFor). It drains laneCh, opening a fresh
+// QUIC unidirectional stream per job (EventForward frames are small
+// and independent — one stream per frame keeps the framing simple and
 // matches the telemetry stream's fire-and-forget semantics, D27 §2).
+// Multiple lanes on the same Peer run concurrently, each opening
+// streams on the same underlying conn independently — quic-go
+// supports many concurrent streams per connection, so this is not a
+// contention point.
 //
 // Once a real QUIC error occurs (stream open or write failure), the
-// underlying conn is presumed broken: further jobs are drained with
-// ErrPeerUnavailable instead of attempting a real send, so a caller
-// blocked in SendToPeer never waits out the full ctx deadline just to
-// learn what peer.run already knows (the conn is dead and about to be
-// redialed). The single `for job := range sendCh` loop is also the
-// exit mechanism: when peer.run closes sendCh after DispatchConn
-// returns, the range drains any remaining buffered jobs (delivering
-// ErrPeerUnavailable to each, since conn's fate is already sealed at
-// that point) and then returns — no separate "on close" branch is
-// needed, that is exactly what Go's closed-channel range semantics do.
+// underlying conn is presumed broken: further jobs on THIS lane are
+// drained with ErrPeerUnavailable instead of attempting a real send,
+// so a caller blocked in SendToPeer never waits out the full ctx
+// deadline just to learn what peer.run already knows (the conn is
+// dead and about to be redialed). Other lanes on the same conn reach
+// the same "broken" state independently, on their own next send
+// attempt — there is no shared broken flag across lanes, but since
+// the underlying conn is genuinely dead for everyone, each lane
+// discovers this on its own first send within one OpenUniStreamSync
+// call, not meaningfully slower than a shared flag would be.
+//
+// The single `for job := range laneCh` loop is also the exit
+// mechanism: when peer.run closes every lane's channel after
+// DispatchConn returns, this lane's range drains any remaining
+// buffered jobs (delivering ErrPeerUnavailable to each, since conn's
+// fate is already sealed at that point) and then returns — no
+// separate "on close" branch is needed, that is exactly what Go's
+// closed-channel range semantics do.
 //
 // ackCh is always buffered (capacity 1, see sendJob), so every send to
 // job.ackCh below is non-blocking regardless of whether SendToPeer's
 // caller is still listening.
-func (p *Peer) sendLoop(ctx context.Context, conn *quic.Conn, sendCh chan sendJob, dbg peerDebugLogger) {
+func (p *Peer) sendLaneLoop(ctx context.Context, conn *quic.Conn, laneCh chan sendJob, dbg peerDebugLogger) {
 	broken := false
-	for job := range sendCh {
+	for job := range laneCh {
 		if broken {
 			job.ackCh <- ErrPeerUnavailable
 			continue
@@ -576,8 +662,8 @@ func (p *Peer) sendLoop(ctx context.Context, conn *quic.Conn, sendCh chan sendJo
 
 		stream, err := conn.OpenUniStreamSync(ctx)
 		if err != nil {
-			dbg.Debugf("peer.sendLoop: open uni-stream to %s failed: %v", p.cfg.Host, err)
-			job.ackCh <- fmt.Errorf("sendLoop: open uni-stream: %w", err)
+			dbg.Debugf("peer.sendLaneLoop: open uni-stream to %s failed: %v", p.cfg.Host, err)
+			job.ackCh <- fmt.Errorf("sendLaneLoop: open uni-stream: %w", err)
 			broken = true
 			continue
 		}
@@ -599,8 +685,8 @@ func (p *Peer) sendLoop(ctx context.Context, conn *quic.Conn, sendCh chan sendJo
 		// manual retry loop needed (quic-go's SendStream
 		// implements the standard contract).
 		if _, err := stream.Write(enc); err != nil {
-			dbg.Debugf("peer.sendLoop: write to %s failed: %v", p.cfg.Host, err)
-			job.ackCh <- fmt.Errorf("sendLoop: write frame: %w", err)
+			dbg.Debugf("peer.sendLaneLoop: write to %s failed: %v", p.cfg.Host, err)
+			job.ackCh <- fmt.Errorf("sendLaneLoop: write frame: %w", err)
 			broken = true
 			continue
 		}

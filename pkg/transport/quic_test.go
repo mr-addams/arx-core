@@ -2445,7 +2445,7 @@ func TestSendToPeerBackoffUnavailable(t *testing.T) {
 	}
 
 	p := NewPeer(PeerConfig{Host: "backoff.example:4097"})
-	// p.sendCh is nil by construction (NewPeer's zero value) — this
+	// p.lanes is nil by construction (NewPeer's zero value) — this
 	// is exactly the "idle/backoff" state B5 must reject.
 	tr.rosterMu.Lock()
 	tr.roster = map[string]*Peer{"backoff.example:4097": p}
@@ -2453,17 +2453,19 @@ func TestSendToPeerBackoffUnavailable(t *testing.T) {
 
 	err = tr.SendToPeer(context.Background(), "backoff.example:4097", &pb.Frame{})
 	if !errors.Is(err, ErrPeerUnavailable) {
-		t.Errorf("SendToPeer(nil sendCh) = %v, want ErrPeerUnavailable", err)
+		t.Errorf("SendToPeer(nil lanes) = %v, want ErrPeerUnavailable", err)
 	}
 }
 
-// TestSendToPeerBufferFull is the B5 case (d): a peer whose sendCh is
+// TestSendToPeerBufferFull is the B5 case (d): a peer whose lane is
 // connected but saturated (sendBufferSize jobs already queued, nobody
 // draining) returns ErrPeerBufferFull rather than blocking. The test
-// constructs sendCh directly (capacity sendBufferSize) and fills it
-// without a real sendLoop goroutine — B5's contract is "the channel
-// send is non-blocking with a default case", independent of whether
-// something is on the other end draining it (that is B4's job).
+// constructs the "" lane directly (capacity sendBufferSize, matching
+// laneKeyForFrame's default for a frame with no EventForward body) and
+// fills it without a real sendLaneLoop goroutine — B5's contract is
+// "the channel send is non-blocking with a default case", independent
+// of whether something is on the other end draining it (that is B4's
+// job).
 func TestSendToPeerBufferFull(t *testing.T) {
 	dir := t.TempDir()
 	tr, err := New(validConfig(t, dir))
@@ -2477,7 +2479,7 @@ func TestSendToPeerBufferFull(t *testing.T) {
 		ch <- sendJob{frame: &pb.Frame{}, ackCh: make(chan error, 1)}
 	}
 	p.sendMu.Lock()
-	p.sendCh = ch
+	p.lanes = map[string]chan sendJob{"": ch}
 	p.sendMu.Unlock()
 
 	tr.rosterMu.Lock()
@@ -2490,11 +2492,96 @@ func TestSendToPeerBufferFull(t *testing.T) {
 	}
 }
 
+// TestSendToPeerLaneIsolation is the per-queue_name isolation fix's
+// core proof (post-Group-B review): two TransportQueue-style streams
+// with different queue_names targeting the SAME peer no longer share
+// one buffer. Saturating "q1"'s lane (pre-filled, no goroutine
+// draining it — a deliberately "orphaned" lane, distinct from q2's
+// which gets a real, working sendLaneLoop over a real loopback conn)
+// must NOT prevent a send on "q2" from succeeding — before this fix,
+// both streams funnelled through one shared 100-slot channel and q1's
+// saturation would have made q2's SendToPeer return ErrPeerBufferFull
+// too, even though q2's own traffic was light.
+//
+// Uses a real loopback conn (not a nil placeholder) for q2's lane
+// because laneFor spawns sendLaneLoop unconditionally on first use —
+// a nil conn would nil-deref inside that goroutine the moment q2's
+// frame is delivered to it, which is not a scenario production code
+// can reach (peer.run always publishes conn/lanes/connCtx/connDbg
+// together in one critical section) and would just be a test-harness
+// bug, not a real finding.
+func TestSendToPeerLaneIsolation(t *testing.T) {
+	clientConn, _, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	dir := t.TempDir()
+	tr, err := New(validConfig(t, dir))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "shared.example:4097"})
+	q1Ch := make(chan sendJob, sendBufferSize)
+	for i := 0; i < sendBufferSize; i++ {
+		q1Ch <- sendJob{frame: &pb.Frame{}, ackCh: make(chan error, 1)}
+	}
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
+	p.sendMu.Lock()
+	p.conn = clientConn
+	p.connCtx = connCtx
+	p.connDbg = discardPeerDebugLogger{}
+	// "q1" is pre-saturated with no drain goroutine (isolated failure
+	// mode under test — orphaned on purpose). "q2" is deliberately
+	// ABSENT from the map: laneFor must be able to create it lazily,
+	// with its own real sendLaneLoop, even though another lane on
+	// the same Peer is already full, proving the two lanes do not
+	// share capacity or a creation-time lock that a stuck lane could
+	// hold.
+	p.lanes = map[string]chan sendJob{"q1": q1Ch}
+	p.sendMu.Unlock()
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"shared.example:4097": p}
+	tr.rosterMu.Unlock()
+
+	q1Frame := &pb.Frame{Body: &pb.Frame_EventForward{EventForward: &pb.EventForward{QueueName: "q1"}}}
+	if err := tr.SendToPeer(context.Background(), "shared.example:4097", q1Frame); !errors.Is(err, ErrPeerBufferFull) {
+		t.Fatalf("SendToPeer(q1, saturated) = %v, want ErrPeerBufferFull (test setup invariant)", err)
+	}
+
+	// q2 gets a real, working sendLaneLoop (real conn) — its frame
+	// should be accepted onto its own fresh lane and actually
+	// delivered, unaffected by q1's saturation.
+	q2Frame := &pb.Frame{
+		ProtocolVersion: CurrentProtocolVersion,
+		Body:            &pb.Frame_EventForward{EventForward: &pb.EventForward{QueueName: "q2", Payload: []byte("isolated")}},
+	}
+	if err := tr.SendToPeer(context.Background(), "shared.example:4097", q2Frame); err != nil {
+		t.Fatalf("SendToPeer(q2) = %v, want nil (q1's saturation must not leak into q2's lane)", err)
+	}
+
+	// Confirm q2 really did get its OWN lane, distinct from q1's.
+	p.sendMu.Lock()
+	q2Ch, ok := p.lanes["q2"]
+	q1ChAfter := p.lanes["q1"]
+	p.sendMu.Unlock()
+	if !ok {
+		t.Fatal("laneFor did not create a \"q2\" lane")
+	}
+	if q2Ch == q1ChAfter {
+		t.Fatal("\"q1\" and \"q2\" resolved to the SAME channel — isolation is broken")
+	}
+	if len(q1ChAfter) != sendBufferSize {
+		t.Errorf("q1 lane len = %d, want unchanged at %d (q2 traffic must not drain q1's lane)", len(q1ChAfter), sendBufferSize)
+	}
+}
+
 // TestSendToPeerCtxCancel is the B5 case (f): if ctx is cancelled
 // while SendToPeer is waiting on job.ackCh (the job was accepted onto
-// sendCh but nothing ever acks it — simulating a sendLoop that is
-// stuck or simply has not gotten to this job yet), SendToPeer returns
-// ctx.Err() rather than blocking forever.
+// its lane but nothing ever acks it — simulating a sendLaneLoop that
+// is stuck or simply has not gotten to this job yet), SendToPeer
+// returns ctx.Err() rather than blocking forever.
 func TestSendToPeerCtxCancel(t *testing.T) {
 	dir := t.TempDir()
 	tr, err := New(validConfig(t, dir))
@@ -2503,11 +2590,11 @@ func TestSendToPeerCtxCancel(t *testing.T) {
 	}
 
 	p := NewPeer(PeerConfig{Host: "stuck.example:4097"})
-	// Capacity 1, nobody draining — SendToPeer's own send onto
-	// sendCh succeeds (buffer has room), but nothing ever writes to
+	// Capacity 1, nobody draining — SendToPeer's own send onto the
+	// "" lane succeeds (buffer has room), but nothing ever writes to
 	// job.ackCh, so the ctx-cancel branch is what must fire.
 	p.sendMu.Lock()
-	p.sendCh = make(chan sendJob, 1)
+	p.lanes = map[string]chan sendJob{"": make(chan sendJob, 1)}
 	p.sendMu.Unlock()
 
 	tr.rosterMu.Lock()
@@ -2539,10 +2626,11 @@ func TestSendToPeerCtxCancel(t *testing.T) {
 
 // TestSendToPeerEndToEndLoopback is the B5 case (e): the full happy
 // path over a real loopback QUIC connection, exercising SendToPeer ->
-// sendLoop -> OpenUniStreamSync -> wire -> the peer's AcceptUniStream,
-// with the roster populated exactly as Run would (rather than direct
-// field injection, unlike the error-path tests above — this is the
-// one test that proves B1+B2+B3+B4+B5 compose correctly end to end).
+// sendLaneLoop -> OpenUniStreamSync -> wire -> the peer's
+// AcceptUniStream, with the roster populated exactly as Run would
+// (rather than direct field injection, unlike the error-path tests
+// above — this is the one test that proves B1+B2+B3+B4+B5 compose
+// correctly end to end).
 func TestSendToPeerEndToEndLoopback(t *testing.T) {
 	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
 	defer cleanup()
@@ -2553,14 +2641,20 @@ func TestSendToPeerEndToEndLoopback(t *testing.T) {
 	}
 
 	p := NewPeer(PeerConfig{Host: "loopback-peer"})
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
 	p.sendMu.Lock()
 	p.conn = clientConn
-	p.sendCh = make(chan sendJob, sendBufferSize)
-	sendCh := p.sendCh
+	// Empty, ready-to-populate lanes map — matching what peer.run
+	// publishes right after a successful dial. laneFor (invoked by
+	// SendToPeer below) lazily creates the actual lane channel AND
+	// spawns its sendLaneLoop goroutine on first use, exactly as
+	// production does; this test does not need to pre-create or
+	// hand-spawn anything.
+	p.lanes = make(map[string]chan sendJob)
+	p.connCtx = connCtx
+	p.connDbg = discardPeerDebugLogger{}
 	p.sendMu.Unlock()
-	sendLoopCtx, sendLoopCancel := context.WithCancel(context.Background())
-	defer sendLoopCancel()
-	go p.sendLoop(sendLoopCtx, clientConn, sendCh, discardPeerDebugLogger{})
 
 	tr.rosterMu.Lock()
 	tr.roster = map[string]*Peer{"loopback-peer": p}
@@ -2810,14 +2904,19 @@ func TestHeartbeatLoopSendsFrames(t *testing.T) {
 	}
 
 	p := NewPeer(PeerConfig{Host: "loopback-peer"})
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
 	p.sendMu.Lock()
 	p.conn = clientConn
-	p.sendCh = make(chan sendJob, sendBufferSize)
-	sendCh := p.sendCh
+	// Empty, ready-to-populate lanes map, matching peer.run's post-
+	// dial publish. Heartbeat frames have no EventForward body, so
+	// laneKeyForFrame routes them to the "" lane, which laneFor (via
+	// heartbeatLoop -> SendToPeer) creates lazily on first use — no
+	// manual channel or goroutine needed here.
+	p.lanes = make(map[string]chan sendJob)
+	p.connCtx = connCtx
+	p.connDbg = discardPeerDebugLogger{}
 	p.sendMu.Unlock()
-	sendLoopCtx, sendLoopCancel := context.WithCancel(context.Background())
-	defer sendLoopCancel()
-	go p.sendLoop(sendLoopCtx, clientConn, sendCh, discardPeerDebugLogger{})
 
 	tr.rosterMu.Lock()
 	tr.roster = map[string]*Peer{"loopback-peer": p}
@@ -2881,7 +2980,7 @@ func TestHeartbeatLoopSkipsUnavailablePeerSilently(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	// p.sendCh is nil by construction — SendToPeer will return
+	// p.lanes is nil by construction — SendToPeer will return
 	// ErrPeerUnavailable for every tick.
 	p := NewPeer(PeerConfig{Host: "offline-peer"})
 
@@ -2981,15 +3080,19 @@ func TestHandleAcceptedConnRoutesEventForward(t *testing.T) {
 	// TestSendToPeerEndToEndLoopback) — this test's focus is the
 	// SERVER side's C3 wiring, so the client side is set up as
 	// minimally as possible rather than running a full peer.run.
+	// This test sends frames under two different queue_names below
+	// ("edge-raw" and "no-such-queue"), so lanes must be created
+	// lazily per frame (laneFor) rather than pre-wired to one fixed
+	// channel/goroutine.
 	p := NewPeer(PeerConfig{Host: target})
+	connCtx, connCancel := context.WithCancel(context.Background())
+	t.Cleanup(connCancel)
 	p.sendMu.Lock()
 	p.conn = clientConn
-	p.sendCh = make(chan sendJob, sendBufferSize)
-	sendCh := p.sendCh
+	p.lanes = make(map[string]chan sendJob)
+	p.connCtx = connCtx
+	p.connDbg = discardPeerDebugLogger{}
 	p.sendMu.Unlock()
-	sendLoopCtx, sendLoopCancel := context.WithCancel(context.Background())
-	t.Cleanup(sendLoopCancel)
-	go p.sendLoop(sendLoopCtx, clientConn, sendCh, discardPeerDebugLogger{})
 
 	clientTr.rosterMu.Lock()
 	clientTr.roster = map[string]*Peer{target: p}

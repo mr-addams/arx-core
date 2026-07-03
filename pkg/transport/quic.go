@@ -367,10 +367,10 @@ var (
 
 	// ErrPeerUnavailable is returned by SendToPeer when the peer is
 	// known but not currently connected (idle or in backoff — no
-	// live sendCh). Also returned to any sendJob still queued when
-	// its peer's connection drops mid-flight (peer.run closes
-	// sendCh on redial). This is the normal "peer is down right
-	// now" condition, not a wire-up bug.
+	// live lanes). Also returned to any sendJob still queued when
+	// its peer's connection drops mid-flight (peer.run closes every
+	// lane on redial). This is the normal "peer is down right now"
+	// condition, not a wire-up bug.
 	ErrPeerUnavailable = errors.New("transport: SendToPeer: peer is not connected")
 
 	// ErrPeerBufferFull is returned by SendToPeer when the peer is
@@ -392,10 +392,11 @@ var (
 	ErrAlreadyRegistered = errors.New("transport: RegisterInboundQueue: name already registered")
 )
 
-// sendJob is one outbound frame queued on a Peer's sendCh, plus the
-// channel sendLoop uses to report the outcome back to the caller of
-// SendToPeer. ackCh is always buffered (capacity 1) so sendLoop's send
-// never blocks even if SendToPeer's caller has already given up on ctx
+// sendJob is one outbound frame queued on one of a Peer's lanes, plus
+// the channel sendLaneLoop uses to report the outcome back to the
+// caller of SendToPeer. ackCh is always buffered (capacity 1) so
+// sendLaneLoop's send never blocks even if SendToPeer's caller has
+// already given up on ctx
 // cancellation and stopped reading.
 type sendJob struct {
 	frame *pb.Frame
@@ -977,10 +978,10 @@ func (t *Transport) heartbeatLoop(ctx context.Context, roster []*Peer) {
 //     returned): ErrTransportNotRunning.
 //   - peerHost is not in the configured roster: ErrUnknownPeer.
 //   - The peer is known but not currently connected (idle or backing
-//     off — peer.run has not published a sendCh yet, or cleared it
+//     off — peer.run has not published any lanes yet, or cleared them
 //     after a disconnect): ErrPeerUnavailable.
-//   - The peer is connected but its per-peer send buffer
-//     (sendBufferSize) is saturated: ErrPeerBufferFull.
+//   - The peer is connected but the frame's lane (see laneKeyForFrame)
+//     is saturated (sendBufferSize per lane): ErrPeerBufferFull.
 //   - ctx is cancelled while waiting for sendLoop's outcome:
 //     ctx.Err().
 //
@@ -1000,20 +1001,21 @@ func (t *Transport) SendToPeer(ctx context.Context, peerHost string, frame *pb.F
 		return ErrUnknownPeer
 	}
 
-	// Snapshot sendCh under the Peer's own mutex — peer.run is the
-	// only writer, and it publishes conn+sendCh together (see
-	// peer.run's send-half wiring in peer.go), so a non-nil sendCh
-	// here implies a live conn.
-	p.sendMu.Lock()
-	sendCh := p.sendCh
-	p.sendMu.Unlock()
-	if sendCh == nil {
-		return ErrPeerUnavailable
+	// Look up (or lazily create) the lane for this frame's isolation
+	// key — an EventForward's queue_name, or the shared "" lane for
+	// everything else (Heartbeat, etc). Per-lane channels are the
+	// isolation fix: two TransportQueue instances targeting the same
+	// peer under different queue_names no longer share one buffer or
+	// one drain goroutine (see the lanes field doc on Peer and
+	// laneFor/sendLaneLoop in peer.go for the full rationale).
+	laneCh, err := p.laneFor(laneKeyForFrame(frame))
+	if err != nil {
+		return err
 	}
 
 	job := sendJob{frame: frame, ackCh: make(chan error, 1)}
 	select {
-	case sendCh <- job:
+	case laneCh <- job:
 	default:
 		return ErrPeerBufferFull
 	}
