@@ -87,7 +87,11 @@ over a trusted network (DECISION D24 §5).
 ### Step 3 — Enable and start
 
 Set `Enabled: true` in the config and call `tr.Run(ctx)`. Run blocks until
-the context is cancelled:
+the context is cancelled and, once started, brings up the **full** transport
+runtime: the QUIC listener, one dial/redial goroutine per configured peer,
+the heartbeat sender, the send-half (`SendToPeer`), and the receive-side
+router (`RegisterInboundQueue`) — everything below in this document works
+only after `Run` is called.
 
 ```go
 ctx, cancel := context.WithCancel(context.Background())
@@ -252,6 +256,51 @@ The transport does **NOT** protect against:
   Operators should rate-limit UDP at the firewall.
 
 See [PROTOCOL.md](PROTOCOL.md) for the full security model.
+
+---
+
+## Distributed NCS (Flow 004)
+
+Beyond the identity/TOFU/handshake plumbing above, the transport ships two
+lower-level primitives that `pkg/executor/queue.TransportQueue` builds on to
+give arxsentinel's Named Channel Switch a network-backed queue type
+(`queue.type: transport`) — see [PROTOCOL.md §10](PROTOCOL.md#10-eventforward--distributed-ncs-flow-004)
+for the full wire-level spec:
+
+- **`Transport.SendToPeer(ctx, peerHost, frame)`** — forwards a frame to a
+  configured peer over that peer's live connection. Fire-and-forget: a nil
+  return means the frame was written to the wire, not that the peer
+  processed it.
+- **`Transport.RegisterInboundQueue(name, handler)`** — registers a handler
+  for incoming `EventForward` frames whose `queue_name` matches `name`. The
+  transport's receive-side router (wired into both the listener and dialer
+  paths) demultiplexes by this name.
+
+```go
+// Receiver: register a handler for queue_name "edge-raw".
+type printHandler struct{}
+func (printHandler) HandleInbound(f *pb.Frame) error {
+    ef := f.GetBody().(*pb.Frame_EventForward).EventForward
+    fmt.Printf("received on %q: %s\n", ef.GetQueueName(), ef.GetPayload())
+    return nil
+}
+_ = tr.RegisterInboundQueue("edge-raw", printHandler{})
+
+// Sender: forward bytes to that queue on a specific peer.
+_ = tr.SendToPeer(ctx, "node-b.example.net:4097", &pb.Frame{
+    ProtocolVersion: transport.CurrentProtocolVersion,
+    Body: &pb.Frame_EventForward{EventForward: &pb.EventForward{
+        QueueName: "edge-raw",
+        Payload:   []byte("hello"),
+    }},
+})
+```
+
+Most operators never call these directly — `queue.type: transport` in
+`pkg/executor/queue`'s config wraps both behind the ordinary
+`Push`/`Pop` `queue.Queue` interface, so the rest of the NCS pipeline (sinks,
+sources, executors) is unaware anything crossed a network. See
+`pkg/executor/queue/README.md` for the config shape.
 
 ---
 

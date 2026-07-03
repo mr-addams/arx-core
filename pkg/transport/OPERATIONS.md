@@ -221,7 +221,69 @@ Step 5 have the new fingerprint pinned and will accept the connection.
 
 ---
 
-## 4. Diagnostics
+## 4. Distributed NCS — `queue_name` Routing (Flow 004)
+
+`queue.type: transport` (in `pkg/executor/queue`) forwards a named NCS
+queue's bytes to a peer as an `EventForward` frame carrying that queue's name
+(`queue_name`, PROTOCOL.md §10). Routing is a **flat, operator-managed
+namespace**: the transport never validates that a `queue_name` exists
+anywhere, reserves no names, and does not translate between differently
+named queues on either side.
+
+### The Golden Rule
+
+**The sender's NCS queue name and the receiver's registered inbound queue
+name must match exactly, character for character.** There is no fuzzy
+matching, no aliasing, and no discovery mechanism — if the sender's sink
+config says `name: edge-raw` and the receiver's source config says
+`addr: ncs://edge-collector`, the two will never see each other's frames,
+and every frame the sender pushes is silently... not silently, actually —
+see below.
+
+### Mismatch Is Visible, Not Silent
+
+An `EventForward` frame whose `queue_name` matches no registered
+`InboundHandler` on the receiver is treated as an **operator
+misconfiguration**, not a transient condition:
+
+- `Transport.UnknownQueueDrops()` returns a snapshot `map[string]int64` —
+  per-`queue_name` drop counts. Poll this for metrics/health-check purposes.
+- A WARN is logged at most once per `queue_name` per 30 seconds:
+  ```
+  inbound frame for unregistered queue "edge-collector" dropped (total 47); check queue_name match between sender and receiver
+  ```
+  The rate limit prevents a misconfigured sender retrying at wire speed from
+  flooding the log — but the counter still tracks every single drop.
+
+**Diagnosis procedure:**
+
+1. `grep 'inbound frame for unregistered queue'` in the receiver's log. The
+   quoted name in the message is the `queue_name` the SENDER used.
+2. Compare against the receiver's own config — the `queue.type: transport`
+   entries with `mode: recv` or `mode: both` list the names this node
+   registers.
+3. Fix the mismatch on whichever side is wrong (usually a typo) and restart
+   that node (v0.1.0/v2: no live config reload, DECISION D25).
+
+**By contrast:** a v1 legacy frame (`Heartbeat`, `TelemetryBatch`, `Alert`)
+reaching a v2 node's router is dropped completely silently — no counter, no
+WARN. This is expected rolling-upgrade noise (a v1 peer mid-upgrade), not a
+misconfiguration, and logging it the same way as an unknown `queue_name`
+would train operators to ignore the WARN that actually matters.
+
+### Adding a New Distributed NCS Queue
+
+Order matters: **register the inbound queue on the receiver BEFORE the
+sender starts transmitting.** A frame that arrives before
+`RegisterInboundQueue` has run for that name is dropped (counted, WARNed)
+exactly like a permanent mismatch — the transport has no buffering or replay
+for frames that arrive "too early." In practice this means: start (or
+restart) the receiving node first, confirm it is listening, then start (or
+restart) the sending node.
+
+---
+
+## 5. Diagnostics
 
 ### Reading a TOFU Hard-Reject Alert
 
@@ -268,6 +330,7 @@ corrupted, restore from backup or generate a new key and re-pin on all peers.
 | Challenge outbound failure | `signature verification FAILED` | ERROR |
 | Version mismatch (rolling upgrade) | `dropping frame: unsupported protocol_version` | WARN |
 | TLS verification event | `transport: TLS verify` | ERROR (mismatch) / DEBUG (success) |
+| Distributed NCS `queue_name` mismatch (§4) | `inbound frame for unregistered queue` | WARN (rate-limited 1/30s per name) |
 
 ### Known-Nodes Manual Editing
 
@@ -284,7 +347,7 @@ To manually edit the known-nodes file:
 
 ---
 
-## 5. Known-Nodes File Format
+## 6. Known-Nodes File Format
 
 ### Path
 
@@ -334,7 +397,7 @@ reconfiguration in v0.1.0).
 
 ---
 
-## 6. References
+## 7. References
 
 - **[README.md](README.md)** — quick start, configuration, topology examples.
 - **[PROTOCOL.md](PROTOCOL.md)** — full protocol specification: wire format,
