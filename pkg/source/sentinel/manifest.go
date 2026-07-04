@@ -13,6 +13,10 @@ import "github.com/mr-addams/arx-core/pkg/plugin"
 //	InputType  = TypeNone     — source не принимает внешних данных (читает из NCS singleton)
 //	OutputType = TypeStructured — выдаёт *LogEntry, готовый для parser → processor chain → scoring
 //
+// Manifest не варьируется по mode (metadata регистрируется один раз при init(),
+// до того как известен cfg.Mode конкретного instance) — оба режима (modeThreat,
+// modeRaw, см. source.go) используют одну и ту же декларацию.
+//
 // Теги отражают use case: "sentinel" (подсистема), "ncs" (Named Channel Switch),
 // "pipeline-bridge" (связь двух pipeline'ов), "internal-bus" (внутри-процессная шина).
 func (s *SentinelSource) Manifest() plugin.Manifest {
