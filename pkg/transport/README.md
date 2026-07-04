@@ -226,8 +226,10 @@ chain and the transport package. Key fields:
 | `Enabled` | `bool` | — | `false` | Master gate (DECISION D21). When false, `Run` is a no-op. |
 | `IdentityPath` | `string` | when enabled | — | Path to the Ed25519 private key file. Generated on first start (DECISION D23). |
 | `Listen` | `string` | when enabled | `127.0.0.1:4097` | QUIC bind address. Overridden by env `ARXSENTINEL_TRANSPORT_LISTEN`. |
-| `KnownNodesPath` | `string` | when enabled | — | Path to the TOFU known-nodes file. See [OPERATIONS.md](OPERATIONS.md) for the format. |
+| `KnownNodesPath` | `string` | when enabled | — | Path to the TOFU known-nodes file (fingerprint-keyed since Flow 006). See [OPERATIONS.md](OPERATIONS.md) for the format. |
 | `Peers` | `[]PeerConfig` | — | `[]` | Config-level peer roster. Each entry has `Host` (required) and `Fingerprint` (empty = TOFU on first contact). |
+| `PairingSecret` | `string` | when `Peers` non-empty | — | Flow 006 mesh-wide admission secret. Required by `Validate()` once any peer is configured. See [OPERATIONS.md §1](OPERATIONS.md#pairing-secret-provisioning-flow-006). |
+| `RateLimit` | `RateLimitConfig` | — | zero value (off) | Flow 006 two-tier connection-rate limiting. See [OPERATIONS.md §7](OPERATIONS.md#7-connection-rate-limiting-flow-006-decision-4). |
 
 **Precedence chain for `Listen`:** explicit `cfg.Listen` > env var
 `ARXSENTINEL_TRANSPORT_LISTEN` > built-in default `127.0.0.1:4097`.
@@ -242,8 +244,17 @@ The transport protects against:
   HTTP/3 without deeper inspection.
 - **In-flight tampering** — QUIC + TLS 1.3 AEAD provides integrity and
   confidentiality for every packet.
-- **MITM with un-pinned key** — TOFU hard-reject drops any connection whose
-  fingerprint differs from the pinned value (DECISION D24).
+- **MITM with a rotated/spoofed key** — a recognised fingerprint's
+  ratchet-desync hard-reject drops any connection whose pairing tag matches
+  none of the accepted candidates (Flow 006 Decision 3).
+- **Unauthorized node joining the mesh** — an unrecognised fingerprint must
+  prove knowledge of `PairingSecret` before it is ever pinned (Flow 006
+  Decision 2) — closes the pre-Flow-006 gap where any node that could reach
+  the listener was auto-trusted on first contact.
+- **UDP/handshake flood (partial)** — optional two-tier per-IP rate limiting
+  (Flow 006 Decision 4): a pre-handshake Retry-forcing tier and a
+  post-handshake cooldown tier. Off by default; see
+  [OPERATIONS.md §7](OPERATIONS.md#7-connection-rate-limiting-flow-006-decision-4).
 
 The transport does **NOT** protect against:
 - **Traffic analysis** — packet size, timing, and flow patterns are observable.
@@ -252,8 +263,13 @@ The transport does **NOT** protect against:
 - **Peer compromise after pinning** — an attacker who steals a peer's private
   key after the fingerprint was pinned will pass the TOFU check. Key rotation
   (see [OPERATIONS.md](OPERATIONS.md)) is the mitigation.
-- **UDP-layer DoS** — no rate-limiting or IP allowlist at the transport layer.
-  Operators should rate-limit UDP at the firewall.
+- **Stolen `PairingSecret` with live config access** — the Decision 3 ratchet
+  narrows the blast radius of a STALE leaked secret, not a live one; an
+  attacker who can currently read the config sees the current secret too.
+- **Distributed / high-volume UDP flood** — the rate limiter caps a SINGLE
+  source IP; it is not a distributed-flood defense, and its counters are
+  in-process (reset on restart, not shared across nodes). Rate-limit UDP at
+  the firewall for volumetric attacks.
 
 See [PROTOCOL.md](PROTOCOL.md) for the full security model.
 
