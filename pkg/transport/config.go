@@ -182,6 +182,25 @@ type Config struct {
 	// does not dial from this slice in Q1; R1 turns it into
 	// runtime *Peer objects with state.
 	Peers []PeerConfig
+
+	// PairingSecret is the Flow 006 Decision 2 mesh-wide admission-control
+	// secret: a value configured identically (out-of-band, operator
+	// action) on every node in this mesh. It gates FIRST CONTACT ONLY —
+	// an unrecognised fingerprint must prove knowledge of this secret
+	// (via an HMAC tag riding the existing signed-challenge exchange,
+	// quic.go's runChallengeOutbound/runChallengeInbound) before it is
+	// ever pinned. Required whenever Enabled and len(Peers) > 0 — see
+	// Validate.
+	//
+	// Deliberately mesh-wide, not per-PeerConfig: on the accept side, the
+	// connecting fingerprint is unknown until AFTER the pairing check
+	// would need to run, so a per-peer secret has no way to select which
+	// peer's secret to check against (Decision 2's "Correction during
+	// implementation" in the flow's DECISIONS.md). This means the gate
+	// answers "does this caller know our mesh's bootstrap secret," not
+	// "is this specifically node X" — a coarser guarantee than TOFU's
+	// per-fingerprint pinning that follows once a peer is admitted.
+	PairingSecret string
 }
 
 // applyDefaults resolves defaults and env-var overrides onto a copy
@@ -329,6 +348,18 @@ func (c *Config) Validate() error {
 		if p.Host == "" {
 			return fmt.Errorf("transport: Config.Peers[%d].Host is required when Enabled=true", i)
 		}
+	}
+
+	// PairingSecret (Flow 006 Decision 2): required whenever there is at
+	// least one configured peer — an admission gate that is off by
+	// default does not close the gap it exists for. Deliberately not
+	// required when Peers is empty: a node with no configured peers
+	// dials no one and, per this flow's scope, still needs SOME external
+	// mechanism (operator's own network ACLs) to control who can even
+	// reach its listener — arx-core does not invent a secret for a
+	// mesh that has no declared members yet.
+	if len(c.Peers) > 0 && c.PairingSecret == "" {
+		return fmt.Errorf("transport: Config.PairingSecret is required when Enabled=true and Peers is non-empty (Flow 006 admission control)")
 	}
 
 	return nil

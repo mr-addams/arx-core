@@ -197,3 +197,13 @@ func sha256Sum(b []byte) []byte {
 	digest := sha256.Sum256(b)
 	return digest[:]
 }
+
+// fingerprintOf computes the canonical "sha256:<hex>" fingerprint for an
+// arbitrary Ed25519 public key — the free-function counterpart of
+// Identity.Fingerprint(), which only exposes the LOCAL identity's own
+// (cached) fingerprint. Callers that need to fingerprint a PEER's key
+// (extracted from a presented TLS cert, which the local Identity struct
+// does not own) use this instead.
+func fingerprintOf(pub ed25519.PublicKey) string {
+	return "sha256:" + hex.EncodeToString(sha256Sum(pub))
+}

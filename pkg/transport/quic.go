@@ -69,12 +69,12 @@ package transport
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -127,6 +127,12 @@ const challengeNonceSize = 32
 // ed25519.SignatureSize alias keeps the value local to the
 // transport and self-documenting at call sites.
 const challengeSignatureSize = 64
+
+// challengeHMACSize is the byte length of the Flow 006 Decision 2/3 pairing
+// HMAC tag (HMAC-SHA256 output). Sent immediately after the Ed25519
+// signature in the same challenge-response write, so the reader always
+// consumes exactly challengeSignatureSize+challengeHMACSize bytes.
+const challengeHMACSize = 32
 
 // ========================== Transport ==========================
 
@@ -194,6 +200,17 @@ type Transport struct {
 	// known is the TOFU known-nodes store (D24). Never nil after
 	// a successful New.
 	known *KnownNodes
+
+	// pairingSecret is the Flow 006 Decision 2 mesh-wide admission
+	// secret, copied from Config.PairingSecret at New. Read-only after
+	// construction; used by runMutualChallenge to compute/verify the
+	// pairing HMAC tag on first contact with a peer.
+	pairingSecret string
+
+	// securityCallbacks is the Flow 006 Decision 5 nil-safe hook set.
+	// nil until WithSecurityCallbacks is called; every invocation site
+	// nil-checks both this field and its func member before calling.
+	securityCallbacks *SecurityCallbacks
 
 	// listen is the resolved QUIC bind address (D22). K1's
 	// applyDefaults step fills in env-var / built-in defaults
@@ -525,12 +542,13 @@ func New(cfg Config) (*Transport, error) {
 	known := NewKnownNodes(resolved.KnownNodesPath)
 
 	return &Transport{
-		enabled:    resolved.Enabled,
-		listenFunc: defaultListenFunc,
-		identity:   identity,
-		known:      known,
-		listen:     resolved.Listen,
-		peers:      resolved.Peers,
+		enabled:       resolved.Enabled,
+		listenFunc:    defaultListenFunc,
+		identity:      identity,
+		known:         known,
+		listen:        resolved.Listen,
+		peers:         resolved.Peers,
+		pairingSecret: resolved.PairingSecret,
 		// listener left nil — Q3's Listen fills it in.
 		// logger defaults to DiscardLogger() so a production
 		// caller that never injects a logger has zero log
@@ -1238,6 +1256,21 @@ func (t *Transport) WithLogger(log Logger) *Transport {
 	return t
 }
 
+// WithSecurityCallbacks sets the Flow 006 Decision 5 nil-safe hook set this
+// Transport fires on security-relevant conditions (challenge failure,
+// pinned cross-check mismatch, ratchet desync, informational peer-address
+// change). Returns the receiver for chaining. A production caller that
+// never invokes this sees no behavioural change — every invocation site
+// nil-checks the field before calling.
+//
+// Not safe to call concurrently with Listen / Dial, matching WithLogger's
+// contract: set once at construction time, before any handshake goroutine
+// starts.
+func (t *Transport) WithSecurityCallbacks(cb *SecurityCallbacks) *Transport {
+	t.securityCallbacks = cb
+	return t
+}
+
 // effectiveSigner returns the *Identity the signed-challenge
 // engine should use to sign its OWN challenge responses. Production
 // always returns t.identity; the Q4 forged-key test overrides
@@ -1470,17 +1503,6 @@ func (t *Transport) buildTLSConfig(host string) *tls.Config {
 	// — that is the entire point of building one *tls.Config
 	// per connection.
 	hostForCallback := host
-	identity := t.identity
-	known := t.known
-	// Q4: capture the logger reference so the hard-reject
-	// path can surface the D24 §2 operator alert. Captured
-	// by value (it's an interface) so subsequent calls to
-	// WithLogger do not retroactively change the logger
-	// that an in-flight *tls.Config uses — that would be
-	// a TOCTOU surface on the security gate. The contract
-	// is: set the logger before Listen / Dial, and the
-	// per-connection TLS config picks it up.
-	logRef := t.logger
 
 	return &tls.Config{
 		// Present the self-signed cert. We do not set
@@ -1528,11 +1550,18 @@ func (t *Transport) buildTLSConfig(host string) *tls.Config {
 		// client side this field is ignored.
 		ClientAuth: tls.RequireAnyClientCert,
 
-		// The real verification. Built inline because the
-		// host capture is per-call; the heavier logic
-		// lives in verifyPeerCertificate.
+		// Structural cert validation only (Flow 006 Decision 1): parse
+		// the cert, confirm it is Ed25519. The TOFU trust decision no
+		// longer happens here — verifyPeerCertificateImpl's doc
+		// comment explains why: an unrecognised fingerprint must pass
+		// the Decision 2 pairing-secret gate, which needs the
+		// post-TLS mutual-challenge round trip (the HMAC tag rides
+		// that exchange), not this pre-challenge callback. This
+		// callback runs before we even know whether the pairing
+		// check will pass, so pinning here would let an attacker's
+		// fingerprint into the store before the real gate ever runs.
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			return verifyPeerCertificateImpl(rawCerts, hostForCallback, known, identity, logRef)
+			return verifyPeerCertificateImpl(rawCerts, hostForCallback)
 		},
 	}
 }
@@ -1591,13 +1620,18 @@ func (t *Transport) buildTLSConfig(host string) *tls.Config {
 // Concurrency: this function does not mutate Transport state
 // directly; it delegates Pin/Check to the *KnownNodes store
 // which is itself thread-safe.
-func verifyPeerCertificateImpl(
-	rawCerts [][]byte,
-	host string,
-	known *KnownNodes,
-	self *Identity,
-	log Logger,
-) error {
+//
+// Flow 006 Decision 1: this function no longer makes any TOFU trust
+// decision — it is structural cert validation ONLY (chain-free parse +
+// Ed25519 type check). The real admission decision (unrecognised
+// fingerprint needs the Decision 2 pairing secret; recognised fingerprint
+// needs the Decision 3 ratchet check) happens in the post-TLS mutual
+// challenge (runMutualChallenge), because the pairing HMAC tag rides that
+// exchange, not the TLS handshake. Pinning here (the pre-Flow-006
+// behaviour) would record an attacker's fingerprint into the store before
+// the pairing gate ever runs — see tofu.go's file header for the full
+// rationale behind the fingerprint-keyed migration this depends on.
+func verifyPeerCertificateImpl(rawCerts [][]byte, host string) error {
 	// Defensive: an empty chain is a protocol-level bug in
 	// the remote. Failing the handshake is correct.
 	if len(rawCerts) == 0 {
@@ -1608,93 +1642,24 @@ func verifyPeerCertificateImpl(
 	// canonical entry point; it does signature verification
 	// against the cert's own public key, which for a
 	// self-signed cert is the identity check at the x509
-	// layer. (This is distinct from TOFU at the D24 layer:
-	// the x509 check confirms the cert was not tampered
-	// with in transit; TOFU confirms the cert belongs to
-	// the peer we expected.)
+	// layer (confirms the cert was not tampered with in
+	// transit — a separate concern from admission control,
+	// which is the post-TLS challenge's job now).
 	leaf, err := x509.ParseCertificate(rawCerts[0])
 	if err != nil {
 		return fmt.Errorf("transport: TLS verify: parse peer cert (host=%q): %w", host, err)
 	}
 
-	// Extract the Ed25519 public key. The transport speaks
-	// only Ed25519 (D22: a node's identity IS its Ed25519
-	// public key). A peer presenting an RSA/ECDSA cert is
-	// either a misconfigured client or an active attacker
-	// trying to slip a different key past us.
-	pubKey, ok := leaf.PublicKey.(ed25519.PublicKey)
-	if !ok {
+	// The transport speaks only Ed25519 (D22: a node's
+	// identity IS its Ed25519 public key). A peer presenting
+	// an RSA/ECDSA cert is either a misconfigured client or
+	// an active attacker trying to slip a different key type
+	// past us — reject before the challenge phase even starts.
+	if _, ok := leaf.PublicKey.(ed25519.PublicKey); !ok {
 		return fmt.Errorf("transport: TLS verify: peer cert is not Ed25519 (host=%q, key type=%T)", host, leaf.PublicKey)
 	}
 
-	// Compute the fingerprint. Same algorithm as
-	// Identity.Fingerprint(): "sha256:" + hex(SHA256(pubKey)).
-	// We duplicate the format here rather than reaching
-	// into Identity's internals because the verifier may
-	// receive a foreign cert whose public key is bytes the
-	// local Identity struct does not own.
-	pubDigest := sha256.Sum256(pubKey)
-	fingerprint := "sha256:" + hex.EncodeToString(pubDigest[:])
-
-	// D24 three-case routing.
-	pinned, mismatch := known.Check(host, fingerprint)
-	switch {
-	case pinned:
-		// Known peer, fingerprint matches. Allow.
-		return nil
-
-	case mismatch:
-		// HARD REJECT. D24 §2: drop the connection,
-		// alert the operator with both the expected and
-		// the actual fingerprint. The error message is
-		// the alert surface in v0.1.0 (a later flow
-		// may promote it to a structured log + alert
-		// pipeline; the message format is designed to
-		// survive that upgrade).
-		//
-		// The pinned fingerprint is read directly from
-		// the store to include in the error — the
-		// caller of Check already knows mismatch=true,
-		// but reading the store again is cheap and
-		// guarantees the message shows the CURRENT
-		// pinned value (defence against a future
-		// mutation race). The presented fingerprint is
-		// the one we just computed.
-		expected, _ := known.lookupForVerify(host) //nolint:errcheck // missing pin handled by mismatch=true above
-		// Q4: surface the operator alert through the
-		// injected logger as well. The Errorf format
-		// includes both fingerprints so a log-aggregator
-		// grep (operator workflow per OPERATIONS.md) can
-		// attribute the alert to a specific peer without
-		// parsing the returned error. The log emission
-		// is defensive: log may be nil (caller never
-		// injected a logger, or set it to nil), and
-		// guard with an explicit check so a nil logger
-		// does not crash the TLS callback mid-handshake.
-		if log != nil {
-			log.Errorf(
-				"transport: TOFU fingerprint MISMATCH (D24 hard-reject): "+
-					"host=%q expected=%s presented=%s",
-				host, expected, fingerprint,
-			)
-		}
-		return fmt.Errorf(
-			"transport: TLS verify: TOFU fingerprint MISMATCH for host=%q: "+
-				"expected (pinned)=%s, presented=%s — connection hard-rejected per D24",
-			host, expected, fingerprint,
-		)
-
-	default:
-		// First contact: pin and proceed. Pin errors
-		// (disk full, perm denied) are propagated —
-		// failing the handshake is the correct
-		// behaviour: a pin we cannot persist is not
-		// really a pin.
-		if err := known.Pin(host, fingerprint); err != nil {
-			return fmt.Errorf("transport: TLS verify: first-contact pin for host=%q failed: %w", host, err)
-		}
-		return nil
-	}
+	return nil
 }
 
 // buildSelfSignedCert constructs a *tls.Certificate from an
@@ -2145,37 +2110,31 @@ func (t *Transport) Listen(ctx context.Context) error {
 // at DEBUG; Q4 will add a security-grade ERROR-level
 // alert for the forged-key path specifically.
 func (t *Transport) handleAcceptedConn(ctx context.Context, conn *quic.Conn) {
+	// Resolve the operator-declared expectation (D24 §5), if any,
+	// BEFORE running the mutual challenge — Flow 006 moved this check
+	// inside runMutualChallenge itself so a mismatch is caught before
+	// Pin is ever called (see that function's doc comment for why:
+	// otherwise an unexpected-but-pairing-secret-valid fingerprint gets
+	// pinned before the operator's own expectation has a chance to
+	// reject it). R1 will replace this host-based PeerConfig match with
+	// a proper peer state machine; for now it is correct and sufficient.
+	expectedFingerprint := t.expectedFingerprintFor(conn.RemoteAddr().String())
+
 	// Run the mutual challenge. The function is
 	// symmetric: server and client run the same code
 	// and the per-direction roles (challenger vs
 	// responder) are encoded by stream-initiation
 	// direction.
-	peerPub, err := t.runMutualChallenge(ctx, conn, "server")
+	peerPub, err := t.runMutualChallenge(ctx, conn, "server", expectedFingerprint)
 	if err != nil {
 		// Log + close. We do NOT return the
 		// error to the caller of Listen: a
 		// single peer failing the challenge
 		// must not tear down the listener.
-		// Q4 will upgrade this to an ERROR
-		// log with both fingerprints (D24 §2).
 		_ = peerPub // peerPub may be nil on early failure
 		closeWithChallengeErr(conn, err)
 		return
 	}
-
-	// Defensive cross-check (D24 §5). We re-read
-	// the pinned fingerprint from known-nodes and,
-	// if a PeerConfig in t.peers matches the
-	// remote host, compare it against
-	// peer.Fingerprint. R1 will replace this
-	// string-based lookup with a proper peer
-	// state machine; for Q3 it is correct and
-	// sufficient.
-	if mismatch, cerr, ok := t.crossCheckPinned(conn.RemoteAddr().String()); ok && mismatch {
-		closeWithChallengeErr(conn, cerr)
-		return
-	}
-	_ = peerPub // peerPub captured for future protocol use (R3)
 
 	// Handshake done. Hand off to the protocol dispatch loop with
 	// the Flow 004 C2 router as the telemetry handler — this is the
@@ -2259,33 +2218,15 @@ func (t *Transport) Dial(ctx context.Context, peer PeerConfig) (*quic.Conn, erro
 	// Run the mutual challenge. We pass "client" as
 	// the role label only for logging — the engine
 	// itself is symmetric and the role does not
-	// change its behaviour.
-	_, err = t.runMutualChallenge(ctx, conn, "client")
+	// change its behaviour. peer.Fingerprint (if the
+	// operator declared one) is the D24 §5 defensive
+	// cross-check — runMutualChallenge rejects a
+	// mismatch BEFORE Pin ever runs (see its doc
+	// comment for why this ordering matters).
+	_, err = t.runMutualChallenge(ctx, conn, "client", peer.Fingerprint)
 	if err != nil {
 		closeWithChallengeErr(conn, err)
 		return nil, fmt.Errorf("transport: Dial: signed challenge to %q: %w", peer.Host, err)
-	}
-
-	// Defensive cross-check (D24 §5). The TLS
-	// callback pinned the server's fingerprint
-	// under peer.Host during the handshake; we
-	// re-read that pin and compare against
-	// peer.Fingerprint if it is non-empty.
-	if peer.Fingerprint != "" {
-		pinned, _ := t.known.lookupForVerify(peer.Host)
-		if pinned != "" && pinned != peer.Fingerprint {
-			closeWithChallengeErr(conn, errFingerprintCrossCheck{
-				host:      peer.Host,
-				expected:  peer.Fingerprint,
-				presented: pinned,
-			})
-			return nil, fmt.Errorf("transport: Dial: fingerprint cross-check for %q: %w",
-				peer.Host, errFingerprintCrossCheck{
-					host:      peer.Host,
-					expected:  peer.Fingerprint,
-					presented: pinned,
-				})
-		}
 	}
 
 	return conn, nil
@@ -2341,7 +2282,42 @@ func (t *Transport) Dial(ctx context.Context, peer PeerConfig) (*quic.Conn, erro
 // The function does not mutate Transport state. The
 // only Transport-level collaborator it uses is
 // t.identity, which is read-only.
-func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, role string) (ed25519.PublicKey, error) {
+//
+// Flow 006 Decisions 2/3: alongside the Ed25519 signature, each direction
+// now also exchanges a pairing HMAC tag (see runChallengeOutbound/
+// runChallengeInbound). The candidate secret(s) we accept FROM the peer,
+// and the single secret WE prove knowledge of, are resolved here before
+// the two directions run:
+//
+//   - Unrecognised fingerprint, or a recognised one with no ratchet secret
+//     yet (pinned before Flow 006 shipped): Decision 2's mesh-wide
+//     Config.PairingSecret is both the only accepted candidate and our own
+//     proof.
+//   - Recognised fingerprint with an established ratchet: Decision 3's
+//     ±1 window — we accept the peer's PairingSecretPrevious (peer is one
+//     rotation behind us), PairingSecretCurrent (in sync), or the
+//     lookahead HKDF(PairingSecretCurrent) (WE are one rotation behind the
+//     peer, because our own earlier commit was lost) — and we prove
+//     knowledge of our own PairingSecretCurrent.
+//
+// On full success, Pin (first contact or address-refresh) and the ratchet
+// commit both run here — see the end of this function for the ±1 window's
+// three-way commit rule (which candidate matched decides whether we
+// rotate, or just catch up to the peer's already-rotated value).
+// expectedFingerprint is the D24 §5 defensive cross-check (Flow 006:
+// adapted to fingerprint-keyed storage, and — critically — moved to run
+// BEFORE Pin, not after). If non-empty, it is the operator-declared
+// PeerConfig.Fingerprint for this peer (the dial side has it directly; the
+// server side resolves it by matching the remote host against t.peers,
+// see handleAcceptedConn). A mismatch here is rejected immediately,
+// before the pairing-secret gate even runs and before Pin is ever called
+// — this is what prevents an unexpected-but-pairing-secret-valid
+// fingerprint (e.g. a rotated/attacker key at a host the operator
+// declared a specific fingerprint for) from being silently pinned before
+// the operator's own expectation gets a chance to reject it. An empty
+// expectedFingerprint (the common case — TOFU on first contact, D24 §5)
+// skips this check entirely.
+func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, role, expectedFingerprint string) (ed25519.PublicKey, error) {
 	// Extract the peer's public key from the TLS
 	// cert. This is the key the peer's signed
 	// challenge MUST be verifiable against. We
@@ -2357,16 +2333,61 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 		return nil, fmt.Errorf("transport: %s: signed challenge: peer cert public key is not Ed25519 (got %T)", role, leaf.PublicKey)
 	}
 
+	peerFingerprint := fingerprintOf(peerPub)
+	selfFingerprint := t.identity.Fingerprint()
+
+	if expectedFingerprint != "" && expectedFingerprint != peerFingerprint {
+		cerr := errFingerprintCrossCheck{
+			host:      conn.RemoteAddr().String(),
+			expected:  expectedFingerprint,
+			presented: peerFingerprint,
+		}
+		if t.logger != nil {
+			t.logger.Errorf("transport: %s: fingerprint cross-check MISMATCH (D24 §5 hard-reject): %v", role, cerr)
+		}
+		if t.securityCallbacks != nil && t.securityCallbacks.OnSecurityEvent != nil {
+			t.securityCallbacks.OnSecurityEvent(conn.RemoteAddr().String(), SecurityEventPinnedCrossCheckMismatch)
+		}
+		return nil, cerr
+	}
+
+	// Resolve accept-candidates and our own proof (Decision 2/3, see
+	// function comment). previousSlot/currentSlot/lookaheadSlot are kept
+	// as separate named values (not just the acceptCandidates slice) so
+	// the post-success commit rule below can tell which one matched.
+	var (
+		previousSlot, currentSlot, lookaheadSlot string
+		haveRatchet                              bool
+		ourProof                                 string
+	)
+	if t.known.Check(peerFingerprint) {
+		if rec, ok := t.known.lookupRecord(peerFingerprint); ok && rec.PairingSecretCurrent != "" {
+			haveRatchet = true
+			previousSlot = rec.PairingSecretPrevious
+			currentSlot = rec.PairingSecretCurrent
+			lookaheadSlot = nextPairingSecret(currentSlot, selfFingerprint, peerFingerprint)
+			ourProof = currentSlot
+		}
+	}
+	var acceptCandidates []string
+	if haveRatchet {
+		acceptCandidates = []string{previousSlot, currentSlot, lookaheadSlot}
+	} else {
+		acceptCandidates = []string{t.pairingSecret}
+		ourProof = t.pairingSecret
+	}
+
 	// Two concurrent goroutines: one opens a bi
 	// stream and challenges the peer (we send a
-	// nonce, expect a signature back), the other
+	// nonce, expect a signature + pairing tag back), the other
 	// accepts a bi stream and responds to the
 	// peer's challenge (we read a nonce, send a
-	// signature back). Each goroutine returns an
+	// signature + our own pairing tag back). Each goroutine returns an
 	// error; the join is a "first error wins,
 	// second goroutine observed via the
 	// cancellation it sees on conn close".
 	errCh := make(chan error, 2)
+	matchedCh := make(chan string, 1)
 	// Resolve the signing identity once. The override (Q4 test
 	// injection point) lets a Transport present a cert built
 	// from t.identity but sign challenges with a different
@@ -2376,10 +2397,14 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 	// previous "t.identity" inline reference.
 	signer := t.effectiveSigner()
 	go func() {
-		errCh <- runChallengeOutbound(ctx, conn, signer, peerPub, role)
+		matched, err := runChallengeOutbound(ctx, conn, signer, peerPub, acceptCandidates, role)
+		if err == nil {
+			matchedCh <- matched
+		}
+		errCh <- err
 	}()
 	go func() {
-		errCh <- runChallengeInbound(ctx, conn, signer, role)
+		errCh <- runChallengeInbound(ctx, conn, signer, ourProof, role)
 	}()
 	// Wait for both directions. The first non-nil
 	// error is the failure; the second is either
@@ -2397,7 +2422,8 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 		// D23 §4 operator alert: the signed-challenge
 		// engine returned a failure. The "what" is the
 		// underlying error (signature verification
-		// failure, stream open/read/write failure, etc.);
+		// failure, pairing-secret mismatch, stream
+		// open/read/write failure, etc.);
 		// the "where" is the role label so an operator
 		// reading the log can tell which side of the
 		// connection observed the failure. The "who" is
@@ -2417,28 +2443,96 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 				role, conn.RemoteAddr().String(), firstErr,
 			)
 		}
+		reason := SecurityEventChallengeFailure
+		if haveRatchet && errors.Is(firstErr, errPairingSecretMismatch) {
+			// A recognised fingerprint whose presented secret
+			// matched none of the three ±1-window candidates —
+			// the new hard-reject signal that replaces the old
+			// host-keyed TOFU mismatch (tofu.go file header).
+			reason = SecurityEventRatchetDesync
+		}
+		if t.securityCallbacks != nil && t.securityCallbacks.OnSecurityEvent != nil {
+			t.securityCallbacks.OnSecurityEvent(conn.RemoteAddr().String(), reason)
+		}
 		return nil, firstErr
 	}
+
+	// Full session success: commit trust state.
+	if err := t.known.Pin(conn.RemoteAddr().String(), peerFingerprint, t.securityCallbacks); err != nil {
+		return nil, fmt.Errorf("transport: %s: signed challenge: pin fingerprint=%s: %w", role, peerFingerprint, err)
+	}
+
+	matched := <-matchedCh
+	switch {
+	case !haveRatchet:
+		// First successful pairing (or first ratchet after a
+		// pre-Flow-006 pin with no ratchet state yet): seed the
+		// ratchet from the mesh-wide secret that just succeeded.
+		if err := t.known.RotatePairingSecret(peerFingerprint, nextPairingSecret(t.pairingSecret, selfFingerprint, peerFingerprint)); err != nil {
+			return nil, fmt.Errorf("transport: %s: signed challenge: seed ratchet fingerprint=%s: %w", role, peerFingerprint, err)
+		}
+	case matched == currentSlot:
+		// Steady state: both sides are in sync at currentSlot.
+		// Advance the ratchet one step.
+		if err := t.known.RotatePairingSecret(peerFingerprint, nextPairingSecret(currentSlot, selfFingerprint, peerFingerprint)); err != nil {
+			return nil, fmt.Errorf("transport: %s: signed challenge: rotate ratchet fingerprint=%s: %w", role, peerFingerprint, err)
+		}
+	case matched == lookaheadSlot:
+		// We were the side whose earlier commit was lost — the peer
+		// already advanced. Catch up to the peer's value; do NOT
+		// derive a further step (that would leave the peer behind
+		// again next round).
+		if err := t.known.RotatePairingSecret(peerFingerprint, lookaheadSlot); err != nil {
+			return nil, fmt.Errorf("transport: %s: signed challenge: catch-up ratchet fingerprint=%s: %w", role, peerFingerprint, err)
+		}
+	default:
+		// matched == previousSlot: the PEER is one rotation behind
+		// us. We do not move — the peer's own runMutualChallenge
+		// (verifying OUR proof, which uses currentSlot) sees it as
+		// its own lookahead match and catches up on its side. Next
+		// round both sides present currentSlot and the steady-state
+		// case above advances them together.
+	}
+
 	return peerPub, nil
 }
 
+// errPairingSecretMismatch is the sentinel error runChallengeOutbound
+// returns when the peer's pairing HMAC tag matches none of the accepted
+// candidates (Flow 006 Decision 2/3). runMutualChallenge checks
+// errors.Is against this to decide whether the resulting SecurityCallbacks
+// event is SecurityEventRatchetDesync (known fingerprint) or the generic
+// SecurityEventChallengeFailure (first-contact pairing rejection — the
+// fingerprint was never pinned, so there is no "ratchet" to desync).
+var errPairingSecretMismatch = fmt.Errorf("transport: pairing secret verification FAILED")
+
 // runChallengeOutbound is the "we challenge the peer"
 // half of the mutual handshake. We open a bi stream,
-// write a 32-byte nonce, read a 64-byte signature,
-// verify.
+// write a 32-byte nonce, read a 64-byte signature followed
+// by a 32-byte pairing HMAC tag (Flow 006 Decisions 2/3),
+// verify both.
 //
 // Stream lifecycle: we own the stream for the duration
 // of this call. On any failure we close the stream
 // with a ResetStream so the peer's reader returns an
 // error rather than blocking; the caller's caller
 // (runMutualChallenge) then closes the conn.
+//
+// acceptCandidates is the set of pairing secrets we accept from the peer
+// (Decision 2's mesh-wide secret for first contact, or Decision 3's
+// ±1-window {previous, current, lookahead} for a returning peer) — see
+// runMutualChallenge's doc comment for how the caller resolves this set.
+// On success, returns WHICH candidate matched — the caller uses this to
+// decide the ratchet commit rule (steady-state rotation vs. catch-up vs.
+// no-op).
 func runChallengeOutbound(
 	ctx context.Context,
 	conn *quic.Conn,
 	self *Identity,
 	peerPub ed25519.PublicKey,
+	acceptCandidates []string,
 	role string,
-) error {
+) (matched string, err error) {
 	// Open a bi stream. OpenStreamSync blocks until
 	// the peer has flow-control credit to accept a
 	// new stream; with the lib defaults (100
@@ -2446,7 +2540,7 @@ func runChallengeOutbound(
 	// practice for a 1:1 handshake.
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		return fmt.Errorf("transport: %s: challenge outbound: open stream: %w", role, err)
+		return "", fmt.Errorf("transport: %s: challenge outbound: open stream: %w", role, err)
 	}
 	// Best-effort cleanup on any error path. We
 	// close the stream for write (CancelWrite) so
@@ -2468,7 +2562,7 @@ func runChallengeOutbound(
 	// on challengeNonceSize.
 	nonce := make([]byte, challengeNonceSize)
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return fmt.Errorf("transport: %s: challenge outbound: read nonce: %w", role, err)
+		return "", fmt.Errorf("transport: %s: challenge outbound: read nonce: %w", role, err)
 	}
 
 	// Write the nonce, exactly 32 bytes. We use
@@ -2478,14 +2572,17 @@ func runChallengeOutbound(
 	// not exist in stdlib — io.CopyN is the closest
 	// but a hand-rolled loop is clearer here).
 	if _, err := writeAll(stream, nonce); err != nil {
-		return fmt.Errorf("transport: %s: challenge outbound: write nonce: %w", role, err)
+		return "", fmt.Errorf("transport: %s: challenge outbound: write nonce: %w", role, err)
 	}
 
-	// Read exactly 64 bytes (Ed25519 signature).
-	sig := make([]byte, challengeSignatureSize)
-	if _, err := io.ReadFull(stream, sig); err != nil {
-		return fmt.Errorf("transport: %s: challenge outbound: read signature: %w", role, err)
+	// Read exactly signature+HMAC bytes in one shot — the peer writes
+	// both in a single response (runChallengeInbound below).
+	resp := make([]byte, challengeSignatureSize+challengeHMACSize)
+	if _, err := io.ReadFull(stream, resp); err != nil {
+		return "", fmt.Errorf("transport: %s: challenge outbound: read signature+pairing-tag: %w", role, err)
 	}
+	sig := resp[:challengeSignatureSize]
+	tag := resp[challengeSignatureSize:]
 
 	// Verify the signature with the peer's public
 	// key (extracted from the TLS cert above). A
@@ -2496,25 +2593,49 @@ func runChallengeOutbound(
 	// does the same in reverse, so a forgery
 	// fails both directions.
 	if !VerifyChallenge(peerPub, nonce, sig) {
-		return fmt.Errorf("transport: %s: challenge outbound: signature verification FAILED (peer does not hold the private key for the presented cert)", role)
+		return "", fmt.Errorf("transport: %s: challenge outbound: signature verification FAILED (peer does not hold the private key for the presented cert)", role)
 	}
-	return nil
+
+	// Pairing-secret verification (Decision 2/3): the signature alone
+	// only proves "same private key as the presented cert" — it says
+	// nothing about whether this cert was ever authorized to join this
+	// mesh. Check the tag against every accepted candidate; report
+	// which one matched so the caller's ratchet commit rule can react
+	// correctly.
+	for _, candidate := range acceptCandidates {
+		if candidate == "" {
+			continue
+		}
+		if hmac.Equal(pairingHMAC(candidate, nonce), tag) {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("%w (role=%s)", errPairingSecretMismatch, role)
 }
 
 // runChallengeInbound is the "we respond to the peer's
 // challenge" half of the mutual handshake. We accept a
 // bi stream, read a 32-byte nonce, sign with own
-// privKey, write the 64-byte signature back.
+// privKey, and write the 64-byte signature followed by
+// our own 32-byte pairing HMAC tag (Flow 006 Decisions
+// 2/3) back in one response.
 //
 // Errors here are the peer's fault: a nonce that does
 // not arrive, a stream that never opens, etc. We do
-// NOT classify a peer's signature verification failure
-// here — that happens in runChallengeOutbound when we
-// read and verify the peer's response.
+// NOT classify a peer's signature or pairing-secret
+// verification failure here — that happens in
+// runChallengeOutbound when we read and verify the
+// peer's response.
+//
+// ourProof is the single pairing secret we prove knowledge of — Decision
+// 2's mesh-wide secret on first contact, or Decision 3's
+// PairingSecretCurrent for a returning peer (see runMutualChallenge's doc
+// comment for how the caller resolves this value).
 func runChallengeInbound(
 	ctx context.Context,
 	conn *quic.Conn,
 	self *Identity,
+	ourProof string,
 	role string,
 ) error {
 	// Accept a bi stream opened by the peer.
@@ -2554,94 +2675,35 @@ func runChallengeInbound(
 			role, len(sig), challengeSignatureSize)
 	}
 
-	// Write 64-byte signature.
-	if _, err := writeAll(stream, sig); err != nil {
-		return fmt.Errorf("transport: %s: challenge inbound: write signature: %w", role, err)
+	// Compute our pairing HMAC tag and write signature+tag together in
+	// one response — matches the single ReadFull on the challenger side.
+	tag := pairingHMAC(ourProof, nonce)
+	resp := make([]byte, 0, challengeSignatureSize+challengeHMACSize)
+	resp = append(resp, sig...)
+	resp = append(resp, tag...)
+	if _, err := writeAll(stream, resp); err != nil {
+		return fmt.Errorf("transport: %s: challenge inbound: write signature+pairing-tag: %w", role, err)
 	}
 	return nil
 }
 
-// crossCheckPinned is the D24 §5 defensive cross-check
-// between the fingerprint the TLS callback pinned and
-// the operator-supplied peer.Fingerprint (for
-// server-side matches; the client side does the same
-// inline in Dial because it has the PeerConfig in
-// hand).
+// expectedFingerprintFor resolves the operator-declared
+// PeerConfig.Fingerprint for a server-side accept, by matching the remote
+// host against t.peers. Returns "" if no PeerConfig matches remoteHost, or
+// if the matched entry's Fingerprint is empty (TOFU on first contact, D24
+// §5 — the challenge-proven fingerprint is authoritative in both cases).
 //
-// The check is best-effort and explicit about its
-// limitations:
-//
-//   - For server-side accepts, the host is the remote
-//     address string. We look for a PeerConfig in
-//     t.peers whose Host equals the remote address
-//     exactly. R1 will replace this with a proper
-//     peer-roster lookup; for Q3 it covers the
-//     "configured peer calls us" case and quietly
-//     skips the cross-check for unconfigured peers.
-//   - If the matched PeerConfig has an empty
-//     Fingerprint (TOFU-on-first-contact per D24 §5),
-//     the cross-check is skipped: the pin is
-//     authoritative.
-//   - If the matched PeerConfig has a non-empty
-//     Fingerprint that does NOT equal the pinned
-//     value, the function returns (true, error,
-//     true) — caller closes the conn.
-//
-// The third return is "ok" — a bool that says
-// "a config match was found and a comparison was
-// performed". false means "no match" or
-// "match had empty fingerprint", both of which are
-// non-fatal: the TLS callback already verified the
-// cert.
-//
-// The second return is the *transport-scoped error
-// the caller should propagate / log. nil when the
-// function returns (false, nil, false).
-func (t *Transport) crossCheckPinned(remoteHost string) (mismatch bool, cerr error, ok bool) {
-	// Server-side host lookup against the config
-	// peer roster. R1 will do this properly; for
-	// Q3 we just iterate t.peers.
+// R1 will replace this host-based match with a proper peer-roster lookup;
+// for now it covers the "configured peer calls us" case. The dial side
+// does not need this helper — it already has peer.Fingerprint directly
+// from the PeerConfig being dialed.
+func (t *Transport) expectedFingerprintFor(remoteHost string) string {
 	for _, p := range t.peers {
-		if p.Host != remoteHost {
-			continue
+		if p.Host == remoteHost {
+			return p.Fingerprint
 		}
-		if p.Fingerprint == "" {
-			// D24 §5: empty = TOFU on
-			// first contact. The pinned
-			// value is authoritative.
-			return false, nil, false
-		}
-		// Re-read the pinned value via the
-		// existing unexported accessor. The
-		// lookup is RLocked, safe to call
-		// from the accept loop.
-		pinned, present := t.known.lookupForVerify(remoteHost)
-		if !present || pinned == "" {
-			// Pin is missing — this
-			// should not happen after a
-			// successful TLS callback
-			// (which always pins or
-			// matches), but if it does
-			// the TOFU trust model
-			// treats it as "not yet
-			// trusted". Treat as a
-			// mismatch for safety: an
-			// unconfigured + unpinned
-			// peer should not pass the
-			// cross-check.
-			return true, fmt.Errorf("transport: cross-check: peer %q has no pin in known-nodes after TLS callback succeeded", remoteHost), true
-		}
-		if pinned != p.Fingerprint {
-			return true, fmt.Errorf(
-				"transport: cross-check: peer %q fingerprint mismatch: expected (config)=%s, pinned=%s",
-				remoteHost, p.Fingerprint, pinned,
-			), true
-		}
-		return false, nil, true
 	}
-	// No matching PeerConfig; not an error, just
-	// nothing to cross-check.
-	return false, nil, false
+	return ""
 }
 
 // errFingerprintCrossCheck is the typed error returned
