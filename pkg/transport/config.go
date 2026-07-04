@@ -201,6 +201,11 @@ type Config struct {
 	// "is this specifically node X" — a coarser guarantee than TOFU's
 	// per-fingerprint pinning that follows once a peer is admitted.
 	PairingSecret string
+
+	// RateLimit configures Flow 006 Decision 4's two-tier connection-rate
+	// limiting. Zero value (MaxAttemptsPerWindow == 0) disables both
+	// tiers — see rate_limit.go for the full design.
+	RateLimit RateLimitConfig
 }
 
 // applyDefaults resolves defaults and env-var overrides onto a copy

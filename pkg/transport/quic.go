@@ -79,6 +79,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -211,6 +212,13 @@ type Transport struct {
 	// nil until WithSecurityCallbacks is called; every invocation site
 	// nil-checks both this field and its func member before calling.
 	securityCallbacks *SecurityCallbacks
+
+	// rateLimiter is the Flow 006 Decision 4 two-tier connection-rate
+	// limiter, built from Config.RateLimit at New. Never nil after a
+	// successful New (an empty RateLimitConfig still produces a
+	// rateLimiter whose methods are no-ops — see rate_limit.go), so
+	// call sites never need a nil check on this field itself.
+	rateLimiter *rateLimiter
 
 	// listen is the resolved QUIC bind address (D22). K1's
 	// applyDefaults step fills in env-var / built-in defaults
@@ -523,6 +531,13 @@ func New(cfg Config) (*Transport, error) {
 			// peers left nil — a disabled Transport
 			// never iterates the peer roster.
 			logger: DiscardLogger(),
+			// rateLimiter is still constructed (cheap, no I/O)
+			// so the "never nil" field contract holds even for
+			// a disabled Transport — a disabled Transport never
+			// calls its methods, but a nil field would be a
+			// footgun for any future code path that forgets to
+			// check t.enabled first.
+			rateLimiter: newRateLimiter(RateLimitConfig{}),
 		}, nil
 	}
 
@@ -549,6 +564,7 @@ func New(cfg Config) (*Transport, error) {
 		listen:        resolved.Listen,
 		peers:         resolved.Peers,
 		pairingSecret: resolved.PairingSecret,
+		rateLimiter:   newRateLimiter(resolved.RateLimit),
 		// listener left nil — Q3's Listen fills it in.
 		// logger defaults to DiscardLogger() so a production
 		// caller that never injects a logger has zero log
@@ -581,11 +597,9 @@ func New(cfg Config) (*Transport, error) {
 //
 // without an adapter.
 func defaultListenFunc(ctx context.Context, t *Transport) (*quic.Listener, error) {
-	// The real quic.ListenAddr path. Builds the per-listener
-	// *tls.Config the same way Q3's Listen does (with the
-	// per-connection GetConfigForClient hook that installs
-	// the host-baked VerifyPeerCertificate closure), then
-	// binds the UDP address.
+	// Builds the per-listener *tls.Config the same way Q3's Listen does
+	// (with the per-connection GetConfigForClient hook that installs
+	// the host-baked VerifyPeerCertificate closure).
 	tlsConf := t.buildTLSConfig("")
 	tlsConf.GetConfigForClient = func(info *tls.ClientHelloInfo) (*tls.Config, error) {
 		host := ""
@@ -595,9 +609,27 @@ func defaultListenFunc(ctx context.Context, t *Transport) (*quic.Listener, error
 		return t.buildTLSConfig(host), nil
 	}
 
-	listener, err := quic.ListenAddr(t.listen, tlsConf, t.buildQUICConfig())
+	// Flow 006 Decision 4: bind the UDP socket ourselves and hand it to
+	// quic.Transport (rather than the quic.ListenAddr convenience
+	// wrapper, which binds internally and does not expose
+	// VerifySourceAddress at all). This is the pre-handshake Tier 1 rate-
+	// limit gate — see rate_limit.go for the full two-tier design.
+	udpAddr, err := net.ResolveUDPAddr("udp", t.listen)
 	if err != nil {
-		return nil, fmt.Errorf("transport: Listen: quic.ListenAddr(%q): %w", t.listen, err)
+		return nil, fmt.Errorf("transport: Listen: resolve %q: %w", t.listen, err)
+	}
+	conn, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		return nil, fmt.Errorf("transport: Listen: net.ListenUDP(%q): %w", t.listen, err)
+	}
+
+	qt := &quic.Transport{
+		Conn:                conn,
+		VerifySourceAddress: t.rateLimiter.verifySourceAddress,
+	}
+	listener, err := qt.Listen(tlsConf, t.buildQUICConfig())
+	if err != nil {
+		return nil, fmt.Errorf("transport: Listen: quic.Transport.Listen(%q): %w", t.listen, err)
 	}
 
 	// We do NOT store listener on t here. Storing happens in
@@ -1195,6 +1227,21 @@ func (t *Transport) acceptLoop(ctx context.Context, listener *quic.Listener) err
 				return nil
 			}
 			return fmt.Errorf("transport: acceptLoop: accept: %w", err)
+		}
+
+		// Flow 006 Decision 4 Tier 2: the connection just completed a
+		// full QUIC/TLS handshake (Accept only returns established
+		// conns) — Tier 1 (VerifySourceAddress) already forced a Retry
+		// round trip on this source if it was over the Tier 1
+		// threshold, but a determined source that keeps completing
+		// Retry still reaches here. Tier 2 caps how many FULL
+		// handshakes one source can force within a window; a source
+		// over that cap is in cooldown and gets closed immediately,
+		// before handleAcceptedConn spends a challenge round trip or a
+		// goroutine on it.
+		if t.rateLimiter.checkCooldown(conn.RemoteAddr()) {
+			_ = conn.CloseWithError(0, "transport: rate limit: source in cooldown")
+			continue
 		}
 
 		go t.handleAcceptedConn(ctx, conn)
