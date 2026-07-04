@@ -15,12 +15,13 @@ import (
 // Factory:
 //
 //	cfg.Addr   → "ncs://<queue-name>" (имя NCS-очереди)
+//	cfg.Mode   → "" (default, opaque ThreatEvent) | "raw" (decoded *parser.LogEntry) — see MODE in source.go
 //	opts.LogFn → log callback (nil допустим)
 //
 // BuildOptions.Parser игнорируется — sentinel-threat уже структура, parser не нужен.
 func init() {
 	pkgsource.Register("sentinel", func(cfg pkgsource.InputConfig, opts pkgsource.BuildOptions) (plugin.Source, error) {
-		return New(cfg.Addr, opts.LogFn)
+		return New(cfg.Addr, cfg.Mode, opts.LogFn)
 	})
 	pkgsource.RegisterManifest("sentinel", (&SentinelSource{}).Manifest())
 }
