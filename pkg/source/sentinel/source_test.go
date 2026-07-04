@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/mr-addams/arx-core/pkg/executor/queue"
+	"github.com/mr-addams/arx-core/pkg/parser"
 	"github.com/mr-addams/arx-core/pkg/plugin"
 	"github.com/mr-addams/arx-core/pkg/source/sentinel"
 )
@@ -86,7 +87,7 @@ func TestSentinelSource_ReadsThreats(t *testing.T) {
 		t.Fatalf("Push: %v", err)
 	}
 
-	src := sentinel.NewWithQueue("test-stream", q, nopLog)
+	src := sentinel.NewWithQueue("test-stream", q, "", nopLog)
 	got, err := runAndCollect(t, src, 1)
 	if err != nil {
 		t.Fatalf("Run returned %v, want nil", err)
@@ -127,7 +128,7 @@ func TestSentinelSource_ReadsThreats(t *testing.T) {
 // ----------------------------------------------------------------------------------------
 func TestSentinelSource_StopOnCtxCancel(t *testing.T) {
 	q := queue.NewMemoryQueue(8)
-	src := sentinel.NewWithQueue("test-stream", q, nopLog)
+	src := sentinel.NewWithQueue("test-stream", q, "", nopLog)
 	out := make(chan *plugin.Event, 8)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -158,7 +159,7 @@ func TestSentinelSource_ParseErrorOnInvalidJSON(t *testing.T) {
 		t.Fatalf("Push: %v", err)
 	}
 
-	src := sentinel.NewWithQueue("test-stream", q, nopLog)
+	src := sentinel.NewWithQueue("test-stream", q, "", nopLog)
 	out := make(chan *plugin.Event, 8)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -200,7 +201,7 @@ func TestSentinelSource_ParseErrorOnInvalidJSON(t *testing.T) {
 // ----------------------------------------------------------------------------------------
 func TestSentinelSource_QueueClosed(t *testing.T) {
 	q := queue.NewMemoryQueue(8)
-	src := sentinel.NewWithQueue("test-stream", q, nopLog)
+	src := sentinel.NewWithQueue("test-stream", q, "", nopLog)
 	out := make(chan *plugin.Event, 8)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -233,7 +234,7 @@ func TestSentinelSource_DropCounter(t *testing.T) {
 		}
 	}
 
-	src := sentinel.NewWithQueue("test-stream", q, nopLog)
+	src := sentinel.NewWithQueue("test-stream", q, "", nopLog)
 	out := make(chan *plugin.Event, 0) // unbuffered — каждое сообщение отбрасывается
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -275,7 +276,7 @@ func TestSentinelSource_LogFnCalledOnParseError(t *testing.T) {
 		loggedTag.Store(tag)
 	}
 
-	src := sentinel.NewWithQueue("test-stream", q, logFn)
+	src := sentinel.NewWithQueue("test-stream", q, "", logFn)
 	out := make(chan *plugin.Event, 8)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -313,7 +314,7 @@ func TestSentinelSource_NewRejectsBadAddr(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := sentinel.New(tc.addr, nopLog)
+			_, err := sentinel.New(tc.addr, "", nopLog)
 			if err == nil {
 				t.Fatalf("New(%q) = nil, want error", tc.addr)
 			}
@@ -326,7 +327,7 @@ func TestSentinelSource_NewRejectsBadAddr(t *testing.T) {
 // ----------------------------------------------------------------------------------------
 func TestSentinelSource_Name(t *testing.T) {
 	q := queue.NewMemoryQueue(8)
-	src := sentinel.NewWithQueue("my-stream", q, nopLog)
+	src := sentinel.NewWithQueue("my-stream", q, "", nopLog)
 	if got := src.Name(); got != "sentinel:my-stream" {
 		t.Errorf("Name() = %q, want %q", got, "sentinel:my-stream")
 	}
@@ -337,13 +338,188 @@ func TestSentinelSource_Name(t *testing.T) {
 // ----------------------------------------------------------------------------------------
 func TestSentinelSource_CloseIsIdempotent(t *testing.T) {
 	q := queue.NewMemoryQueue(8)
-	src := sentinel.NewWithQueue("test-stream", q, nopLog)
+	src := sentinel.NewWithQueue("test-stream", q, "", nopLog)
 
 	if err := src.Close(); err != nil {
 		t.Errorf("first Close() = %v, want nil", err)
 	}
 	if err := src.Close(); err != nil {
 		t.Errorf("second Close() = %v, want nil", err)
+	}
+}
+
+// ----------------------------------------------------------------------------------------
+// Test 10: New() отвергает неизвестный mode (fail-fast на старте, как и bad addr).
+// ----------------------------------------------------------------------------------------
+func TestSentinelSource_NewRejectsUnknownMode(t *testing.T) {
+	_, err := sentinel.New("ncs://q", "bogus", nopLog)
+	if err == nil {
+		t.Fatal("New(mode=\"bogus\") = nil, want error")
+	}
+}
+
+// ----------------------------------------------------------------------------------------
+// Test 13 (Flow 006 follow-up): explicit mode="threat" behaves identically
+// to the omitted-mode ("") default — both resolve to the same opaque
+// ThreatEvent passthrough, keeping pre-existing "type: sentinel" configs
+// (no mode: field) unaffected while giving operators a self-documenting
+// explicit spelling.
+// ----------------------------------------------------------------------------------------
+func TestSentinelSource_ExplicitThreatModeMatchesDefault(t *testing.T) {
+	q := queue.NewMemoryQueue(8)
+	if err := q.Push(context.Background(), validThreatJSON); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	src := sentinel.NewWithQueue("test-stream", q, "threat", nopLog)
+	got, err := runAndCollect(t, src, 1)
+	if err != nil {
+		t.Fatalf("Run returned %v, want nil", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(got))
+	}
+	raw, ok := got[0].Payload.(json.RawMessage)
+	if !ok {
+		t.Fatalf("Payload type = %T, want json.RawMessage", got[0].Payload)
+	}
+	if !bytes.Equal(raw, validThreatJSON) {
+		t.Errorf("Payload bytes mismatch:\n got: %s\nwant: %s", raw, validThreatJSON)
+	}
+}
+
+// ----------------------------------------------------------------------------------------
+// Test 11 (Flow 006 — consolidated raw-forward mode): mode="raw" decodes the
+// payload into *parser.LogEntry via parser.WrapLogEntry instead of the
+// default opaque json.RawMessage passthrough.
+// ----------------------------------------------------------------------------------------
+func TestSentinelSource_RawMode_DecodesLogEntry(t *testing.T) {
+	entry := parser.LogEntry{
+		RemoteAddr: "203.0.113.7",
+		Method:     "GET",
+		Path:       "/wp-login.php",
+		Status:     404,
+	}
+	payload, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatalf("json.Marshal(entry): %v", err)
+	}
+
+	q := queue.NewMemoryQueue(8)
+	if err := q.Push(context.Background(), payload); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	src := sentinel.NewWithQueue("test-stream", q, "raw", nopLog)
+	got, err := runAndCollect(t, src, 1)
+	if err != nil {
+		t.Fatalf("Run returned %v, want nil", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(got))
+	}
+	e := got[0]
+
+	if e.Level != "" {
+		t.Errorf("Envelope.Level = %q, want empty (downstream scoring fills later)", e.Level)
+	}
+
+	le := parser.UnwrapLogEntry(e)
+	if le.RemoteAddr != entry.RemoteAddr || le.Path != entry.Path || le.Status != entry.Status {
+		t.Errorf("decoded LogEntry = %+v, want %+v", le, entry)
+	}
+
+	if stats := src.Stats(); stats.LinesRead != 1 || stats.ParseErrors != 0 {
+		t.Errorf("Stats = %+v, want LinesRead=1 ParseErrors=0", stats)
+	}
+}
+
+// ----------------------------------------------------------------------------------------
+// Test 12 (Flow 006): mode="raw" with malformed JSON counts a parse error
+// and does not deliver an event, mirroring the default-mode behaviour.
+// ----------------------------------------------------------------------------------------
+func TestSentinelSource_RawMode_ParseErrorOnInvalidJSON(t *testing.T) {
+	q := queue.NewMemoryQueue(8)
+	if err := q.Push(context.Background(), []byte("not-valid-json{")); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	src := sentinel.NewWithQueue("test-stream", q, "raw", nopLog)
+	out := make(chan *plugin.Event, 8)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- src.Run(ctx, out) }()
+
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run returned %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return within 2s after ctx cancel")
+	}
+
+	select {
+	case e := <-out:
+		t.Fatalf("out received entry with invalid JSON: %+v", e)
+	default:
+	}
+
+	stats := src.Stats()
+	if stats.ParseErrors != 1 {
+		t.Errorf("ParseErrors = %d, want 1", stats.ParseErrors)
+	}
+}
+
+// testEchoMode is registered once via init() below, simulating a future
+// package (product code or a new core sub-package) that adds a sentinel
+// mode without touching pkg/source/sentinel itself. init() (not inside a
+// test func) keeps the registration one-shot for the whole test binary —
+// RegisterMode panics on a second call under the same name.
+const testEchoMode = "test-echo"
+
+func init() {
+	sentinel.RegisterMode(testEchoMode, func(sourceName string, payload []byte) (*plugin.Event, error) {
+		return &plugin.Event{
+			Envelope: plugin.Envelope{
+				Timestamp:  time.Now().UTC(),
+				Source:     "sentinel:" + sourceName,
+				SourceType: "sentinel",
+			},
+			Payload: string(payload),
+		}, nil
+	})
+}
+
+// ----------------------------------------------------------------------------------------
+// Test 14 (Flow 006 — pluggable codec registry): a mode registered from
+// outside this package (here, this test file's init(), standing in for a
+// future external package) is a valid mode for New()/NewWithQueue() — proof
+// that adding a new sentinel payload shape does not require editing
+// source.go's Run().
+// ----------------------------------------------------------------------------------------
+func TestSentinelSource_ExternallyRegisteredModeWorks(t *testing.T) {
+	q := queue.NewMemoryQueue(8)
+	if err := q.Push(context.Background(), []byte("hello from a future mode")); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	src := sentinel.NewWithQueue("test-stream", q, testEchoMode, nopLog)
+	got, err := runAndCollect(t, src, 1)
+	if err != nil {
+		t.Fatalf("Run returned %v, want nil", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(got))
+	}
+	payload, ok := got[0].Payload.(string)
+	if !ok || payload != "hello from a future mode" {
+		t.Errorf("Payload = %#v, want %q", got[0].Payload, "hello from a future mode")
 	}
 }
 
