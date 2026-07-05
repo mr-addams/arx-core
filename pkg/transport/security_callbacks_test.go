@@ -85,9 +85,16 @@ func TestSecurityCallbacksFirePinnedCrossCheckMismatch(t *testing.T) {
 	capture, cb := newCapturingSecurityCallbacks()
 	clientTr.WithSecurityCallbacks(cb)
 
+	// t.Cleanup waits for Listen to actually return — avoids a CI-observed
+	// flake where TempDir's own cleanup races an in-flight listener
+	// teardown.
 	listenCtx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = serverTr.Listen(listenCtx) }()
+	listenDone := make(chan struct{})
+	go func() { defer close(listenDone); _ = serverTr.Listen(listenCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-listenDone
+	})
 	addr := waitForListenerBind(t, serverTr, 2*time.Second)
 	target := addr.String()
 
@@ -149,9 +156,16 @@ func TestSecurityCallbacksFireChallengeFailure(t *testing.T) {
 	capture, cb := newCapturingSecurityCallbacks()
 	clientTr.WithSecurityCallbacks(cb)
 
+	// t.Cleanup waits for Listen to actually return — avoids a CI-observed
+	// flake where TempDir's own cleanup races an in-flight listener
+	// teardown.
 	listenCtx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = serverTr.Listen(listenCtx) }()
+	listenDone := make(chan struct{})
+	go func() { defer close(listenDone); _ = serverTr.Listen(listenCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-listenDone
+	})
 	addr := waitForListenerBind(t, serverTr, 2*time.Second)
 
 	_, err = clientTr.Dial(context.Background(), PeerConfig{Host: addr.String()})
@@ -185,9 +199,16 @@ func TestSecurityCallbacksNilIsSafe(t *testing.T) {
 	clientTr, err := New(validConfig(t, clientDir))
 	require.NoError(t, err)
 
+	// t.Cleanup waits for Listen to actually return — avoids a CI-observed
+	// flake where TempDir's own cleanup races an in-flight listener
+	// teardown.
 	listenCtx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = serverTr.Listen(listenCtx) }()
+	listenDone := make(chan struct{})
+	go func() { defer close(listenDone); _ = serverTr.Listen(listenCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-listenDone
+	})
 	addr := waitForListenerBind(t, serverTr, 2*time.Second)
 
 	assert.NotPanics(t, func() {

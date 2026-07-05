@@ -830,15 +830,20 @@ func TestListenDialLoopbackHandshake(t *testing.T) {
 		t.Fatal("server and client identities produced the same fingerprint; loopback setup is broken")
 	}
 
-	// Start the server's Listen in a goroutine;
-	// t.Cleanup cancels the context so the
-	// listener tears down at test end.
+	// Start the server's Listen in a goroutine. t.Cleanup waits for the
+	// goroutine to actually return (not just for cancelListen to be
+	// called) — see TestDialForgedKeyEndToEnd's identical fix for the
+	// CI flake ("TempDir cleanup: directory not empty") this ordering
+	// closes.
 	listenCtx, cancelListen := context.WithCancel(context.Background())
-	t.Cleanup(cancelListen)
 	listenErrCh := make(chan error, 1)
 	go func() {
 		listenErrCh <- serverTr.Listen(listenCtx)
 	}()
+	t.Cleanup(func() {
+		cancelListen()
+		<-listenErrCh
+	})
 
 	// Poll briefly for the listener to be bound.
 	// quic-go's ListenAddr synchronously binds
@@ -1438,13 +1443,18 @@ func TestDialTOFUMismatchEndToEnd(t *testing.T) {
 	clientLog := &captureQ4Logger{}
 	clientTr.WithLogger(clientLog)
 
-	// Start the server's Listen in a goroutine.
+	// Start the server's Listen in a goroutine. t.Cleanup waits for the
+	// goroutine to actually return — see TestDialForgedKeyEndToEnd's
+	// identical fix for the CI flake this ordering closes.
 	listenCtx, cancelListen := context.WithCancel(context.Background())
-	t.Cleanup(cancelListen)
 	listenErrCh := make(chan error, 1)
 	go func() {
 		listenErrCh <- serverTr.Listen(listenCtx)
 	}()
+	t.Cleanup(func() {
+		cancelListen()
+		<-listenErrCh
+	})
 
 	// Wait for the listener to bind.
 	addr := waitForListenerBind(t, serverTr, 2*time.Second)
@@ -1657,12 +1667,22 @@ func TestDialForgedKeyEndToEnd(t *testing.T) {
 	serverTr.WithLogger(serverLog)
 
 	// Start the server.
+	//
+	// t.Cleanup waits for the Listen goroutine to actually return, not
+	// just for cancelListen to be called — cancelling only requests
+	// shutdown, and the goroutine (plus the UDP socket / QUIC listener
+	// teardown it owns) can still be tearing down when TempDir's own
+	// cleanup runs, an intermittent CI flake ("directory not empty")
+	// this exact ordering fix closes.
 	listenCtx, cancelListen := context.WithCancel(context.Background())
-	t.Cleanup(cancelListen)
 	listenErrCh := make(chan error, 1)
 	go func() {
 		listenErrCh <- serverTr.Listen(listenCtx)
 	}()
+	t.Cleanup(func() {
+		cancelListen()
+		<-listenErrCh
+	})
 	addr := waitForListenerBind(t, serverTr, 2*time.Second)
 	target := addr.String()
 
@@ -2879,12 +2899,21 @@ func TestHandleAcceptedConnRoutesEventForward(t *testing.T) {
 		t.Fatalf("RegisterInboundQueue: %v", err)
 	}
 
+	// NOTE: unlike the other Listen-based tests in this file, this test's
+	// OWN body already cancels listenCtx and drains listenErrCh at the
+	// very end (its explicit "Listen returns cleanly on cancel"
+	// assertion — see below) — listenErrCh is a capacity-1 channel with
+	// exactly one send, so t.Cleanup must NOT also wait on it here: a
+	// second receive after the test body already drained the single
+	// value would block forever. This is exactly the deadlock the
+	// identical-looking fix in the OTHER Listen-based tests does not
+	// have (they have no such explicit end-of-body drain).
 	listenCtx, cancelListen := context.WithCancel(context.Background())
-	t.Cleanup(cancelListen)
 	listenErrCh := make(chan error, 1)
 	go func() {
 		listenErrCh <- serverTr.Listen(listenCtx)
 	}()
+	t.Cleanup(cancelListen)
 
 	// Poll for the listener to bind (same pattern as
 	// TestListenDialLoopbackHandshake).

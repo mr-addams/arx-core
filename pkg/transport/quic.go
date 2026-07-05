@@ -220,6 +220,23 @@ type Transport struct {
 	// call sites never need a nil check on this field itself.
 	rateLimiter *rateLimiter
 
+	// connWG tracks every in-flight handleAcceptedConn goroutine spawned
+	// by the accept loop (both Listen's own loop and acceptLoop). Before
+	// this field existed, "the accept loop returned" and "every accepted
+	// connection has finished its handshake/dispatch and closed" were
+	// two DIFFERENT events — the accept loop's own return only proved
+	// the former, since each accepted conn is handled by a fire-and-
+	// forget goroutine with no lifecycle tracking. That gap was
+	// harmless in production (nothing waited on it) but surfaced as an
+	// intermittent test flake: a test's t.TempDir() cleanup could race
+	// a still-in-flight per-connection goroutine writing to known-nodes
+	// in that same directory. connWG closes the gap: Listen/acceptLoop
+	// now call Wait() after the loop exits, so a caller who waits for
+	// Listen/Run to return gets a genuine "everything this listener
+	// spawned has finished" guarantee, not just "stopped accepting new
+	// connections."
+	connWG sync.WaitGroup
+
 	// listen is the resolved QUIC bind address (D22). K1's
 	// applyDefaults step fills in env-var / built-in defaults
 	// before this field is set, so by the time the Transport is
@@ -1210,6 +1227,11 @@ func (t *Transport) UnknownQueueDrops() map[string]int64 {
 // point is the K2 boundary, not buried inside the
 // accept loop), and acceptLoop owns the accept step.
 func (t *Transport) acceptLoop(ctx context.Context, listener *quic.Listener) error {
+	// Wait for every spawned handleAcceptedConn goroutine to finish
+	// before this function returns, on every exit path (deferred so it
+	// runs regardless of which return statement below fires) — see the
+	// connWG field doc comment on Transport for why this matters.
+	defer t.connWG.Wait()
 	for {
 		select {
 		case <-ctx.Done():
@@ -1244,7 +1266,11 @@ func (t *Transport) acceptLoop(ctx context.Context, listener *quic.Listener) err
 			continue
 		}
 
-		go t.handleAcceptedConn(ctx, conn)
+		t.connWG.Add(1)
+		go func() {
+			defer t.connWG.Done()
+			t.handleAcceptedConn(ctx, conn)
+		}()
 	}
 }
 
@@ -2053,6 +2079,13 @@ func (t *Transport) Listen(ctx context.Context) error {
 	t.listener = listener
 	t.listenerMu.Unlock()
 
+	// Wait for every spawned handleAcceptedConn goroutine to finish
+	// before Listen returns, on every exit path — see the connWG field
+	// doc comment on Transport for why this matters (a caller who waits
+	// for Listen to return gets a genuine "fully torn down" guarantee,
+	// not just "stopped accepting new connections").
+	defer t.connWG.Wait()
+
 	// Accept loop. We do NOT spawn a dedicated
 	// goroutine here — the caller's expectation of
 	// Listen is "block until ctx is done or a fatal
@@ -2123,8 +2156,14 @@ func (t *Transport) Listen(ctx context.Context) error {
 		// peers. The goroutine owns the conn's
 		// lifecycle: when handleAcceptedConn
 		// returns, the conn has been closed (or
-		// is about to be).
-		go t.handleAcceptedConn(ctx, conn)
+		// is about to be). Tracked via connWG so
+		// Listen's return is a genuine "fully torn
+		// down" signal, not just "stopped accepting."
+		t.connWG.Add(1)
+		go func() {
+			defer t.connWG.Done()
+			t.handleAcceptedConn(ctx, conn)
+		}()
 	}
 }
 

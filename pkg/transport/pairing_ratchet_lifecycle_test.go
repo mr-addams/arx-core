@@ -33,9 +33,16 @@ func newRatchetTestPair(t *testing.T) *ratchetTestPair {
 	clientTr, err := New(validConfig(t, clientDir))
 	require.NoError(t, err, "New(client)")
 
+	// t.Cleanup waits for Listen to actually return (not just for the
+	// context to be cancelled) — avoids a CI-observed flake where
+	// TempDir's own cleanup races an in-flight listener teardown.
 	listenCtx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = serverTr.Listen(listenCtx) }()
+	listenDone := make(chan struct{})
+	go func() { defer close(listenDone); _ = serverTr.Listen(listenCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-listenDone
+	})
 	addr := waitForListenerBind(t, serverTr, 2*time.Second)
 
 	return &ratchetTestPair{
