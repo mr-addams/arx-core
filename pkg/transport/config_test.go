@@ -354,6 +354,10 @@ func TestConfigValidateEnabledAcceptsCompleteConfig(t *testing.T) {
 			{Host: "10.0.0.1:4097", Fingerprint: "sha256:abc"},
 			{Host: "10.0.0.2:4097", Fingerprint: ""}, // empty fingerprint = TOFU, valid
 		},
+		// PairingSecret (Flow 006 Decision 2): required whenever Peers is
+		// non-empty — this "complete config" fixture needs one too, or
+		// Validate correctly rejects it as incomplete.
+		PairingSecret: "test-mesh-pairing-secret",
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("Validate on a complete Enabled=true Config returned %v; expected nil", err)

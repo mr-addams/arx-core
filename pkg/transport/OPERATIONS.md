@@ -25,6 +25,7 @@ cfg := transport.Config{
     IdentityPath:   "/etc/arx-core/node.key",
     KnownNodesPath: "/etc/arx-core/known-nodes",
     Listen:         "0.0.0.0:4097",
+    PairingSecret:  "...", // required once Peers is non-empty — see below
 }
 
 tr, err := transport.New(cfg)
@@ -35,6 +36,31 @@ if err != nil {
 fmt.Println(tr.Identity().Fingerprint())
 // Output: sha256:4f8a2b3c1d9e7f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a
 ```
+
+### Pairing-Secret Provisioning (Flow 006)
+
+`Config.PairingSecret` is **mesh-wide** — every node in the mesh is
+provisioned with the SAME value, out-of-band, before any node dials
+another. It gates admission for any UNRECOGNISED fingerprint (Decision 2 in
+PROTOCOL.md §4): a first-contact attempt whose HMAC tag does not match this
+secret is rejected before it is ever pinned, closing the pre-Flow-006 gap
+where any node that could reach the listener was auto-trusted.
+
+1. Generate a secret once (e.g. `openssl rand -hex 32`) — treat it with the
+   same access-control posture as an identity key.
+2. Copy the SAME value into every node's `Config.PairingSecret` in the mesh.
+3. `Config.Validate()` rejects `Enabled=true` with a non-empty `Peers` and
+   an empty `PairingSecret` — the gate cannot be silently skipped.
+4. After first contact, the secret is superseded per-peer by an
+   automatically-rotating derived value (see "Key Rotation," §3) — the
+   original `PairingSecret` value only matters for a NODE'S FIRST EVER
+   contact with each peer, not every reconnect.
+
+**This is coarser than per-peer identity pinning.** It answers "does this
+caller know our mesh's bootstrap secret," not "is this specifically node
+X." Use `PeerConfig.Fingerprint` (§2, below) for the stronger per-peer
+guarantee — it is checked independently, before the pairing secret's
+admission decision even runs.
 
 The fingerprint is the node's public identity. It is a `sha256:` prefix followed
 by 64 lowercase hex characters (SHA-256 of the Ed25519 public key).
@@ -114,6 +140,23 @@ who lands the first connection will be pinned as the legitimate peer.
 ---
 
 ## 3. Key Rotation Without Downtime
+
+> **Flow 006 note:** this section predates the fingerprint-keyed known-nodes
+> migration and still describes the pre-existing manual Ed25519 identity
+> rotation procedure below — that has NOT changed. What HAS changed: a
+> presented fingerprint that doesn't match any pin is no longer an automatic
+> "mismatch hard-reject" against a stale host-keyed pin — it is treated as
+> an unrecognised identity and must pass the `PairingSecret` admission gate
+> (§1) like any first contact. This makes rotation SIMPLER in one sense
+> (the new key just needs the mesh's `PairingSecret`, not a pre-share dance
+> with every peer) but the pre-share sequence below is still the safer,
+> zero-downtime-guaranteed procedure and remains the recommendation.
+>
+> Separately, do not confuse identity-key rotation (this section, a manual,
+> operator-initiated action) with the Flow 006 pairing-secret RATCHET
+> (PROTOCOL.md §4), which is automatic, silent, and rotates a DIFFERENT
+> secret (the per-peer pairing tag, not the Ed25519 identity) after every
+> successful session — no operator action, no restart, nothing to do here.
 
 Key rotation is the most safety-critical operation. The transport uses TOFU
 with hard-reject on mismatch (DECISION D24), so a key change on one node
@@ -354,42 +397,52 @@ To manually edit the known-nodes file:
 Configurable via `Config.KnownNodesPath`. Required when `Enabled` is `true`.
 No default and no env var in v0.1.0 (the path must be explicitly supplied).
 
-### Format
+### Format (Flow 006 — breaking change from v0.6.x)
 
-One entry per line:
+One entry per line, **keyed by fingerprint**:
 
 ```
-<host>|<fingerprint>
+<fingerprint>|<host>|<pairing-secret-current>|<pairing-secret-previous>
 ```
 
-- **host:** the peer's dial address (host:port). Must match the `Host` field
-  in the corresponding `PeerConfig`.
-- **fingerprint:** the canonical `sha256:<hex>` fingerprint.
-- **Separator:** `|` (pipe). Neither host strings nor `sha256:<hex>`
-  fingerprints can contain `|`.
+- **fingerprint (the key):** the canonical `sha256:<hex>` fingerprint — the
+  actual trust-relevant identity (PROTOCOL.md §4 explains why host was
+  dropped as the key).
+- **host:** the peer's last-seen dial address. Diagnostic only — never
+  gates a trust decision; do not hand-edit this expecting it to enforce
+  anything.
+- **pairing-secret-current / -previous:** hex-encoded HKDF output, the
+  Decision 3 ratchet state. Empty for a peer pinned before its first
+  successful pairing round completed. Do not hand-edit these — an
+  incorrect value here causes a spurious ratchet-desync hard-reject on the
+  next session, not a security improvement.
+- **Separator:** `|` (pipe), 4 fields (`strings.SplitN(line, "|", 4)`).
 - **Comments:** lines starting with `#` are ignored.
 - **Blank lines:** ignored.
 - **Permissions:** `0600` (owner read/write only).
 - **Atomic save:** the transport writes via temp-file-then-rename. A crash
   during save leaves the old file intact.
+- **Not compatible with pre-Flow-006 files.** No automatic migration
+  (arx-core is pre-1.0) — delete the old file and re-pin on next contact.
 
 ### Example
 
 ```
 # hub
-hub.example.net:4097|sha256:4f8a2b3c1d9e7f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a
-# spoke-1
-spoke-1.example.net:4097|sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
-# spoke-2
-spoke-2.example.net:4097|sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef
+sha256:4f8a2b3c1d9e7f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a|hub.example.net:4097|a1b2c3d4e5f6...|
+# spoke-1 (has completed at least one ratchet rotation)
+sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789|spoke-1.example.net:4097|f6e5d4c3b2a1...|a1b2c3d4e5f6...
 ```
 
 ### Manual Editing Procedure
 
 1. Open the file in a text editor.
-2. Add, remove, or modify lines. Preserve the `|` separator.
+2. Add or remove whole lines (fingerprint + all 4 fields together). Do NOT
+   hand-craft a pairing-secret field — those are only ever produced by the
+   HKDF ratchet; an operator-invented value will fail the next session's
+   verification.
 3. Save the file.
-4. Restart the node for changes to take effect (v0.1.0: no live reload).
+4. Restart the node for changes to take effect (no live reload).
 
 The transport's `KnownNodes.Load()` method can re-read the file at runtime,
 but SIGHUP wiring is a future-flow task (DECISION D25 forbids live
@@ -397,7 +450,38 @@ reconfiguration in v0.1.0).
 
 ---
 
-## 7. References
+## 7. Connection-Rate Limiting (Flow 006 Decision 4)
+
+Off by default (`Config.RateLimit` zero value) — no behavioural change from
+pre-Flow-006 versions unless explicitly configured:
+
+```go
+cfg.RateLimit = transport.RateLimitConfig{
+    MaxAttemptsPerWindow: 20,              // per-source-IP cap, both tiers
+    Window:               time.Minute,
+    CooldownDuration:      5 * time.Minute, // Tier 2 only
+}
+```
+
+- **Tier 1** (pre-handshake): a source IP over `MaxAttemptsPerWindow` within
+  `Window` is forced through QUIC's Retry mechanism (RFC 9000 §8.1.2) — an
+  extra round trip, no crypto cost to us.
+- **Tier 2** (post-handshake): a source IP whose COMPLETED handshakes exceed
+  `MaxAttemptsPerWindow` within `Window` is placed in cooldown for
+  `CooldownDuration` — every connection attempt during cooldown is closed
+  immediately, before any challenge or dispatch work.
+- Both tiers key by source IP only (not IP:port — see PROTOCOL.md §4 on why
+  the port is not a stable identity for UDP). Counters are in-process and
+  reset on restart; this is not a distributed-flood defense (PROTOCOL.md §8).
+- Tune `MaxAttemptsPerWindow`/`Window` to the expected legitimate reconnect
+  rate for your topology — a mesh with frequent, expected reconnects (e.g.
+  aggressive `Peer` redial backoff during a rolling restart) needs headroom
+  above the normal churn rate, or legitimate peers will trip Tier 2's
+  cooldown.
+
+---
+
+## 8. References
 
 - **[README.md](README.md)** — quick start, configuration, topology examples.
 - **[PROTOCOL.md](PROTOCOL.md)** — full protocol specification: wire format,

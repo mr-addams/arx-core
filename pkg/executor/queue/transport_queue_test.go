@@ -44,11 +44,17 @@ func twoNodeTransports(t *testing.T) (trA, trB *transport.Transport, cleanup fun
 	dirB := t.TempDir()
 	bAddr := freeUDPPort(t)
 
+	// PairingSecret (Flow 006 Decision 2): mesh-wide, required by
+	// Validate() whenever Peers is non-empty, and must match on both
+	// sides for the mutual challenge's pairing-HMAC leg to succeed.
+	const testPairingSecret = "queue-test-mesh-pairing-secret"
+
 	cfgB := transport.Config{
 		Enabled:        true,
 		IdentityPath:   filepath.Join(dirB, "node.key"),
 		KnownNodesPath: filepath.Join(dirB, "known-nodes"),
 		Listen:         bAddr,
+		PairingSecret:  testPairingSecret,
 	}
 	var err error
 	trB, err = transport.New(cfgB)
@@ -62,6 +68,7 @@ func twoNodeTransports(t *testing.T) (trA, trB *transport.Transport, cleanup fun
 		KnownNodesPath: filepath.Join(dirA, "known-nodes"),
 		Listen:         "127.0.0.1:0",
 		Peers:          []transport.PeerConfig{{Host: bAddr}},
+		PairingSecret:  testPairingSecret,
 	}
 	trA, err = transport.New(cfgA)
 	if err != nil {

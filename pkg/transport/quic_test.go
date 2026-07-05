@@ -34,22 +34,22 @@
 //     checks (TLS 1.3 only,
 //     InsecureSkipVerify=true,
 //     cert present).
-//   - TestVerifyPeerCertificateFirstContact
-//     — TOFU first-contact path:
-//     callback returns nil AND
-//     known-nodes is updated with
-//     the pin.
-//   - TestVerifyPeerCertificateMatchingPeer
-//     — known peer, fingerprint
-//     matches: callback returns nil.
-//   - TestVerifyPeerCertificateMismatchHardRejects
-//     — known peer, fingerprint
-//     differs: callback returns
-//     an error containing BOTH
-//     expected and actual
-//     fingerprints, known-nodes
-//     is NOT updated (pin not
-//     overwritten).
+//   - TestVerifyPeerCertificateAcceptsValidEd25519Cert
+//     — Flow 006 Decision 1
+//     removed all TOFU trust logic
+//     from verifyPeerCertificateImpl
+//     (now structural validation
+//     ONLY — Ed25519 key type
+//     check). The old "first
+//     contact" vs "matching peer"
+//     distinction is gone because
+//     this function no longer
+//     distinguishes them.
+//   - TestVerifyPeerCertificateDefensiveGuards
+//     — failure-shape edge cases:
+//     empty/garbage/non-Ed25519
+//     certs return errors, not
+//     panics.
 //
 // All tests run on a per-test temp directory (t.TempDir) so
 // they are hermetic, parallel-safe with each other, and leave no
@@ -215,6 +215,13 @@ func validConfig(t *testing.T, dir string) Config {
 		IdentityPath:   filepath.Join(dir, "node.key"),
 		Listen:         "127.0.0.1:0", // 0 = "let the OS pick", used by Q3 loopback tests
 		KnownNodesPath: filepath.Join(dir, "known-nodes"),
+		// PairingSecret is required when Enabled=true && len(Peers)>0.
+		// Tests set an empty Peers, but validConfig sets this for the
+		// mutual-challenge end-to-end tests to work (their Dial call
+		// invokes runMutualChallenge which needs a pairing secret to
+		// gate first contact). Flow 006 Decision 2 requires it to be
+		// identical mesh-wide; this test value is arbitrary but fixed.
+		PairingSecret: "q4-test-mesh-pairing-secret",
 		// Peers intentionally left nil — R1 owns the conversion
 		// to runtime Peer; Q1 only stores the slice.
 	}
@@ -610,166 +617,37 @@ func TestBuildTLSConfig(t *testing.T) {
 // re-pin on every subsequent contact, and a buggy one that
 // pins but returns an error would block the handshake.
 // Either deviation must fail this test.
-func TestVerifyPeerCertificateFirstContact(t *testing.T) {
-	dir := t.TempDir()
-	tr, err := New(validConfig(t, dir))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
+// TestVerifyPeerCertificateAcceptsValidEd25519Cert is the structural
+// validation test for verifyPeerCertificateImpl.
+//
+// Flow 006 Decision 1 removed all TOFU trust logic from this function —
+// it is now structural validation ONLY (parse cert, check Ed25519 key type).
+// The old "first-contact" vs "matching-peer" distinction made sense when
+// this function did the pinning itself (the old TLS-callback-era design);
+// that logic moved to the post-TLS mutual challenge (runMutualChallenge),
+// which now does the pairing-secret gate (Decision 2) before any pinning
+// happens, and also does the early fingerprint cross-check (expectedFingerprint
+// parameter) before Pin is called. Pinning happens in the post-challenge
+// phase now, not in the TLS callback — this function cannot and does not pin.
+// Since verifyPeerCertificateImpl no longer distinguishes "first contact"
+// from "known peer" (it does the exact same structural check either way),
+// the two old test cases (TestVerifyPeerCertificateFirstContact and
+// TestVerifyPeerCertificateMatchingPeer) collapse into one: any valid
+// Ed25519 cert should pass.
+func TestVerifyPeerCertificateAcceptsValidEd25519Cert(t *testing.T) {
 	// Generate a peer identity + cert. The peer identity is
-	// independent of tr.identity — we are verifying the
-	// trust-on-first-use behaviour, not mutual TLS.
+	// independent of any Transport — we are testing the structural
+	// validation primitive in isolation.
 	peerID, err := Generate()
 	if err != nil {
 		t.Fatalf("Generate peer identity: %v", err)
 	}
 	peerCert := buildSelfSignedCert(peerID)
 
-	// Pre-condition: known-nodes has no entry for "test-host".
-	if pin, _ := tr.KnownNodes().Check("test-host", peerID.Fingerprint()); pin {
-		t.Fatal("pre-condition: known-nodes already has a pin for test-host")
-	}
-
-	// Drive the verification primitive directly. We do not
-	// extract the callback from the *tls.Config and call it,
-	// because that would couple the test to closure capture
-	// internals; the helper is the same one the closure
-	// delegates to, so testing it covers the closure too.
-	if err := verifyPeerCertificateImpl([][]byte{peerCert.Certificate[0]}, "test-host", tr.KnownNodes(), tr.Identity(), nil); err != nil {
-		t.Fatalf("first-contact verification returned error: %v", err)
-	}
-
-	// Post-condition: the peer is now pinned.
-	pin, mismatch := tr.KnownNodes().Check("test-host", peerID.Fingerprint())
-	if !pin {
-		t.Errorf("after first-contact, Check returned pin=false; expected pin=true")
-	}
-	if mismatch {
-		t.Errorf("after first-contact, Check returned mismatch=true; expected mismatch=false")
-	}
-}
-
-// TestVerifyPeerCertificateMatchingPeer is the idempotent
-// reconnect path.
-//
-// Setup: a Transport with a pre-pinned entry for "test-host".
-// Action: invoke the callback with the SAME peer cert.
-// Expect: err is nil.
-//
-// The test does not re-Pin (Pin is idempotent on match —
-// tofu.go §Pin) but we still assert Check returns pinned=true
-// to prove the test setup is what we think it is.
-func TestVerifyPeerCertificateMatchingPeer(t *testing.T) {
-	dir := t.TempDir()
-	tr, err := New(validConfig(t, dir))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
-	peerID, err := Generate()
-	if err != nil {
-		t.Fatalf("Generate peer identity: %v", err)
-	}
-	peerCert := buildSelfSignedCert(peerID)
-
-	// Pre-pin the host. We use Pin (not a hand-crafted write
-	// to the store) to exercise the same on-disk path the
-	// first-contact test does.
-	if err := tr.KnownNodes().Pin("test-host", peerID.Fingerprint()); err != nil {
-		t.Fatalf("pre-pin: %v", err)
-	}
-
-	if err := verifyPeerCertificateImpl([][]byte{peerCert.Certificate[0]}, "test-host", tr.KnownNodes(), tr.Identity(), nil); err != nil {
-		t.Errorf("matching-peer verification returned error: %v", err)
-	}
-
-	// Sanity: the pin is unchanged.
-	pin, _ := tr.KnownNodes().Check("test-host", peerID.Fingerprint())
-	if !pin {
-		t.Error("matching-peer Check returned pin=false; expected pin=true (sanity check)")
-	}
-}
-
-// TestVerifyPeerCertificateMismatchHardRejects is the
-// security-critical D24 case.
-//
-// Setup: a Transport with a pre-pinned entry for "test-host"
-// for fingerprint A. Generate a second peer identity with
-// fingerprint B. Build B's cert.
-// Action: invoke the callback with B's cert for "test-host".
-// Expect:
-//
-//   - err is non-nil (hard reject).
-//   - The error message contains BOTH the expected
-//     (pinned, A) and the presented (B) fingerprints — D24
-//     §2 requires the operator alert to include both.
-//   - The pin in known-nodes is unchanged (still A, not B).
-//     This is what closes the "silent re-pin of an attacker's
-//     key" failure mode (D24, tofu.go Pin §"Re-pin guard").
-func TestVerifyPeerCertificateMismatchHardRejects(t *testing.T) {
-	dir := t.TempDir()
-	tr, err := New(validConfig(t, dir))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
-	// Pin A.
-	honestID, err := Generate()
-	if err != nil {
-		t.Fatalf("Generate honest identity: %v", err)
-	}
-	pinnedFP := honestID.Fingerprint()
-	if err := tr.KnownNodes().Pin("test-host", pinnedFP); err != nil {
-		t.Fatalf("Pin honest: %v", err)
-	}
-
-	// Generate B (attacker) and build its cert.
-	attackerID, err := Generate()
-	if err != nil {
-		t.Fatalf("Generate attacker identity: %v", err)
-	}
-	attackerCert := buildSelfSignedCert(attackerID)
-	presentedFP := attackerID.Fingerprint()
-
-	// Sanity: the two fingerprints differ — otherwise the
-	// test is testing the wrong thing.
-	if pinnedFP == presentedFP {
-		t.Fatal("honest and attacker identities produced the same fingerprint; test setup is broken")
-	}
-
-	// Drive the verification with the attacker's cert.
-	err = verifyPeerCertificateImpl([][]byte{attackerCert.Certificate[0]}, "test-host", tr.KnownNodes(), tr.Identity(), nil)
-	if err == nil {
-		t.Fatal("mismatch verification returned nil error; D24 requires hard reject")
-	}
-
-	// The error message must include BOTH fingerprints. We
-	// do exact-substring checks rather than regex: the
-	// message format is part of the operator-alert contract
-	// (D24 §2) and a future review should be able to grep
-	// for the literal "expected=" / "presented=" strings.
-	if !strings.Contains(err.Error(), pinnedFP) {
-		t.Errorf("error %q does not contain the expected (pinned) fingerprint %q", err.Error(), pinnedFP)
-	}
-	if !strings.Contains(err.Error(), presentedFP) {
-		t.Errorf("error %q does not contain the presented fingerprint %q", err.Error(), presentedFP)
-	}
-
-	// Hard-reject must NOT update the pin. Check the store
-	// directly: the pinned value is still the honest
-	// fingerprint, not the attacker's.
-	pin, _ := tr.KnownNodes().Check("test-host", presentedFP)
-	if pin {
-		t.Errorf("after hard-reject, presented fingerprint %q is now pinned; D24 requires pin to remain unchanged", presentedFP)
-	}
-	// And the original pin is still there.
-	pin, mismatch := tr.KnownNodes().Check("test-host", pinnedFP)
-	if !pin {
-		t.Errorf("after hard-reject, original pin %q is no longer pinned", pinnedFP)
-	}
-	if mismatch {
-		t.Errorf("after hard-reject, original pin %q reports mismatch; this should be the 'match' path", pinnedFP)
+	// Drive the verification primitive directly. verifyPeerCertificateImpl
+	// now takes only the raw cert bytes and host string — no TOFU logic.
+	if err := verifyPeerCertificateImpl([][]byte{peerCert.Certificate[0]}, "test-host"); err != nil {
+		t.Fatalf("valid Ed25519 cert returned error: %v", err)
 	}
 }
 
@@ -795,21 +673,15 @@ func TestVerifyPeerCertificateMismatchHardRejects(t *testing.T) {
 // we can defend against without an extra nil-check that the
 // spec does not justify.
 func TestVerifyPeerCertificateDefensiveGuards(t *testing.T) {
-	dir := t.TempDir()
-	tr, err := New(validConfig(t, dir))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
 	t.Run("empty rawCerts", func(t *testing.T) {
-		err := verifyPeerCertificateImpl(nil, "test-host", tr.KnownNodes(), tr.Identity(), nil)
+		err := verifyPeerCertificateImpl(nil, "test-host")
 		if err == nil {
 			t.Error("empty rawCerts returned nil error; expected an error")
 		}
 	})
 
 	t.Run("garbage rawCerts", func(t *testing.T) {
-		err := verifyPeerCertificateImpl([][]byte{[]byte("not a certificate")}, "test-host", tr.KnownNodes(), tr.Identity(), nil)
+		err := verifyPeerCertificateImpl([][]byte{[]byte("not a certificate")}, "test-host")
 		if err == nil {
 			t.Error("garbage rawCerts returned nil error; expected parse error")
 		}
@@ -830,7 +702,7 @@ func TestVerifyPeerCertificateDefensiveGuards(t *testing.T) {
 		// We use the stdlib's ecdsa.GenerateKey for the
 		// minimal scaffolding — a 5-line helper below.
 		ecCert := buildECDSASelfSignedCert(t)
-		err := verifyPeerCertificateImpl([][]byte{ecCert.Certificate[0]}, "test-host", tr.KnownNodes(), tr.Identity(), nil)
+		err := verifyPeerCertificateImpl([][]byte{ecCert.Certificate[0]}, "test-host")
 		if err == nil {
 			t.Error("non-Ed25519 cert returned nil error; expected key-type-mismatch error")
 		}
@@ -958,15 +830,20 @@ func TestListenDialLoopbackHandshake(t *testing.T) {
 		t.Fatal("server and client identities produced the same fingerprint; loopback setup is broken")
 	}
 
-	// Start the server's Listen in a goroutine;
-	// t.Cleanup cancels the context so the
-	// listener tears down at test end.
+	// Start the server's Listen in a goroutine. t.Cleanup waits for the
+	// goroutine to actually return (not just for cancelListen to be
+	// called) — see TestDialForgedKeyEndToEnd's identical fix for the
+	// CI flake ("TempDir cleanup: directory not empty") this ordering
+	// closes.
 	listenCtx, cancelListen := context.WithCancel(context.Background())
-	t.Cleanup(cancelListen)
 	listenErrCh := make(chan error, 1)
 	go func() {
 		listenErrCh <- serverTr.Listen(listenCtx)
 	}()
+	t.Cleanup(func() {
+		cancelListen()
+		<-listenErrCh
+	})
 
 	// Poll briefly for the listener to be bound.
 	// quic-go's ListenAddr synchronously binds
@@ -1053,24 +930,28 @@ func TestListenDialLoopbackHandshake(t *testing.T) {
 	}
 
 	// Cross-check: the client should have
-	// pinned the server's fingerprint under
-	// the dial target host during the TLS
-	// callback. Read it back from known-nodes.
-	pinned, _ := clientTr.KnownNodes().Check(target, serverFP)
-	if !pinned {
-		t.Errorf("client known-nodes: server fingerprint not pinned for %q after handshake", target)
+	// pinned the server's fingerprint during
+	// the mutual challenge. Read it back from known-nodes.
+	if !clientTr.KnownNodes().Check(serverFP) {
+		t.Errorf("client known-nodes: server fingerprint not pinned after handshake")
 	}
 
-	// Server side: the TLS callback pinned
-	// the client's fingerprint under the
-	// remote address (which is the client's
-	// ephemeral UDP port — different from
-	// target). We assert the server has at
-	// least one host pinned to the client's
-	// fingerprint. The simplest read is
-	// to enumerate via the on-disk file.
-	if findHostPinnedTo(t, serverTr.KnownNodes(), clientFP) == "" {
-		t.Errorf("server known-nodes: no host pinned to client fingerprint %q after handshake", clientFP)
+	// Server side: the mutual challenge pinned the client's
+	// fingerprint. The Pin call runs asynchronously in
+	// handleAcceptedConn on the server side (after Dial returns),
+	// so we must poll for it. A 2-second deadline is generous; in
+	// practice it completes in milliseconds.
+	pinDeadline := time.Now().Add(2 * time.Second)
+	var serverPinned bool
+	for time.Now().Before(pinDeadline) {
+		if findHostPinnedTo(t, serverTr.KnownNodes(), clientFP) != "" {
+			serverPinned = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !serverPinned {
+		t.Errorf("server known-nodes: client fingerprint not pinned after handshake (polled for 2s)")
 	}
 }
 
@@ -1280,35 +1161,15 @@ func peerFingerprint(t *testing.T, pub ed25519.PublicKey) string {
 // this path.
 func findHostPinnedTo(t *testing.T, kn *KnownNodes, fingerprint string) string {
 	t.Helper()
-	data, err := os.ReadFile(kn.path)
-	if err != nil {
-		// Missing file = empty store. Not an
-		// error condition for the test
-		// (first-contact would normally have
-		// created it, but the test should not
-		// assume the on-disk format was
-		// actually written — Save happens on
-		// the Pin path which is the path under
-		// test).
-		if os.IsNotExist(err) {
-			return ""
-		}
-		t.Fatalf("read known-nodes file: %v", err)
+	// KnownNodes is now keyed by fingerprint (Flow 006 Decision 1);
+	// the public Check method returns a bool. The unexported
+	// lookupRecord method returns the full nodeRecord, which includes
+	// the Host field. Since we are in the same package, we can use it.
+	rec, ok := kn.lookupRecord(fingerprint)
+	if !ok {
+		return ""
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		parts := strings.SplitN(line, "|", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		if parts[1] == fingerprint {
-			return parts[0]
-		}
-	}
-	return ""
+	return rec.Host
 }
 
 // ioReadFull is a thin shim around io.ReadFull so the
@@ -1513,10 +1374,33 @@ func waitForListenerBind(t *testing.T, tr *Transport, deadline time.Duration) *n
 // goroutine (if it ran at all — quic-go may not deliver
 // a fully-accepted conn when the client fails TLS) exits
 // via the conn-context-done branch.
+// TestDialTOFUMismatchEndToEnd tests the Flow 006 design where the operator
+// declares an expected peer fingerprint (via PeerConfig.Fingerprint) and the
+// handshake hard-rejects if it differs. This is a redesign from the pre-Flow-006
+// test, which relied on TOFU mismatch detection in the TLS callback
+// (verifyPeerCertificateImpl). The old test premise no longer applies because:
+//
+//  1. verifyPeerCertificateImpl no longer does any TOFU checking (Decision 1) —
+//     it is now structural validation only (Ed25519 key type check).
+//  2. The real security property "operator declares fingerprint, hard-reject on
+//     mismatch" moved to the post-TLS mutual challenge (runMutualChallenge's
+//     expectedFingerprint cross-check, Decision 1).
+//  3. The ordering changed critically: the cross-check now runs BEFORE Pin is
+//     called (inside runMutualChallenge). The old design pinned THEN checked,
+//     which meant an unexpected-but-pairing-secret-valid fingerprint could be
+//     silently pinned. The new design checks FIRST, rejecting before any state
+//     is mutated.
+//
+// This test proves the new mechanism works: an operator-declared expected
+// fingerprint (via Dial's PeerConfig.Fingerprint parameter) causes a hard-reject
+// when it differs from what the server presents, and the ordering guarantee
+// (cross-check before Pin) is verified by asserting the attacker's fingerprint
+// is NOT pinned even though it would have passed the pairing-secret gate.
 func TestDialTOFUMismatchEndToEnd(t *testing.T) {
 	serverDir := t.TempDir()
 	clientDir := t.TempDir()
 
+	// Setup: two independent identities.
 	honestID, err := Generate()
 	if err != nil {
 		t.Fatalf("Generate honest identity: %v", err)
@@ -1531,16 +1415,9 @@ func TestDialTOFUMismatchEndToEnd(t *testing.T) {
 		t.Fatal("honest and attacker identities produced the same fingerprint; setup is broken")
 	}
 
-	// Server uses the ATTACKER identity. This is the "pinned
-	// peer rotated its key" scenario: the operator trusted A
-	// last week, but the server is now presenting B. We
-	// pre-save the attacker identity to the server's
-	// IdentityPath so New() loads it (rather than generating
-	// a fresh identity that the test would have to discover
-	// the fingerprint of at runtime). The pre-save + Load
-	// round-trip is the same path New() takes on every
-	// start-after-first-start, so the test exercises the
-	// production code path here too.
+	// Server uses the ATTACKER identity. This is the scenario: the
+	// operator trusted A last week, but the server is now presenting B.
+	// Pre-save the attacker identity so New() loads it.
 	serverCfg := validConfig(t, serverDir)
 	if err := attackerID.Save(serverCfg.IdentityPath); err != nil {
 		t.Fatalf("save attacker identity: %v", err)
@@ -1549,73 +1426,56 @@ func TestDialTOFUMismatchEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New server: %v", err)
 	}
-	// The server's own identity is the attacker; the cert
-	// presented during TLS is therefore the attacker's cert.
-	// The client's TLS callback will extract attackerFP and
-	// compare against its pre-pinned honestFP.
 	if got := serverTr.Identity().Fingerprint(); got != attackerFP {
 		t.Fatalf("server identity fingerprint = %q, want %q (test setup broken)", got, attackerFP)
 	}
 
-	// Client uses an independent identity. Pre-pin HONEST fingerprint
-	// for the dial target host (we do not know the host yet, so we
-	// set up the client first, start the server, then pin).
+	// Client uses an independent identity.
 	clientCfg := validConfig(t, clientDir)
 	clientTr, err := New(clientCfg)
 	if err != nil {
 		t.Fatalf("New client: %v", err)
 	}
 
-	// Capture logger on the CLIENT. The mismatch detection
-	// happens in the client's TLS callback, so the client's
-	// logger is the one that must record the alert. We also
-	// set it on the server for completeness — the server's
-	// verifyPeerCertificate never runs in this test (the
-	// client fails TLS first), but a future refactor that
-	// surfaces a server-side "incoming connection attempt
-	// from unexpected peer" log should be exercisable
-	// without test infrastructure changes.
+	// Capture logger on the CLIENT. The mismatch detection happens in the
+	// client's runMutualChallenge (the expectedFingerprint cross-check),
+	// so the client's logger records the hard-reject alert.
 	clientLog := &captureQ4Logger{}
-	serverLog := &captureQ4Logger{}
 	clientTr.WithLogger(clientLog)
-	serverTr.WithLogger(serverLog)
 
-	// Start the server's Listen in a goroutine; t.Cleanup
-	// cancels the context so the listener tears down at
-	// test end.
+	// Start the server's Listen in a goroutine. t.Cleanup waits for the
+	// goroutine to actually return — see TestDialForgedKeyEndToEnd's
+	// identical fix for the CI flake this ordering closes.
 	listenCtx, cancelListen := context.WithCancel(context.Background())
-	t.Cleanup(cancelListen)
 	listenErrCh := make(chan error, 1)
 	go func() {
 		listenErrCh <- serverTr.Listen(listenCtx)
 	}()
+	t.Cleanup(func() {
+		cancelListen()
+		<-listenErrCh
+	})
 
-	// Wait for the listener to bind. Q4 uses the same
-	// 2-second ceiling as the Q3 loopback test; on a healthy
-	// CI machine the bind completes in under 5ms.
+	// Wait for the listener to bind.
 	addr := waitForListenerBind(t, serverTr, 2*time.Second)
 	target := addr.String()
 
-	// Pre-pin the HONEST fingerprint for the dial target.
-	// This is the operator's existing pin from before the
-	// "rotation" (which is really an attack). Pin happens
-	// before Dial so the TLS callback's Check finds the
-	// pin and takes the mismatch path rather than the
-	// first-contact path.
-	if err := clientTr.KnownNodes().Pin(target, honestFP); err != nil {
-		t.Fatalf("pre-pin honest fingerprint: %v", err)
-	}
-
-	// Drive the full Dial path. Run in a goroutine so the
-	// test can also assert server-side state without
-	// deadlocking.
+	// Drive the full Dial path with the operator's declared expected
+	// fingerprint. This is the key difference from the old test: the
+	// expected fingerprint is declared in the Dial call (PeerConfig.Fingerprint),
+	// not pre-pinned in known-nodes. The expectation is checked in
+	// runMutualChallenge's early cross-check, which runs BEFORE Pin and
+	// BEFORE the pairing-secret ratchet verification.
 	type dialResult struct {
 		conn *quic.Conn
 		err  error
 	}
 	dialCh := make(chan dialResult, 1)
 	go func() {
-		conn, err := clientTr.Dial(context.Background(), PeerConfig{Host: target})
+		conn, err := clientTr.Dial(context.Background(), PeerConfig{
+			Host:        target,
+			Fingerprint: honestFP, // Operator declares we expect the HONEST fingerprint
+		})
 		dialCh <- dialResult{conn: conn, err: err}
 	}()
 
@@ -1630,53 +1490,42 @@ func TestDialTOFUMismatchEndToEnd(t *testing.T) {
 		t.Fatal("Dial did not complete within 5s; handshake deadlocked or listener not accepting")
 	}
 
-	// D24 §2 hard-reject: Dial returns a non-nil error and
-	// a nil conn. The nil-conn assertion is what proves
-	// "peer NOT added to active roster" — no conn is handed
-	// to the caller, so no peer-lifecycle state is mutated.
+	// Hard-reject: Dial returns a non-nil error and a nil conn.
 	if gotErr == nil {
-		t.Fatal("Dial returned nil error; D24 requires hard reject on fingerprint mismatch")
+		t.Fatal("Dial returned nil error; Flow 006 Decision 1 requires hard reject on fingerprint cross-check mismatch")
 	}
 	if gotConn != nil {
-		t.Errorf("Dial returned non-nil conn alongside the error; D24 requires no half-open state on hard-reject")
+		t.Errorf("Dial returned non-nil conn alongside the error; Flow 006 Decision 1 requires no half-open state on hard-reject")
 		_ = gotConn.CloseWithError(0, "test cleanup")
 	}
 
-	// The error message must contain BOTH fingerprints.
-	// D24 §2 "operator alert" — the error is one of the
-	// two alert surfaces (the other is the log, asserted
-	// below). An operator reading just the error (e.g.
-	// a CLI invocation) must be able to diagnose.
+	// The error message must contain BOTH fingerprints (the expected and
+	// the presented). The error type is errFingerprintCrossCheck, which
+	// formats both for the operator alert.
 	if !strings.Contains(gotErr.Error(), honestFP) {
-		t.Errorf("Dial error %q does not contain the honest (pinned) fingerprint %q", gotErr.Error(), honestFP)
+		t.Errorf("Dial error %q does not contain the expected (honest) fingerprint %q", gotErr.Error(), honestFP)
 	}
 	if !strings.Contains(gotErr.Error(), attackerFP) {
 		t.Errorf("Dial error %q does not contain the presented (attacker) fingerprint %q", gotErr.Error(), attackerFP)
 	}
 
-	// The capture logger must record an ERROR containing
-	// BOTH fingerprints. This is the D24 §2 "log" half of
-	// the alert — a log aggregator that does not parse
-	// error return values must still see both
-	// fingerprints in the log stream.
+	// The capture logger must record an ERROR containing both fingerprints.
 	clientLog.atLeastOneErrorContaining(t, honestFP, attackerFP)
 
-	// The known-nodes pin must be UNCHANGED. D24 silent
-	// re-pin closure: the attacker's fingerprint MUST NOT
-	// silently overwrite the trusted pin. The store is
-	// read directly here (not through the TLS callback)
-	// to assert the on-disk / in-memory state, not the
-	// transient state of the handshake.
-	pinned, mismatch := clientTr.KnownNodes().Check(target, honestFP)
-	if !pinned {
-		t.Errorf("after hard-reject, honest fingerprint %q is no longer pinned", honestFP)
+	// CRITICAL REGRESSION GUARD: The attacker's fingerprint must NOT be
+	// pinned. This is the specific property the reordering (cross-check
+	// before Pin) protects. If the ordering regressed (cross-check after Pin,
+	// the old TLS-callback-era shape), the attacker's fingerprint would already
+	// be pinned by the time the cross-check rejects it. We assert it is not,
+	// which proves the ordering is correct.
+	if clientTr.KnownNodes().Check(attackerFP) {
+		t.Errorf("after hard-reject, attacker fingerprint %q is now pinned; Flow 006 Decision 1 requires cross-check BEFORE Pin to prevent silent acceptance of unexpected-but-pairing-valid fingerprints", attackerFP)
 	}
-	if mismatch {
-		t.Errorf("after hard-reject, honest fingerprint %q reports mismatch; should be the 'match' path", honestFP)
-	}
-	// And the attacker's fingerprint is NOT pinned.
-	if pinAttacker, _ := clientTr.KnownNodes().Check(target, attackerFP); pinAttacker {
-		t.Errorf("after hard-reject, attacker fingerprint %q is now pinned; D24 requires the attacker's key to NOT be silently accepted", attackerFP)
+
+	// The honest fingerprint was never pinned either (it was never actually
+	// connected with — only declared as an expectation that was rejected).
+	if clientTr.KnownNodes().Check(honestFP) {
+		t.Errorf("after hard-reject, honest fingerprint %q is now pinned; nobody proved possession of honestID's private key in this test", honestFP)
 	}
 }
 
@@ -1818,12 +1667,22 @@ func TestDialForgedKeyEndToEnd(t *testing.T) {
 	serverTr.WithLogger(serverLog)
 
 	// Start the server.
+	//
+	// t.Cleanup waits for the Listen goroutine to actually return, not
+	// just for cancelListen to be called — cancelling only requests
+	// shutdown, and the goroutine (plus the UDP socket / QUIC listener
+	// teardown it owns) can still be tearing down when TempDir's own
+	// cleanup runs, an intermittent CI flake ("directory not empty")
+	// this exact ordering fix closes.
 	listenCtx, cancelListen := context.WithCancel(context.Background())
-	t.Cleanup(cancelListen)
 	listenErrCh := make(chan error, 1)
 	go func() {
 		listenErrCh <- serverTr.Listen(listenCtx)
 	}()
+	t.Cleanup(func() {
+		cancelListen()
+		<-listenErrCh
+	})
 	addr := waitForListenerBind(t, serverTr, 2*time.Second)
 	target := addr.String()
 
@@ -1831,7 +1690,7 @@ func TestDialForgedKeyEndToEnd(t *testing.T) {
 	// TLS layer checks this on the presented cert;
 	// since honestID is the cert identity, the cert
 	// fingerprint matches the pin and TLS passes.
-	if err := clientTr.KnownNodes().Pin(target, honestFP); err != nil {
+	if err := clientTr.KnownNodes().Pin(target, honestFP, nil); err != nil {
 		t.Fatalf("pre-pin honest fingerprint: %v", err)
 	}
 
@@ -3040,12 +2899,21 @@ func TestHandleAcceptedConnRoutesEventForward(t *testing.T) {
 		t.Fatalf("RegisterInboundQueue: %v", err)
 	}
 
+	// NOTE: unlike the other Listen-based tests in this file, this test's
+	// OWN body already cancels listenCtx and drains listenErrCh at the
+	// very end (its explicit "Listen returns cleanly on cancel"
+	// assertion — see below) — listenErrCh is a capacity-1 channel with
+	// exactly one send, so t.Cleanup must NOT also wait on it here: a
+	// second receive after the test body already drained the single
+	// value would block forever. This is exactly the deadlock the
+	// identical-looking fix in the OTHER Listen-based tests does not
+	// have (they have no such explicit end-of-body drain).
 	listenCtx, cancelListen := context.WithCancel(context.Background())
-	t.Cleanup(cancelListen)
 	listenErrCh := make(chan error, 1)
 	go func() {
 		listenErrCh <- serverTr.Listen(listenCtx)
 	}()
+	t.Cleanup(cancelListen)
 
 	// Poll for the listener to bind (same pattern as
 	// TestListenDialLoopbackHandshake).

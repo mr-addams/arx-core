@@ -93,12 +93,13 @@ func TestKnownNodesSaveLoadRoundTrip(t *testing.T) {
 	// path is awkward from a test; instead, we exercise the full path by
 	// using Load to read a file the test writes by hand, then Save to
 	// re-emit it, and re-read. This catches both directions.
+	// Format is now: fingerprint|host|current|previous
 	contents := "# operator header — preserved on load (skipped, not stored)\n" +
-		"alpha.example.com|sha256:1111111111111111111111111111111111111111111111111111111111111111\n" +
-		"beta.example.com|sha256:2222222222222222222222222222222222222222222222222222222222222222\n" +
+		"sha256:1111111111111111111111111111111111111111111111111111111111111111|alpha.example.com||\n" +
+		"sha256:2222222222222222222222222222222222222222222222222222222222222222|beta.example.com||\n" +
 		"\n" + // blank line
 		"# trailing comment, also skipped\n" +
-		"gamma.example.com|sha256:3333333333333333333333333333333333333333333333333333333333333333\n"
+		"sha256:3333333333333333333333333333333333333333333333333333333333333333|gamma.example.com||\n"
 	require.NoError(t, os.WriteFile(path, []byte(contents), 0o600),
 		"sanity: precondition file must be written")
 
@@ -114,17 +115,17 @@ func TestKnownNodesSaveLoadRoundTrip(t *testing.T) {
 	assert.Len(t, fresh.entries, 3,
 		"three non-comment, non-blank lines must round-trip as three entries")
 	assert.Equal(t,
-		"sha256:1111111111111111111111111111111111111111111111111111111111111111",
-		fresh.entries["alpha.example.com"],
-		"alpha pin must survive Save/Load round-trip")
+		"alpha.example.com",
+		fresh.entries["sha256:1111111111111111111111111111111111111111111111111111111111111111"].Host,
+		"alpha host must survive Save/Load round-trip")
 	assert.Equal(t,
-		"sha256:2222222222222222222222222222222222222222222222222222222222222222",
-		fresh.entries["beta.example.com"],
-		"beta pin must survive Save/Load round-trip")
+		"beta.example.com",
+		fresh.entries["sha256:2222222222222222222222222222222222222222222222222222222222222222"].Host,
+		"beta host must survive Save/Load round-trip")
 	assert.Equal(t,
-		"sha256:3333333333333333333333333333333333333333333333333333333333333333",
-		fresh.entries["gamma.example.com"],
-		"gamma pin must survive Save/Load round-trip")
+		"gamma.example.com",
+		fresh.entries["sha256:3333333333333333333333333333333333333333333333333333333333333333"].Host,
+		"gamma host must survive Save/Load round-trip")
 }
 
 // TestKnownNodesLoadIgnoresCommentsAndBlanks locks down the parser's
@@ -136,12 +137,13 @@ func TestKnownNodesSaveLoadRoundTrip(t *testing.T) {
 // they enter the in-memory store).
 func TestKnownNodesLoadIgnoresCommentsAndBlanks(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "known-nodes")
+	// Format is now: fingerprint|host|current|previous
 	contents := "# header comment, ignored\n" +
 		"\n" + // blank line
-		"host-a.example|sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" +
+		"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|host-a.example||\n" +
 		"   \n" + // whitespace-only line, also blank
 		"# inline note between entries, also ignored\n" +
-		"host-b.example|sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n" +
+		"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|host-b.example||\n" +
 		"\t\n" + // tab-only line, also blank
 		"#trailing comment without leading space, also ignored\n"
 	require.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
@@ -151,29 +153,29 @@ func TestKnownNodesLoadIgnoresCommentsAndBlanks(t *testing.T) {
 	assert.Len(t, kn.entries, 2,
 		"exactly two data lines must produce exactly two entries")
 	assert.Equal(t,
-		"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		kn.entries["host-a.example"],
-		"first data line must be parsed as a host→fp entry")
+		"host-a.example",
+		kn.entries["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"].Host,
+		"first data line must be parsed as a fp→host entry")
 	assert.Equal(t,
-		"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		kn.entries["host-b.example"],
-		"second data line must be parsed as a host→fp entry")
+		"host-b.example",
+		kn.entries["sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"].Host,
+		"second data line must be parsed as a fp→host entry")
 	// Defensive: the comment and blank lines must not have leaked into
 	// the store as data. A failure here would mean a future parser
 	// change accidentally promoted comments to entries.
 	for k := range kn.entries {
 		assert.NotContains(t, k, "#",
-			"comment markers must not appear as hosts: %q", k)
+			"comment markers must not appear as fingerprints: %q", k)
 		assert.NotEmpty(t, k,
-			"no empty-string host should have been stored")
+			"no empty-string fingerprint should have been stored")
 	}
 }
 
 // TestKnownNodesLoadMalformedLineErrors is the security-critical negative
-// test: a hand-edited file with a line missing the '|' separator must
+// test: a hand-edited file with a line missing enough '|' separators must
 // cause Load to return an error that pinpoints the line number. The
-// operator gets a precise diagnostic ("malformed line 5: no '|' separator")
-// instead of a silent parse-skip that would let a typo pin nothing.
+// operator gets a precise diagnostic about the required format instead of a
+// silent parse-skip that would let a typo pin nothing.
 //
 // This test is also the canary for the all-or-nothing load contract: a
 // malformed line in the middle of a file must NOT result in a partially-
@@ -186,9 +188,10 @@ func TestKnownNodesLoadMalformedLineErrors(t *testing.T) {
 	// with a malformed version and re-Load (failure path). The
 	// all-or-nothing check at the end then has a meaningful previous
 	// state to compare against.
+	// Format is now: fingerprint|host|current|previous
 	wellFormed := "# header\n" +
-		"good.example|sha256:1111111111111111111111111111111111111111111111111111111111111111\n" +
-		"another-good.example|sha256:2222222222222222222222222222222222222222222222222222222222222222\n"
+		"sha256:1111111111111111111111111111111111111111111111111111111111111111|good.example||\n" +
+		"sha256:2222222222222222222222222222222222222222222222222222222222222222|another-good.example||\n"
 	require.NoError(t, os.WriteFile(path, []byte(wellFormed), 0o600))
 
 	writer := NewKnownNodes(path)
@@ -204,7 +207,7 @@ func TestKnownNodesLoadMalformedLineErrors(t *testing.T) {
 	malformed := wellFormed +
 		"\n" + // line 4: blank, skipped
 		"this-line-has-no-separator\n" + // line 5: malformed
-		"trailing.example|sha256:3333333333333333333333333333333333333333333333333333333333333333\n"
+		"sha256:3333333333333333333333333333333333333333333333333333333333333333|trailing.example||\n"
 	require.NoError(t, os.WriteFile(path, []byte(malformed), 0o600))
 
 	err := writer.Load()
@@ -212,17 +215,17 @@ func TestKnownNodesLoadMalformedLineErrors(t *testing.T) {
 		"Load must error on a file with a missing-'|' line")
 	assert.Contains(t, err.Error(), "malformed line 5",
 		"error must identify the 1-based line number of the bad line, got: %v", err)
-	assert.Contains(t, err.Error(), "no '|' separator",
-		"error must describe the failure mode, got: %v", err)
+	assert.Contains(t, err.Error(), "expected 4",
+		"error must describe the expected field count, got: %v", err)
 
 	// All-or-nothing: the in-memory state must be the previous (well-
 	// formed) state, not a half-parsed mix. The writer still holds
 	// whatever the earlier successful Load put there.
 	assert.Len(t, writer.entries, 2,
 		"failed Load must not partially populate the in-memory map")
-	assert.Contains(t, writer.entries, "good.example",
+	assert.Contains(t, writer.entries, "sha256:1111111111111111111111111111111111111111111111111111111111111111",
 		"previous valid entries must survive a failed Load")
-	assert.NotContains(t, writer.entries, "trailing.example",
+	assert.NotContains(t, writer.entries, "sha256:3333333333333333333333333333333333333333333333333333333333333333",
 		"lines past the malformed one must not leak into the store on failed Load")
 }
 
@@ -267,26 +270,23 @@ const (
 	fpC = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
 )
 
-// TestCheckFirstContactReturnsPinFalse locks down the first-contact state:
-// an empty store, an unknown host → Check must return (false, false). The
+// TestCheckFirstContactReturnsFalse locks down the first-contact state:
+// an empty store, an unknown fingerprint → Check must return false. The
 // caller is expected to call Pin next, then proceed with the handshake.
 //
 // This is the D24 "Trust On First Use" baseline: a brand-new peer is not
-// rejected, it is pinned. A failure here (returning mismatch=true on an
-// empty store) would brick the very first handshake of every new sentinel
-// mesh.
-func TestCheckFirstContactReturnsPinFalse(t *testing.T) {
+// rejected, it is pinned. A failure here (returning true on an empty store)
+// would brick the very first handshake of every new sentinel mesh.
+func TestCheckFirstContactReturnsFalse(t *testing.T) {
 	// Empty store: no file, no in-memory entries.
 	kn := NewKnownNodes(filepath.Join(t.TempDir(), "known-nodes"))
 	require.NotNil(t, kn)
 	require.Empty(t, kn.entries,
 		"sanity: precondition store must be empty for first-contact test")
 
-	pin, mismatch := kn.Check("alpha.example.com", fpA)
-	assert.False(t, pin,
-		"first contact must not report a valid pin (host is unknown)")
-	assert.False(t, mismatch,
-		"first contact must not report a mismatch (nothing to compare against)")
+	known := kn.Check(fpA)
+	assert.False(t, known,
+		"first contact must return false (fingerprint is not yet pinned)")
 
 	// The Check call must NOT have mutated the store — Check is a pure
 	// read. A side effect here would leak transient state into the
@@ -295,60 +295,24 @@ func TestCheckFirstContactReturnsPinFalse(t *testing.T) {
 		"Check must be a pure read; the empty store must remain empty")
 }
 
-// TestCheckAfterPinReturnsPinTrue is the post-pin happy path: the operator
+// TestCheckAfterPinReturnsTrue is the post-pin happy path: the operator
 // has successfully pinned a peer, the peer reconnects and presents the
 // same fingerprint, Check must confirm the pin. This is the path that
 // the running mesh takes on every connection after the first.
 //
-// A regression here (returning mismatch=true on a known-good pin) would
+// A regression here (returning false on a known-good pin) would
 // turn every successful first contact into a hard-reject on reconnect —
 // the mesh would form, then immediately tear itself down.
-func TestCheckAfterPinReturnsPinTrue(t *testing.T) {
+func TestCheckAfterPinReturnsTrue(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "known-nodes")
 	kn := NewKnownNodes(path)
 
-	require.NoError(t, kn.Pin("alpha.example.com", fpA),
-		"sanity: Pin of a fresh host must succeed")
+	require.NoError(t, kn.Pin("alpha.example.com", fpA, nil),
+		"sanity: Pin of a fresh fingerprint must succeed")
 
-	pin, mismatch := kn.Check("alpha.example.com", fpA)
-	assert.True(t, pin,
-		"Check must confirm the pin when the presented fingerprint matches")
-	assert.False(t, mismatch,
-		"Check must not report a mismatch on a matching pin")
-}
-
-// TestCheckMismatchReturnsMismatchTrue is the D24 security-critical test:
-// a pinned host presents a DIFFERENT fingerprint. Check must return
-// (false, true). The caller's job is to drop the connection and emit an
-// ERROR log; Check's job is just to signal the condition. A regression
-// here (returning pin=true on a mismatch) would silently accept an
-// attacker's key and is exactly the failure mode TOFU is designed to
-// prevent — D24 calls this out as the "operator must know" path.
-//
-// The test deliberately uses two distinct pre-pinned fingerprints and
-// checks the wrong one, so the comparison actually compares unequal
-// values. Checking the same fingerprint with the same host would test
-// the (true, false) path which is already covered above.
-func TestCheckMismatchReturnsMismatchTrue(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "known-nodes")
-	kn := NewKnownNodes(path)
-
-	// Pin fpA. Then present fpB. The host is in the store, so first-
-	// contact semantics do NOT apply — this is a real mismatch.
-	require.NoError(t, kn.Pin("alpha.example.com", fpA),
-		"sanity: initial Pin of fpA must succeed")
-
-	pin, mismatch := kn.Check("alpha.example.com", fpB)
-	assert.False(t, pin,
-		"Check must NOT confirm a pin when the presented fingerprint differs")
-	assert.True(t, mismatch,
-		"Check must signal mismatch=true on a fingerprint change (D24 hard-reject path)")
-
-	// The mismatch signal must NOT have mutated the store: the pinned
-	// value must still be fpA, not fpB. Pinning a wrong fingerprint via
-	// a mismatch read would be the silent-acceptance bug D24 forbids.
-	assert.Equal(t, fpA, kn.entries["alpha.example.com"],
-		"a mismatched Check must NOT overwrite the pinned fingerprint")
+	known := kn.Check(fpA)
+	assert.True(t, known,
+		"Check must confirm the pin when the fingerprint is known")
 }
 
 // TestPinPersistsAcrossStoreRecreation is the persistence contract:
@@ -364,10 +328,10 @@ func TestCheckMismatchReturnsMismatchTrue(t *testing.T) {
 func TestPinPersistsAcrossStoreRecreation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "known-nodes")
 	writer := NewKnownNodes(path)
-	require.NoError(t, writer.Pin("alpha.example.com", fpA),
+	require.NoError(t, writer.Pin("alpha.example.com", fpA, nil),
 		"Pin must succeed and persist the pin to disk")
-	require.NoError(t, writer.Pin("beta.example.com", fpB),
-		"second Pin must succeed for an unrelated host")
+	require.NoError(t, writer.Pin("beta.example.com", fpB, nil),
+		"second Pin must succeed for an unrelated fingerprint")
 
 	// Simulate process restart: drop the writer, build a fresh store
 	// from the same on-disk path. The constructor's load() (T2) must
@@ -377,25 +341,19 @@ func TestPinPersistsAcrossStoreRecreation(t *testing.T) {
 	require.Len(t, fresh.entries, 2,
 		"sanity: a fresh store on the same path must see both pinned entries")
 
-	pin, mismatch := fresh.Check("alpha.example.com", fpA)
-	assert.True(t, pin,
+	known := fresh.Check(fpA)
+	assert.True(t, known,
 		"pin must survive store recreation (Pin wrote through to disk)")
-	assert.False(t, mismatch,
-		"re-pinned host must not report a mismatch on its own fingerprint")
 
-	pin, mismatch = fresh.Check("beta.example.com", fpB)
-	assert.True(t, pin,
+	known = fresh.Check(fpB)
+	assert.True(t, known,
 		"second pin must survive store recreation independently")
-	assert.False(t, mismatch,
-		"second pin must not report a mismatch on its own fingerprint")
 
-	// A host never pinned must still report first-contact semantics
+	// A fingerprint never pinned must still report first-contact semantics
 	// after recreation, not a stale pin.
-	pin, mismatch = fresh.Check("gamma.example.com", fpC)
-	assert.False(t, pin,
-		"a host that was never pinned must still report pin=false after recreation")
-	assert.False(t, mismatch,
-		"a host that was never pinned must not be reported as a mismatch")
+	known = fresh.Check(fpC)
+	assert.False(t, known,
+		"a fingerprint that was never pinned must still report false after recreation")
 }
 
 // TestPinAtomicOnDiskFailure locks down the rollback-on-save-failure
@@ -410,7 +368,7 @@ func TestPinPersistsAcrossStoreRecreation(t *testing.T) {
 // We force Save failure by pointing Pin at a path inside a non-existent
 // directory: os.CreateTemp in saveLocked fails with ENOENT, and the
 // error propagates back through Pin. The in-memory store must then
-// reflect "no pin was ever recorded" for that host.
+// reflect "no pin was ever recorded" for that fingerprint.
 func TestPinAtomicOnDiskFailure(t *testing.T) {
 	// Path whose parent directory does not exist. The bootstrap layer
 	// is responsible for ensuring the parent exists (Group K); Pin
@@ -424,120 +382,32 @@ func TestPinAtomicOnDiskFailure(t *testing.T) {
 	require.Empty(t, kn.entries,
 		"sanity: precondition store must be empty before the failed Pin")
 
-	err := kn.Pin("alpha.example.com", fpA)
+	err := kn.Pin("alpha.example.com", fpA, nil)
 	require.Error(t, err,
 		"Pin must return an error when on-disk persist fails (parent dir absent)")
 
 	// Rollback: the in-memory store must look exactly like the call
-	// never happened. "alpha.example.com" must not be present.
+	// never happened. fpA must not be present.
 	assert.Empty(t, kn.entries,
 		"failed Pin must not leave a phantom in-memory entry (rollback contract)")
-	assert.NotContains(t, kn.entries, "alpha.example.com",
-		"the would-be-pinned host must not appear in the store after a failed Pin")
+	assert.NotContains(t, kn.entries, fpA,
+		"the would-be-pinned fingerprint must not appear in the store after a failed Pin")
 
 	// The store must still be usable: a subsequent Check on the same
-	// host must report first-contact state, not pin-false-because-we-
+	// fingerprint must report first-contact state, not false-because-we-
 	// just-failed-to-pin. This is what "atomic" means in this context.
-	pin, mismatch := kn.Check("alpha.example.com", fpA)
-	assert.False(t, pin,
+	known := kn.Check(fpA)
+	assert.False(t, known,
 		"after a failed Pin, Check must still report first-contact state")
-	assert.False(t, mismatch,
-		"after a failed Pin, Check must not mis-attribute the failure as a mismatch")
 }
 
-// TestPinConflictReturnsError locks down the re-pin guard added on top of
-// T3: Pinning a host that is already pinned to a DIFFERENT fingerprint
-// must be rejected with an error, leave the in-memory map at the original
-// pin, and leave the on-disk file at the original pin. The error message
-// must include the host, the existing (pinned) fingerprint, and the
-// presented fingerprint, so that operators (and the Q2 alert pipeline
-// that wires up later) can identify which peer attempted the re-pin and
-// against which trusted value.
-//
-// This is the security-critical guard for D24. A pre-guard implementation
-// would silently overwrite the pinned fingerprint with the new value and
-// persist that overwrite, turning the hard-reject mismatch detection in
-// Check into a window of one handshake: an attacker who lands on a
-// reconnect gets their key bound, and the very next Check on the new
-// fingerprint returns pin=true (no mismatch). The guard closes that
-// window at the only place where it can be closed — the Pin writer.
-func TestPinConflictReturnsError(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "known-nodes")
-	kn := NewKnownNodes(path)
-	require.NotNil(t, kn)
-
-	// First-contact pin establishes the trusted fingerprint.
-	require.NoError(t, kn.Pin("alpha.example.com", fpA),
-		"sanity: initial Pin of fpA must succeed (first-contact path)")
-
-	// Capture the on-disk content after the legitimate pin so the
-	// post-conflict assertion is comparing like-for-like. We deliberately
-	// read the bytes rather than just checking the in-memory map, because
-	// the security claim is that the disk also survives the conflict.
-	preConflict, err := os.ReadFile(path)
-	require.NoError(t, err,
-		"sanity: legitimate Pin must have written the known-nodes file")
-	require.NotEmpty(t, preConflict,
-		"sanity: the post-pin file must contain at least the fpA entry")
-
-	// Conflict: same host, different fingerprint. This is the exact
-	// shape of a re-pin attempt that must be rejected.
-	err = kn.Pin("alpha.example.com", fpB)
-	require.Error(t, err,
-		"Pin must return an error when re-pinning with a different fingerprint (D24 guard)")
-
-	// Error message must include all three pieces of information an
-	// operator needs to diagnose the attempt: the host (which peer),
-	// the existing fingerprint (what we trusted), and the presented
-	// fingerprint (what was offered). This is also the shape the Q2
-	// alert pipeline will eventually consume; fixing the format later
-	// would mean a breaking change to operator tooling.
-	assert.Contains(t, err.Error(), "alpha.example.com",
-		"conflict error must name the host so an operator knows which peer attempted the re-pin, got: %v", err)
-	assert.Contains(t, err.Error(), fpA,
-		"conflict error must include the currently-pinned fingerprint (existing), got: %v", err)
-	assert.Contains(t, err.Error(), fpB,
-		"conflict error must include the presented fingerprint (rejected), got: %v", err)
-
-	// In-memory invariant: the store still holds fpA, not fpB. A
-	// regression here would mean the guard returned an error but had
-	// already mutated state, leaking the attacker's fingerprint into
-	// the in-process store even though the disk was not updated.
-	assert.Equal(t, fpA, kn.entries["alpha.example.com"],
-		"conflicting Pin must not overwrite the in-memory pinned fingerprint")
-
-	// On-disk invariant: the file is byte-identical to its pre-conflict
-	// state. This is the more important half of the claim — a partial
-	// regression (in-memory preserved, disk silently rewritten) would
-	// pass the in-memory check and fail on restart, where a freshly
-	// loaded store would surface the attacker's fingerprint.
-	postConflict, err := os.ReadFile(path)
-	require.NoError(t, err)
-	assert.Equal(t, preConflict, postConflict,
-		"conflicting Pin must not rewrite the on-disk file (D24 persistence invariant)")
-
-	// Cross-check via Check: the store still treats the host as pinned
-	// to fpA. Reading via the public API is the operator-facing
-	// witness; the direct entries map read above is the structural
-	// witness. They should agree, and this assertion catches any
-	// future change that accidentally bypasses Check on the conflict
-	// path.
-	pin, mismatch := kn.Check("alpha.example.com", fpA)
-	assert.True(t, pin, "after a conflict, the original pin must still read as pinned")
-	assert.False(t, mismatch, "after a conflict, Check on the original fp must not report mismatch")
-	pin, mismatch = kn.Check("alpha.example.com", fpB)
-	assert.False(t, pin, "after a conflict, Check on the rejected fp must not report pinned")
-	assert.True(t, mismatch, "after a conflict, Check on the rejected fp must still report mismatch (D24 hard-reject)")
-}
-
-// TestPinIdempotentSameFingerprintIsNoOp locks down the second half of
-// the re-pin guard: Pinning a host that is already pinned to the SAME
-// fingerprint must succeed (return nil) and must be a true no-op — no
-// in-memory mutation (which is structurally guaranteed by the guard
-// short-circuiting before the assignment) and, more importantly, no
-// disk write. Every reconnect from a known peer takes this path, and
-// dirtying the known-nodes file on each successful handshake would
-// multiply disk wear and on-disk churn for no security benefit.
+// TestPinIdempotentSameFingerprintIsNoOp locks down the idempotent path:
+// Pinning a fingerprint that is already pinned with the SAME IP must succeed
+// (return nil) and must be a true no-op — no in-memory mutation and, more
+// importantly, no disk write. Every reconnect from a known peer (with an
+// unchanged or ephemeral-port-changed host:port) takes this path, and
+// dirtying the known-nodes file on each successful handshake would multiply
+// disk wear and on-disk churn for no security benefit.
 //
 // "No disk write" is verified by snapshotting the file's mtime (with a
 // sleep before the second Pin to defeat sub-second filesystem mtime
@@ -553,7 +423,7 @@ func TestPinIdempotentSameFingerprintIsNoOp(t *testing.T) {
 
 	// First-contact Pin establishes the trusted fingerprint and writes
 	// the file for the first time.
-	require.NoError(t, kn.Pin("alpha.example.com", fpA),
+	require.NoError(t, kn.Pin("alpha.example.com", fpA, nil),
 		"sanity: initial Pin of fpA must succeed (first-contact path)")
 
 	// Snapshot the file's state immediately after the legitimate Pin.
@@ -575,18 +445,17 @@ func TestPinIdempotentSameFingerprintIsNoOp(t *testing.T) {
 	// it; on sub-second-resolution filesystems it is harmless padding.
 	time.Sleep(20 * time.Millisecond)
 
-	// Idempotent re-pin: same host, same fingerprint. The guard's
-	// idempotent path must short-circuit BEFORE saveLocked is called.
-	require.NoError(t, kn.Pin("alpha.example.com", fpA),
+	// Idempotent re-pin: same fingerprint, same IP address. The idempotent
+	// path must short-circuit BEFORE saveLocked is called.
+	require.NoError(t, kn.Pin("alpha.example.com", fpA, nil),
 		"idempotent re-pin must return nil (the pin already exists)")
 
-	// In-memory invariant: the entry is still there and still fpA.
-	// This is structurally guaranteed by the guard returning before the
-	// snapshot/mutate block, but asserting it explicitly catches any
-	// future refactor that accidentally re-introduces a mutation on
-	// the no-op path.
-	assert.Equal(t, fpA, kn.entries["alpha.example.com"],
-		"idempotent re-pin must not change the in-memory fingerprint")
+	// In-memory invariant: the entry is still there and still fpA with
+	// the same host. This is structurally guaranteed by the guard returning
+	// before the mutation block, but asserting it explicitly catches any
+	// future refactor that accidentally re-introduces a mutation on the no-op path.
+	assert.Equal(t, "alpha.example.com", kn.entries[fpA].Host,
+		"idempotent re-pin must not change the stored host")
 
 	// No-disk-write invariant: the file's mtime and contents must be
 	// exactly what they were before the second Pin. mtime is the strong
@@ -607,11 +476,10 @@ func TestPinIdempotentSameFingerprintIsNoOp(t *testing.T) {
 	assert.Equal(t, preBytes, postBytes,
 		"idempotent re-pin must not rewrite the file (contents unchanged)")
 
-	// Functional cross-check: a Check on the same host with the same
-	// fingerprint must still confirm the pin. This is the operator-
-	// facing witness that the no-op did not break the store from the
-	// outside, complementing the structural mtime/contents check.
-	pin, mismatch := kn.Check("alpha.example.com", fpA)
-	assert.True(t, pin, "after an idempotent re-pin, Check must still report the pin")
-	assert.False(t, mismatch, "after an idempotent re-pin, Check must not report a mismatch")
+	// Functional cross-check: a Check on the same fingerprint must still
+	// confirm the pin. This is the operator-facing witness that the no-op
+	// did not break the store from the outside, complementing the
+	// structural mtime/contents check.
+	known := kn.Check(fpA)
+	assert.True(t, known, "after an idempotent re-pin, Check must still report the pin")
 }
