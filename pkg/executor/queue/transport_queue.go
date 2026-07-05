@@ -40,8 +40,10 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"github.com/mr-addams/arx-core/pkg/logger"
 	"github.com/mr-addams/arx-core/pkg/transport"
@@ -84,6 +86,30 @@ type TransportQueue struct {
 // operator switching a queue's type from memory to transport (or back) sees
 // the same backpressure behaviour.
 const transportQueueBufferSize = 1000
+
+// Flow 006 Decision 6: bounded retry-before-drop on transport.ErrPeerUnavailable.
+//
+// transportQueueRetryInterval is the fixed delay between retry attempts —
+// a simple fixed interval, not exponential backoff, matching this queue's
+// existing "simplicity over configurability" style (transportQueueBufferSize
+// is itself a hardcoded constant, not a Config field).
+//
+// transportQueueRetryMaxWait bounds the total time a single head-of-line
+// payload can hold up the lane before falling through to the existing
+// drop+counter+log fallback. Chosen to comfortably exceed peer.go's own
+// redial backoff ceiling (backoffMax = 30s) — the retry's whole purpose is
+// to survive the peer's own reconnect window, so the bound must be at
+// least that long to have any chance of helping the common case.
+//
+// var, not const: tests in this package shrink both to millisecond scale
+// so the retry-lifecycle tests run in well under a second instead of
+// tens of seconds. Production code never overrides these — there is no
+// Config field for them (deliberately, matching transportQueueBufferSize's
+// own "simplicity over configurability" precedent).
+var (
+	transportQueueRetryInterval = 500 * time.Millisecond
+	transportQueueRetryMaxWait  = 40 * time.Second
+)
 
 // NewTransportQueue constructs a TransportQueue for name, wired per mode
 // (Flow 004 D-6):
@@ -154,14 +180,20 @@ func NewTransportQueue(name, peerHost, mode string, tr *transport.Transport, log
 // (started by NewTransportQueue when mode allows sending); Close cancels
 // q.ctx and closes sendCh, which drains this loop and lets it return.
 //
-// D-3=(a): fire-and-forget, bounded drop+counter — a SendToPeer failure
-// (peer offline, buffer full, transport not running) is counted and logged
-// at WARN, never retried and never blocks the caller of Push. This queue's
-// own sendCh is the shock absorber (transportQueueBufferSize=1000); once a
-// payload is off sendCh and SendToPeer fails, it is gone — the same
-// "silent" tier as memory/bbolt's own ErrQueueFull path, not a stronger
-// guarantee (see arx-core Flow 004 D-3 for the persistent-composition
-// alternative operators can layer on top, documented in pkg/transport/OPERATIONS.md).
+// D-3=(a) / Flow 006 Decision 6: fire-and-forget, bounded drop+counter —
+// but no longer an INSTANT drop for the transient case. A SendToPeer
+// failure of transport.ErrPeerUnavailable — the normal, expected state
+// while peer.go's own redial-with-backoff (1s→30s) is in progress —
+// is retried (see sendWithRetry) before falling through to the drop+
+// counter+log fallback. Every OTHER error (ErrUnknownPeer, ctx
+// cancellation, encode failure) is NOT transient and is dropped
+// immediately, same as before. This queue's own sendCh is still the
+// shock absorber (transportQueueBufferSize=1000) for payloads still
+// queued while a head-of-line item is being retried; once the retry
+// bound is exhausted, the payload is gone — the same "silent, bounded"
+// tier as memory/bbolt's own ErrQueueFull path, not a stronger guarantee
+// (see arx-core Flow 004 D-3 for the persistent-composition alternative
+// operators can layer on top, documented in pkg/transport/OPERATIONS.md).
 func (q *TransportQueue) sendLoop() {
 	for payload := range q.sendCh {
 		frame := &pb.Frame{
@@ -174,9 +206,58 @@ func (q *TransportQueue) sendLoop() {
 				},
 			},
 		}
-		if err := q.tr.SendToPeer(q.ctx, q.peerHost, frame); err != nil {
+		q.sendWithRetry(frame)
+	}
+}
+
+// sendWithRetry calls Transport.SendToPeer, retrying on
+// transport.ErrPeerUnavailable with a fixed interval up to
+// transportQueueRetryMaxWait total, before falling through to the
+// existing drop+counter+log fallback. Head-of-line: the caller (sendLoop)
+// does not move on to the next queued payload until this call returns —
+// no payload is skipped or sent out of SEND order — the existing sendCh
+// buffer (capacity transportQueueBufferSize) absorbs new Push calls while
+// a retry is in progress, exactly as it already absorbs any other
+// momentary backpressure. This does NOT guarantee receive-side delivery
+// order across separate payloads: each EventForward frame travels on its
+// own independent QUIC uni-stream (peer.go's DispatchConn spawns a fresh
+// goroutine per accepted uni-stream), so the far side may observe two
+// payloads in a different order than they were sent — that was already
+// true before this retry logic existed and is unrelated to it.
+//
+// Any error OTHER than ErrPeerUnavailable (ErrUnknownPeer, ctx
+// cancellation, an EncodeFrame failure surfaced through SendToPeer, etc.)
+// is not a transient-reconnect condition and is dropped immediately, same
+// as the pre-Flow-006 behaviour.
+func (q *TransportQueue) sendWithRetry(frame *pb.Frame) {
+	deadline := time.Now().Add(transportQueueRetryMaxWait)
+	for {
+		err := q.tr.SendToPeer(q.ctx, q.peerHost, frame)
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, transport.ErrPeerUnavailable) {
 			q.dropped.Add(1)
-			q.log.Log("TRANSPORT_QUEUE", fmt.Sprintf("queue %q: SendToPeer to %q failed, dropping payload: %v", q.name, q.peerHost, err), logger.LevelWarning)
+			q.log.Log("TRANSPORT_QUEUE", fmt.Sprintf("queue %q: SendToPeer to %q failed (non-retryable), dropping payload: %v", q.name, q.peerHost, err), logger.LevelWarning)
+			return
+		}
+		if time.Now().After(deadline) {
+			q.dropped.Add(1)
+			q.log.Log("TRANSPORT_QUEUE", fmt.Sprintf("queue %q: SendToPeer to %q: retry window (%v) exhausted, dropping payload: %v", q.name, q.peerHost, transportQueueRetryMaxWait, err), logger.LevelWarning)
+			return
+		}
+		select {
+		case <-time.After(transportQueueRetryInterval):
+			// Retry.
+		case <-q.ctx.Done():
+			// Queue closing — same drop+counter fallback, not a
+			// separate code path, so Close's shutdown behaviour
+			// stays exactly what it was before this retry loop
+			// existed (a payload mid-retry when Close cancels
+			// q.ctx is dropped, not silently lost with no signal).
+			q.dropped.Add(1)
+			q.log.Log("TRANSPORT_QUEUE", fmt.Sprintf("queue %q: SendToPeer to %q: queue closing during retry, dropping payload", q.name, q.peerHost), logger.LevelWarning)
+			return
 		}
 	}
 }

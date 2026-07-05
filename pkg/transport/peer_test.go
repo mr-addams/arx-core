@@ -508,7 +508,7 @@ func setupSendHalfLoopback(t *testing.T) (client *quic.Conn, server *quic.Conn, 
 			serverCh <- serverResult{nil, err}
 			return
 		}
-		if _, err := serverTr.runMutualChallenge(ctx, conn, "server"); err != nil {
+		if _, err := serverTr.runMutualChallenge(ctx, conn, "server", ""); err != nil {
 			serverCh <- serverResult{nil, fmt.Errorf("server runMutualChallenge: %w", err)}
 			return
 		}

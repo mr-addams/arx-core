@@ -60,6 +60,10 @@ func TestSendToPeerRedialAfterPeerComesUp(t *testing.T) {
 		KnownNodesPath: filepath.Join(dirA, "known-nodes"),
 		Listen:         "127.0.0.1:0",
 		Peers:          []PeerConfig{{Host: bAddr}},
+		// PairingSecret (Flow 006 Decision 2): required by Validate when
+		// Peers is non-empty, and must match B's value below for the
+		// mutual challenge's pairing-HMAC leg to succeed.
+		PairingSecret: "redial-test-pairing-secret",
 	}
 	trA, err := New(cfgA)
 	if err != nil {
@@ -122,6 +126,9 @@ func TestSendToPeerRedialAfterPeerComesUp(t *testing.T) {
 		IdentityPath:   filepath.Join(dirB, "node.key"),
 		KnownNodesPath: filepath.Join(dirB, "known-nodes"),
 		Listen:         bAddr,
+		// Must match A's PairingSecret above — mesh-wide, not per-peer
+		// (Flow 006 Decision 2).
+		PairingSecret: "redial-test-pairing-secret",
 	}
 	trB, err := New(cfgB)
 	if err != nil {

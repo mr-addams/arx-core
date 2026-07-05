@@ -152,39 +152,93 @@ fingerprint = "sha256:" + hex(SHA256(ed25519_public_key))
 - Prefix `sha256:` makes the fingerprint self-describing in logs and config.
 - Example: `sha256:4f8a2b3c1d9e7f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a`
 
-### Known-Nodes File Format
+### Known-Nodes File Format (Flow 006 — breaking change from v0.6.x)
 
-Line-oriented, human-editable:
+Line-oriented, human-editable, **keyed by fingerprint, not host**:
 
 ```
 # comments start with '#' and are ignored
 # blank lines are ignored
-host|fingerprint
-host|fingerprint
+fingerprint|host|pairing-secret-current|pairing-secret-previous
+fingerprint|host|pairing-secret-current|pairing-secret-previous
 ```
 
-- Separator: `|` (pipe). Neither host strings nor `sha256:<hex>` fingerprints
-  can contain `|`.
+- Separator: `|` (pipe), 4 fields. `host` is diagnostic (last-seen address)
+  only — it never gates trust (see "Fingerprint-keyed storage" below).
+  `pairing-secret-current`/`-previous` are hex-encoded HKDF output (Flow 006
+  Decision 3's ratchet, below) and are empty for a peer that has not
+  completed a pairing round yet.
 - File permissions: `0600` (owner read/write only).
 - Atomic save: temp-file-then-rename pattern prevents half-written files.
-- Manual editing: edit the file, save, restart the node (no live reload in
-  v0.1.0). See [OPERATIONS.md](OPERATIONS.md) for the procedure.
+- Manual editing: edit the file, save, restart the node (no live reload).
+  See [OPERATIONS.md](OPERATIONS.md) for the procedure.
+- **Pre-Flow-006 files are not compatible.** arx-core is pre-1.0; there is
+  no automatic migration. Re-pin on next contact after upgrading.
 
-### Mismatch Behaviour
+### Fingerprint-keyed storage (Flow 006 Decision 1)
 
-**HARD REJECT.** On fingerprint mismatch:
-1. Connection is dropped immediately.
-2. ERROR log emitted with both the expected (pinned) and presented (actual)
-   fingerprints.
-3. Peer is NOT added to any active roster.
-4. No soft-warn, no accept-once, no override flag.
-5. The pinned value is ground truth — the attacker's fingerprint is never stored.
+Pre-Flow-006, this store was keyed by host string, on the theory that "a
+fingerprint change under a known host is impersonation." That broke down on
+the accept (server) side: a QUIC dial always opens a fresh ephemeral UDP
+source port, so the accepting side's host key churned on every reconnect
+from the same physical peer — inbound TOFU pinning was close to
+non-functional. The fingerprint IS the identity (a node's identity is its
+Ed25519 public key); keying by it is both correct and stable.
 
-### Empty Fingerprint in Peer Config
+One consequence: the old "TOFU mismatch, same host different fingerprint"
+hard-reject is now structurally impossible (a fingerprint cannot mismatch
+itself once it is the map key). That security property is superseded by two
+strictly stronger mechanisms, below.
 
-A `Fingerprint: ""` in `PeerConfig` means "TOFU on first contact" (DECISION
-D24 §5). The first fingerprint presented by that peer is pinned into known-nodes
-and becomes the authoritative value for all subsequent connections.
+### Pairing-Secret Admission Gate (Flow 006 Decision 2)
+
+TOFU alone answers "is this the same key as last time," never "did anyone
+authorize this key to join." `Config.PairingSecret` — one shared secret
+configured identically on every node in the mesh, exchanged out-of-band by
+the operator (the same trust model as a WireGuard PSK or an SSH
+`authorized_keys` bootstrap) — closes that gap:
+
+- An HMAC-SHA256 tag over the handshake nonce, using `PairingSecret`, rides
+  the existing signed-challenge exchange (no new round trip).
+- An unrecognised fingerprint's tag MUST match `PairingSecret` before it is
+  ever pinned. A mismatch is a hard-reject, and the fingerprint is never
+  recorded.
+- **Scope, stated plainly:** this answers "does the caller know our mesh's
+  bootstrap secret," not "is this specifically node X." It is coarser than
+  per-fingerprint TOFU pinning. An operator who needs "exactly node X, not
+  just any mesh member" sets `PeerConfig.Fingerprint` — checked BEFORE
+  admission (see "Fingerprint Cross-Check" below), independent of the
+  pairing secret.
+- Required whenever `Enabled` and `len(Peers) > 0` — `Config.Validate()`
+  rejects a config with peers and no `PairingSecret`.
+
+### Pairing-Secret Ratchet (Flow 006 Decision 3)
+
+After every successful session, both sides independently derive
+`next = HKDF-SHA256(current, salt=sorted(fpA,fpB), info="arx-core/pairing-rotate/v1")`
+and commit it — a leaked historical copy of the secret (old backup,
+git-history leak) no longer matches the live value. **Honest scope:** this
+does NOT protect against a live/current config read — an attacker with
+present access to the config sees the current secret too, same as they'd
+see the identity key.
+
+Recovery window: each side accepts three candidates from the peer —
+`previous` (peer one rotation behind), `current` (in sync), and
+`HKDF(current)` (**we** are one rotation behind, because our own earlier
+commit was lost) — a plain 2-slot lookback window fails exactly this last
+case, since the side that is behind never learns the peer's advanced value
+on its own. A recognised fingerprint whose tag matches none of the three is
+a **ratchet-desync hard-reject** — the fingerprint-keyed replacement for the
+old host-keyed TOFU mismatch signal.
+
+### Fingerprint Cross-Check (`PeerConfig.Fingerprint`)
+
+An operator-declared expectation of a SPECIFIC peer identity, independent
+of the pairing secret. Checked first, inside the mutual challenge, BEFORE
+any pin or ratchet commit — a mismatch here rejects a caller who knows the
+mesh's `PairingSecret` but is not the declared identity, without ever
+recording its fingerprint as trusted. Empty (the default) means TOFU on
+first contact, per Decision 2/3 above.
 
 ---
 
@@ -235,8 +289,9 @@ without overlap. Bit 0 (client- vs server-initiated) is not used for dispatch.
 
 | Code | Name | Cause | Operator Action |
 |------|------|-------|-----------------|
-| `0x01` | Signed challenge failed | Peer presented a valid cert (TLS passed) but could not sign the nonce with the matching private key. The peer may have a corrupted identity file, or an attacker is spoofing the cert without the private key. | Investigate the peer's identity file and key rotation history. Check logs for `signature verification FAILED`. |
-| — (TLS-level) | TOFU fingerprint mismatch | TLS handshake failed because the peer's fingerprint differs from the pinned value. The ERROR log contains both the expected (pinned) and presented (actual) fingerprints. | If the mismatch is a legitimate key rotation, follow the key rotation procedure in [OPERATIONS.md](OPERATIONS.md). If unexpected, investigate the peer. |
+| `0x01` | Signed challenge failed | Peer presented a valid cert (TLS passed) but could not sign the nonce with the matching private key, OR (Flow 006) its pairing-secret HMAC tag matched no accepted candidate. The peer may have a corrupted identity file, a wrong/missing `PairingSecret`, or an attacker is spoofing the cert without the private key. | Investigate the peer's identity file and `PairingSecret` configuration. Check logs for `signature verification FAILED` or the pairing-secret error. |
+| — (Flow 006) | Fingerprint cross-check mismatch | `PeerConfig.Fingerprint` was set (an operator-declared expectation) and the presented fingerprint does not match. Rejected BEFORE any pin. | Confirm the configured `Fingerprint` is current; if the peer legitimately rotated its identity, update the config. |
+| — (Flow 006) | Ratchet desync | A recognised (already-pinned) fingerprint's pairing tag matched none of the previous/current/lookahead candidates — more than a one-session gap between the two sides' ratchet state, or a genuine secret compromise. | Investigate both nodes' known-nodes files. A gap this size (not the ordinary one-session recovery, which is silent) usually means one node was offline across multiple would-be sessions, or its known-nodes file was reset/corrupted. |
 | — (frame-level) | Version mismatch | A frame with `protocol_version != 1` was received and dropped. Logged at WARN. | Confirm both peers run the same arx-core version. Expected during a rolling upgrade. |
 
 ---
@@ -249,8 +304,10 @@ without overlap. Bit 0 (client- vs server-initiated) is not used for dispatch.
 |--------|------------|
 | **Passive DPI** | Traffic uses QUIC + TLS 1.3 over UDP with ALPN `arx-core/1`. To a passive observer the traffic is indistinguishable from HTTP/3. Note: ALPN `arx-core/1` is distinguishable from real HTTP/3 ALPNs (`h3`, `h3-XX`) to a determined observer who inspects the TLS handshake. |
 | **In-flight tampering** | QUIC + TLS 1.3 provides AEAD encryption and integrity for every packet. Tampered packets are rejected at the QUIC layer. |
-| **MITM with un-pinned key** | TOFU hard-reject (DECISION D24) drops any connection whose fingerprint differs from the pinned value. An attacker who does not hold the pinned private key cannot complete the handshake. |
+| **MITM with a rotated/spoofed key** | A recognised fingerprint's ratchet-desync hard-reject (Flow 006 Decision 3) drops any connection whose pairing tag matches none of the accepted candidates. |
 | **Forged-key attack** | The mutual signed challenge (DECISION D23 §4) is defence-in-depth: even if a future quic-go bug bypasses the TLS cert check, an attacker who has the cert but not the private key cannot sign the nonce. |
+| **Unauthorized node joining the mesh** | Flow 006 Decision 2: an unrecognised fingerprint must prove knowledge of `Config.PairingSecret` before it is ever pinned. Closes the pre-Flow-006 gap where any node that could reach the listener and complete a self-signed-cert handshake was auto-trusted on first contact. Scope: proves "knows the mesh secret," not "is specifically node X" — see PROTOCOL.md §4's Pairing-Secret section for the narrower `PeerConfig.Fingerprint` cross-check if that stronger guarantee is needed. |
+| **UDP/handshake flood (partial)** | Flow 006 Decision 4: `quic.Transport.VerifySourceAddress` forces a Retry round trip on a per-IP attempt threshold (cheap for us, costly for the flooder, no handshake crypto spent); a second per-IP completed-handshake threshold puts repeat sources in cooldown, closed immediately with no challenge/dispatch cost. See "Does NOT Protect Against" below for what this does not cover. |
 
 ### Does NOT Protect Against
 
@@ -258,7 +315,9 @@ without overlap. Bit 0 (client- vs server-initiated) is not used for dispatch.
 |--------|-----------|----------------------|
 | **Traffic analysis** | Packet size, timing, and flow patterns are observable at the UDP layer. The transport does not pad packets or add cover traffic. | Overlay with WireGuard or a similar VPN for traffic-analysis resistance. |
 | **Peer compromise after pinning** | An attacker who steals a peer's private key after the fingerprint was pinned will pass the TOFU check. The pinned fingerprint is the ground truth; the attacker's key matches it. | Follow the key rotation procedure in [OPERATIONS.md](OPERATIONS.md) to re-pin all peers after a compromise. |
-| **UDP-layer DoS** | No rate-limiting, no IP allowlist, no connection-tracking at the transport layer. An attacker can flood the UDP port. | Rate-limit UDP at the firewall. Use `iptables` or `nftables` to restrict source IPs. |
+| **Stolen `PairingSecret`, live config access** | The Decision 3 ratchet narrows the blast radius of a STALE leaked secret (old backup, git-history leak) but does not help against an attacker with CURRENT read access to the config — they see the live secret same as the identity key. | Treat `PairingSecret` and the identity file with the same access-control posture; rotate the mesh secret and re-pair if a live compromise is suspected. |
+| **Distributed / high-volume UDP flood** | Flow 006's two-tier rate limiting caps abuse from a SINGLE source IP; it is not a distributed-flood defense (many source IPs, each under the per-IP threshold, are unaffected) and both tiers use in-process, non-persistent counters (reset on restart, not shared across nodes). | Rate-limit UDP at the firewall/upstream DDoS mitigation for volumetric attacks. Use `iptables`/`nftables` for source-IP allowlisting where the peer set is static. |
+| **Fingerprint cross-check is host-based, not a real peer roster** | `PeerConfig.Fingerprint` matching (both the admission-time cross-check and the pre-Flow-006 `crossCheckPinned`) matches by configured `Host` string against the connecting address — an R1 stub, not a proper peer state machine (see PROTOCOL.md §4). | None needed for the common case (static peer list); a future flow may formalize this. |
 
 ---
 
