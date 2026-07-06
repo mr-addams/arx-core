@@ -122,3 +122,12 @@ basis when this contract is relaxed (none in this package today).
 `pkg/codec` imports **only** `stdlib` and `pkg/pluginregistry`. It does not import
 `pkg/plugin`, `pkg/processor`, `pkg/runtime`, or anything from `internal/`. The codec layer is
 the foundation of Family A; everything else depends on it.
+
+## See also
+
+- [`docs/architecture.md`](../../docs/architecture.md) §9.2
+  "transport-neutral byte-payload layer" — where `pkg/codec` sits in
+  the engine lifecycle, how the MQTT family consumes it
+  (`mqttdecode` per-topic routing and the encode/decode halves of
+  `TransportQueue` over QUIC-mesh), and why Family B transports
+  deliberately do **not** use it.

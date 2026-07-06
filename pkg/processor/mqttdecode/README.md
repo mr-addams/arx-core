@@ -209,3 +209,11 @@ A runnable example is in `example_test.go` (`ExampleChain_WithDecodeAndGate`).
   `Envelope` (Flow 008 / Decision 6, additive change).
 - `pkg/sink/mqtt` — the egress side; will reuse the same
   `pkg/codec` registry for the encoder half.
+
+## See also
+
+- [`docs/architecture.md`](../../../docs/architecture.md) §9 — where
+  this processor sits in the engine lifecycle (Source → `Chain` →
+  Sink), and how it pairs with `pkg/processor.Chain` (intra-pipeline
+  composition) versus `TransportQueue` (inter-pipeline / inter-node
+  composition) in the N-node distributed deployment scenarios.

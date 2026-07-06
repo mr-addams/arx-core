@@ -120,3 +120,12 @@ runtime.Run(runtime.RunSpec{Processor: chain, /* ... */})
 - **Codec layer** — the per-topic codec routing for byte-payload transports (MQTT/HTTP/WS)
   lives in `pkg/codec`. `Chain` does not know about codecs; a decode-processor Step is what
   bridges them.
+
+## See also
+
+- [`docs/architecture.md`](../../docs/architecture.md) §9 "Composable
+  processors and the MQTT family" — how `Chain` fits the engine
+  lifecycle, how it relates to the `pkg/codec` layer, and how the
+  MQTT family (broker / client / decode) sits on top of it. Also
+  covers the "Chain vs TransportQueue" orthogonality at the level of
+  the engine.

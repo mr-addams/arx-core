@@ -127,7 +127,93 @@ Prior to flow 081, the per-pipeline / per-stream orchestration logic (`runStream
 - The Product-side `docs/ARCHITECTURE.md` now describes only the product-security layer (detectors, scoring, threat-intel plumbing). It no longer describes pipeline lifecycle.
 - This split is the concrete instantiation of ADR-002 (core/product boundary).
 
-## 9. Boundary rule (recap)
+## 9. Composable processors and the MQTT family
+
+`runtime.Run` accepts exactly one `LineProcessor` per pipeline (see §2–§4). When a pipeline needs to apply several processing steps to a single event in sequence — decode the payload, then run a rule-engine gate, then redact — those steps are composed into a single `LineProcessor` via `pkg/processor.Chain`. The MQTT family of plugins is the first end-to-end exercise of that pattern, and it also layers a separate, transport-neutral codec stage on top.
+
+### 9.1 `pkg/processor.Chain` — intra-pipeline composition
+
+`pkg/processor.Chain` (see `pkg/processor/README.md`) is the **intra-pipeline** composition primitive:
+
+- One `Chain.Process` call walks the configured steps in order, applying the truth-table from Flow 008 / Decision 8: a `Skip:true` short-circuits the chain, a `Payload:nil` pass-throughs the original entry to the next step, a non-nil `Payload` becomes the next step's input.
+- Per-step `ProcessorState` is owned by the caller — `Chain` does not allocate, copy, or share state between steps. This keeps the chain a runtime helper, not a lifecycle owner.
+- `Chain` is itself a `LineProcessor` and can be passed directly to `runtime.Run` as the single processor of a pipeline. The engine's `dispatchEntry` (§4) treats the chain's `Action` output indistinguishably from any other `LineProcessor`'s — the chain is invisible to the engine.
+
+`Chain` is **not** a re-implementation of the older `pkg/pipeline/validator.go:PipelineContext.Spine` (explicitly out of scope, Flow 008 / Decision 8) and it is **not** the cross-pipeline composition mechanism — that is `TransportQueue` (see §5 above and §9.3 below).
+
+### 9.2 `pkg/codec` — transport-neutral byte-payload layer
+
+`pkg/codec` (see `pkg/codec/README.md`) is the **transport-neutral** byte-payload ↔ Go-value layer for Family A transports (HTTP, WebSocket, MQTT, and any future transport that delivers raw bytes — Flow 008 / Decision 1, Decision 12). Family B transports (Modbus, OPC UA) carry typed data at the source and do **not** use this package.
+
+- The package exposes `Decoder` / `Encoder` interfaces, a convenience `Codec` that combines both, a generic named registry (`Register` / `Build` / `Has` / `Names`), and two built-in codecs: `json` and `plain`.
+- Codecs self-register from `init()`, mirroring the `pkg/source/http/adapters/registry.go` precedent. A host binary picks them up by blank-importing the package.
+- `pkg/codec` is the foundation under the per-topic decode routing in `pkg/processor/mqttdecode`; it is intentionally transport-agnostic, so any future Family A transport can reuse the same registry without changes to the codec layer.
+
+### 9.3 The MQTT family — how it fits the engine
+
+The MQTT family is a three-plugin slice of the broader transport-A story (see `pkg/source/mqtt/README.md`, `pkg/sink/mqtt/README.md`, `pkg/processor/mqttdecode/README.md`):
+
+- **`pkg/source/mqtt`** — `Source` plugin, registered as `"mqtt"` with two sub-modes dispatched on the `mode` field:
+  - `mode: "broker"` (primary ingress) — embedded MQTT broker (`github.com/mochi-mqtt/server/v2`) behind the `with_mqtt_broker` build tag. `OnPublish` is the wire-in to the pipeline: it mints `*plugin.Event{Envelope: {Metadata: {"mqtt.topic": topic, "mqtt.qos": …, "mqtt.client-id": …}, …}, Payload: rawBytes}` and hands it to the runtime channel.
+  - `mode: "client"` (bridge) — external MQTT client (`github.com/eclipse/paho.golang/autopaho`); no build tag. Same `*plugin.Event` shape, same `Metadata` keys. The decode-processor is oblivious to which sub-mode produced the event.
+- **`pkg/sink/mqtt`** — `Sink` plugin, registered as `"mqtt"`. Connects to a broker via `eclipse/paho.golang`, encodes via a product-supplied `Formatter`, publishes to the configured topic. Lifecycle is Open/Write/Close; the engine's `dispatchEntry` (step 8 in §4) calls `Write` once per surviving event.
+- **`pkg/processor/mqttdecode`** — per-topic codec routing decode-processor (Flow 008 / Decision 11). Reads `Envelope.Metadata["mqtt.topic"]`, resolves a codec from `pkg/codec` (built-ins: `json`, `plain`; user-supplied: anything registered via `init()`), decodes the payload, returns an `Event` with the decoded value and a value-copy of the Envelope. A drop-in `Step` for `Chain`.
+
+End-to-end shape, drawn from the existing `runtime.Run` / `dispatchEntry` machinery (§2–§4):
+
+```
+                    ┌──────────────────────────┐
+                    │      runtime.Run         │
+                    │  (one LineProcessor)     │
+                    └────────────┬─────────────┘
+                                 │
+                                 ▼
+                       ┌─────────────────┐
+                       │  Source (mqtt)  │  ← "broker" or "client" sub-mode
+                       │  on Publish     │
+                       └────────┬────────┘
+                                │ *plugin.Event
+                                │   Envelope.Metadata["mqtt.topic"] = topic
+                                │   Payload = []byte
+                                ▼
+   ┌──────────────────────────────────────────────────┐
+   │   LineProcessor (single)                         │
+   │   e.g. processor.Chain {                         │
+   │           Step{ mqttdecode, decodeState },       │
+   │           Step{ rule-engine-gate, gateState }    │
+   │   }                                              │
+   │                                                  │
+   │   mqttdecode:  picks codec by topic → payload    │
+   │                becomes a Go value                │
+   │   gate:        Skip / Payload decision           │
+   └────────────────────────┬─────────────────────────┘
+                            │ Action.Payload (decoded)
+                            ▼
+                  ┌────────────────────┐
+                  │   sinks (fan-out)  │  ← Sink (mqtt) for egress
+                  │   on Write         │
+                  └────────────────────┘
+```
+
+The engine's role is unchanged: `runPipeline` builds state, `coreinput.Merge` fans in sources, `dispatchEntry` calls the single `LineProcessor` per event, sinks are fanned out. The MQTT family is a self-contained, end-to-end example of the most general pattern arx-core supports: Family A source → decode-step inside a `Chain` → arbitrary downstream sink.
+
+### 9.4 Chain vs TransportQueue — when to use which
+
+The two composition mechanisms in arx-core solve **different** problems at **different** scales. They are orthogonal, not interchangeable.
+
+| Mechanism | Scale | Serialisation | Node boundary | Use when |
+|---|---|---|---|---|
+| `pkg/processor.Chain` | Intra-pipeline: several steps in **one** `Process()` call on a single event, single goroutine, no queue | None — pure in-memory function calls, no byte-level encoding of intermediate values | Stays on one physical node | The same event must touch multiple in-pipeline stages: decode, gate, enrich, redact, etc. |
+| `TransportQueue` (Flow 004 / §5) | Inter-pipeline / inter-node: separate `LineProcessor` instances (often on different physical nodes), connected by named queues over QUIC-mesh | Required — the Event's `Payload` is encoded to bytes by `pkg/codec` (encoder half), then decoded again at the receiving side | Can cross the physical node boundary | Events need to leave one pipeline entirely and enter another, possibly on a different sentinel-узел, with its own processor stage and lifecycle. |
+
+`Chain` does not "send an event to a different pipeline" — that is `TransportQueue`. `TransportQueue` does not "do a quick in-memory transformation" — that is `Chain`. They compose naturally: a `Chain` on each side of a `TransportQueue` link, and the queue's bytes cross the link in encoded form (`pkg/codec` does that encoding — see §9.2).
+
+A concrete working example of both at once is in the integration test
+`pkg/source/mqtt/mqtt_mesh_integration_test.go`:
+- `TestMQTTMesh_ThreeNodeLinear` — Node A (MQTT broker-source) → `Chain{mqttdecode, rule-gate}` on intermediate Node B → aggregator on Node C, all linked by `TransportQueue` over QUIC-mesh.
+- `TestMQTTMesh_FourNodeFanOut` — the same pattern, with Node A fanning out to two intermediate nodes in parallel (multi-peer) and re-converging on an aggregator node. The two tests together exercise `Chain` (intra-pipeline composition) and `TransportQueue` (inter-pipeline / inter-node composition) in the same scenario.
+
+## 10. Boundary rule (recap)
 
 `pkg/runtime` imports only:
 
@@ -161,6 +247,29 @@ spec.go:type PipelineSpec struct { ... }
 spec.go:type StreamSpec struct { ... }
 engine.go:func Run(ctx context.Context, streamSpec StreamSpec, factory LineProcessorFactory, shared SharedResources, reloadCh <-chan struct{}, logFn LogFn) error
 ```
+
+Composition helpers discussed in §9 (verified against
+`arx-core/pkg/processor/chain.go` and `arx-core/pkg/codec/codec.go`):
+
+```
+processor/chain.go:type Step struct { P LineProcessor; State ProcessorState }
+processor/chain.go:type Chain struct { ... }
+processor/chain.go:func New(steps []Step) *Chain
+processor/chain.go:func (c *Chain) Process(ctx, entry, state, evctx) Action
+codec/codec.go:type Decoder interface { ... }
+codec/codec.go:type Encoder interface { ... }
+codec/codec.go:type Codec interface { Decoder; Encoder }
+codec/registry.go:func Register(name string, c Codec)
+codec/registry.go:func Build(name string) (Codec, error)
+codec/registry.go:func Has(name string) bool
+codec/registry.go:func Names() []string
+```
+
+These helpers are part of the public surface: `Chain` implements
+`runtime.LineProcessor` (it is fed to `Run` as the single
+`LineProcessor` for a pipeline); `pkg/codec` is consumed by both
+`pkg/source/mqtt`-family decode-processors and by `TransportQueue` for
+the byte-level encoding it performs at the inter-pipeline boundary.
 
 Private engine helpers (described above):
 

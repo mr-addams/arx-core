@@ -226,3 +226,11 @@ sinks:
 - `github.com/mr-addams/arx-core/pkg/sink` — sink registry.
 - `github.com/mr-addams/arx-core/pkg/sink/format` — `Formatter` interface.
 - Standard library — `context`, `net`, `net/url`, `sync`, `sync/atomic`, `time`.
+
+## See also
+
+- [`docs/architecture.md`](../../../docs/architecture.md) §9.3 "The
+  MQTT family — how it fits the engine" — the end-to-end picture
+  of source → `Chain` → sink, the place of this sink in the
+  pipeline, and how it pairs with `pkg/source/mqtt` and
+  `pkg/processor/mqttdecode` over the same `pkg/codec` registry.
