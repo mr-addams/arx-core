@@ -9,26 +9,32 @@
 //
 //   WHAT IS HERE:
 //     aclHook — a mochi-mqtt Hook that delegates to the Authenticator and
-//               ACLChecker extension points (Decision 3, 4) and applies a
-//               per-remote connection-rate limit (Decision 9 / TD-07).
+//               ACLChecker extension points (Decision 3, 4), applies a
+//               per-remote connection-rate limit (Decision 9 / TD-07), and
+//               emits an *plugin.Event for every PUBLISH it observes
+//               (T5.6, Decision 7 — block-in-hook backpressure).
 //
 //   WHAT IS NOT HERE:
-//     OnPublish payload-emission (T5.6), LWT → device-offline (T5.10), graceful
-//     drain (T5.9). Those are follow-up tasks; this file is strictly the
-//     auth/ACL/rate-limit wire-up.
+//     LWT → device-offline (T5.10), graceful drain (T5.9). Those are
+//     follow-up tasks; this file is the auth/ACL/rate-limit + OnPublish
+//     wire-up.
 
 //go:build with_mqtt_broker
 
 package mqtt
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	mochimqtt "github.com/mochi-mqtt/server/v2"
 	"github.com/mochi-mqtt/server/v2/packets"
+
+	"github.com/mr-addams/arx-core/pkg/plugin"
 )
 
 // errConnRateLimited is returned by aclHook.OnConnect when a remote address
@@ -98,8 +104,9 @@ func (b *rateBucket) allow(limitPerSecond int) bool {
 }
 
 // aclHook wires the broker's auth/ACL callback surface (Decision 3, 4) to
-// arx-core's neutral extension points, and enforces a per-remote connection
-// rate limit (TD-07 / Decision 9).
+// arx-core's neutral extension points, enforces a per-remote connection
+// rate limit (TD-07 / Decision 9), and emits an *plugin.Event for every
+// PUBLISH packet the broker processes (T5.6, Decision 7).
 //
 // The hook is the SINGLE point where these decisions are realised in the
 // real broker path. Per Decision 3, the SUBACK-denied-on-SUBSCRIBE behaviour
@@ -130,19 +137,49 @@ type aclHook struct {
 	// during map lookup-or-create, which is a short critical section.
 	rateMu      sync.Mutex
 	rateBuckets map[string]*rateBucket
+
+	// out is the destination channel for *plugin.Event emissions. Captured
+	// by closure because the mochi-mqtt OnPublish signature does not take
+	// user-data (verified against v2.7.9 hooks.go:99). Send is BLOCKING
+	// — see OnPublish body — which delivers Decision 7's per-client
+	// backpressure: a slow downstream consumer back-pressures only the
+	// publisher of the in-flight packet (the call is invoked in the
+	// publisher's own goroutine per server.go:413 attachClient).
+	out chan<- *plugin.Event
+
+	// ctx is the pipeline run-context, captured at construction time so
+	// OnPublish can observe shutdown without taking a context as a
+	// parameter (the library does not provide one). On ctx.Done() the
+	// hook returns ctx.Err() to the broker so the packet is dropped
+	// rather than blocking forever.
+	ctx context.Context
 }
 
 // newACLHook constructs the hook. The caller (NewBroker) is responsible for
 // registering it on the server via (*mochimqtt.Server).AddHook.
-func newACLHook(auth Authenticator, acl ACLChecker, connRateLimit int) *aclHook {
+//
+// `out` is the destination channel for OnPublish emissions. It MAY be nil
+// only in test contexts that do not exercise OnPublish; in production it
+// MUST be a real channel. `ctx` is the pipeline run-context and is used
+// only inside OnPublish to break a blocking send on shutdown.
+func newACLHook(auth Authenticator, acl ACLChecker, connRateLimit int, out chan<- *plugin.Event, ctx context.Context) *aclHook {
 	if acl == nil {
 		acl = DefaultIngestOnlyACL{}
+	}
+	if ctx == nil {
+		// Defensive: a nil context would panic on the first <ctx.Done()>
+		// evaluation in OnPublish. Substitute context.Background so a
+		// misconfigured caller does not crash; backpressure shutdown
+		// observability is then lost, but the hook still works.
+		ctx = context.Background()
 	}
 	return &aclHook{
 		auth:        auth,
 		acl:         acl,
 		rateLimit:   connRateLimit,
 		rateBuckets: make(map[string]*rateBucket),
+		out:         out,
+		ctx:         ctx,
 	}
 }
 
@@ -155,13 +192,13 @@ func (h *aclHook) ID() string {
 // Provides declares which hook callbacks this hook implements (hooks.go:75).
 // The library calls this to decide whether to invoke each callback — returning
 // true here is what causes the broker to call OnConnectAuthenticate /
-// OnACLCheck / OnConnect on this hook instance.
+// OnACLCheck / OnConnect / OnPublish on this hook instance.
 //
 // Returning true for any other byte is harmless (the library would simply try
-// to call a default no-op), but we list exactly the three we override.
+// to call a default no-op), but we list exactly the four we override.
 func (h *aclHook) Provides(b byte) bool {
 	switch b {
-	case mochimqtt.OnConnectAuthenticate, mochimqtt.OnACLCheck, mochimqtt.OnConnect:
+	case mochimqtt.OnConnectAuthenticate, mochimqtt.OnACLCheck, mochimqtt.OnConnect, mochimqtt.OnPublish:
 		return true
 	default:
 		return false
@@ -247,4 +284,112 @@ func (h *aclHook) bucketFor(remote string) *rateBucket {
 	b := &rateBucket{}
 	h.rateBuckets[remote] = b
 	return b
+}
+
+// OnPublish is invoked by the broker for every PUBLISH packet the protocol
+// handler processes (server.go:913 processPublish, in the publisher's own
+// goroutine per server.go:413 attachClient). It is the T5.6 entry point:
+// the hook builds a *plugin.Event from the raw MQTT packet and sends it
+// to the pipeline's output channel.
+//
+// Block-in-hook backpressure (Decision 7 / D-7):
+//
+//   - The send `case out <- ev:` has NO `default:` branch, so a full
+//     channel blocks the calling goroutine. Because the call runs in the
+//     publisher's per-client goroutine, the block stalls only THAT
+//     publisher (the library will not pull more PUBLISH bytes from its
+//     socket until this returns). All other clients keep publishing.
+//     This is the explicit difference from the http source's
+//     non-blocking-drop pattern: a downstream decode-processor that
+//     lags must NOT cause silent data loss on the ingest path.
+//
+//   - The `case <-ctx.Done():` arm is the shutdown escape hatch. If the
+//     pipeline context is cancelled while we are blocked, we return
+//     ctx.Err() to the broker. The library interprets a non-nil return
+//     as a packet-level error (server.go:913-930) — the packet is
+//     dropped, the publisher is not forcibly disconnected, and shutdown
+//     is not blocked.
+//
+// The hook does NOT modify the packet itself (returns `pk, nil` on the
+// happy path) — we are not rewriting the broker's published stream, we
+// are observing it. If the user wants to drop, they would return
+// packets.ErrRejectPacket; arx-core's default never does.
+//
+// Metadata is filled with the always-present protocol facts
+// (mqtt.topic, mqtt.qos, mqtt.client-id, mqtt.retain) and — when the
+// packet carries MQTT 5 user properties (pk.Properties.User) — they are
+// merged with the "mqtt.user." prefix per Decision 6 / D-6. The
+// resulting map is owned by the Event; the hook does not retain a
+// reference.
+func (h *aclHook) OnPublish(cl *mochimqtt.Client, pk packets.Packet) (packets.Packet, error) {
+	// Defensive: a broker test or a misconfigured host may construct
+	// this hook without a destination channel. Treat that as a
+	// configuration error so the issue is visible in the broker log
+	// rather than masked as "publish OK" with no downstream effect.
+	if h.out == nil {
+		return pk, errors.New("mqtt: aclHook.OnPublish called without an output channel")
+	}
+
+	ev := &plugin.Event{
+		Envelope: plugin.Envelope{
+			Timestamp:  time.Now(),
+			Source:     "mqtt",
+			SourceType: "mqtt",
+			// Stream is intentionally left empty: the engine fills it from
+			// EventContext before downstream consumers observe the Event
+			// (matches http-source pattern in pkg/source/http/source.go).
+			Metadata: buildPublishMetadata(cl, pk),
+		},
+		// Payload is the raw bytes off the wire. Downstream
+		// decode-processor (Phase 8) is responsible for codec routing;
+		// arx-core does NOT interpret the body at the transport layer
+		// (Decision 1, Семейство A: transport is dumb, codec layer is
+		// separate).
+		Payload: pk.Payload,
+	}
+
+	select {
+	case h.out <- ev:
+		return pk, nil
+	case <-h.ctx.Done():
+		// On shutdown we surface ctx.Err() so the broker drops the
+		// packet and unblocks the per-client goroutine; returning a
+		// nil error here would mean "publish accepted, payload
+		// already gone" which is a worse lie than a clean drop.
+		return pk, h.ctx.Err()
+	}
+}
+
+// buildPublishMetadata assembles the metadata map for a single publish.
+// Always-on keys (Decision 6 / D-6 plus the T5.6 brief):
+//   - "mqtt.topic"     — pk.TopicName
+//   - "mqtt.qos"       — pk.FixedHeader.Qos (decimal string)
+//   - "mqtt.client-id" — cl.ID
+//   - "mqtt.retain"    — pk.FixedHeader.Retain ("true"/"false")
+//
+// MQTT 5 user properties (pk.Properties.User, []UserProperty) are
+// merged in with the "mqtt.user." prefix. The function is a small
+// helper to keep OnPublish itself readable.
+//
+// Allocations: one map + N+M string keys/values, all O(1) in the size
+// of the user-property set. The map is owned by the caller; the
+// returned value is safe to hand to *plugin.Event as its Envelope's
+// Metadata field.
+func buildPublishMetadata(cl *mochimqtt.Client, pk packets.Packet) map[string]string {
+	md := map[string]string{
+		"mqtt.topic":     pk.TopicName,
+		"mqtt.client-id": cl.ID,
+		"mqtt.retain":    fmt.Sprintf("%t", pk.FixedHeader.Retain),
+		"mqtt.qos":       fmt.Sprintf("%d", pk.FixedHeader.Qos),
+	}
+	for _, up := range pk.Properties.User {
+		// Defensive: a UserProperty with an empty Key would otherwise
+		// produce a leading-dot "mqtt.user." entry that is just noise;
+		// skip it. The Val is allowed to be empty (legitimate use).
+		if up.Key == "" {
+			continue
+		}
+		md["mqtt.user."+up.Key] = up.Val
+	}
+	return md
 }

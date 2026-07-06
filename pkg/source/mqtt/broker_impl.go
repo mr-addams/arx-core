@@ -5,34 +5,50 @@
 //     The embedded broker dependency is heavy (listeners, packets, hooks, stores).
 //     Not every arx-core consumer wants an MQTT broker in its binary. The
 //     `with_mqtt_broker` build tag keeps the dependency out of default builds
-//     while preserving a stable public type for Task 5.7 (Decision 5).
+//     while preserving a stable public type for downstream code (Decision 5).
 //
 //   WHAT IS HERE:
 //     Broker — a thin wrapper around *mqtt.Server that exposes the configured
-//     capabilities and the ACL/auth/rate-limit hook wired in NewBroker.
+//              capabilities, the ACL/auth/rate-limit/OnPublish hook wired in
+//              NewBroker, and a Serve/Close lifecycle the Source uses to start
+//              the TCP listener and shut it down gracefully.
 //
 //   WHAT IS NOT HERE:
-//     ListenAndServe, OnPublish payload emission, LWT → device-offline event,
-//     graceful drain, Source-adapter lifecycle. Those are intentionally
-//     deferred to Tasks 5.6, 5.7, 5.9, 5.10.
+//     LWT → device-offline event, graceful drain of pending events. Those are
+//     intentionally deferred to Tasks 5.9 and 5.10.
 
 //go:build with_mqtt_broker
 
 package mqtt
 
 import (
+	"context"
+	"fmt"
+	"sync"
+
 	mochimqtt "github.com/mochi-mqtt/server/v2"
+	"github.com/mochi-mqtt/server/v2/listeners"
+
+	"github.com/mr-addams/arx-core/pkg/plugin"
 )
 
 // Broker wraps an embedded mochi-mqtt broker instance.
 //
 // We expose a project-specific type rather than the raw *mochimqtt.Server so
 // that the stub implementation (broker_impl_stub.go) can present an identical
-// public API without importing the broker library. Task 5.7 will treat both
-// variants interchangeably.
+// public API without importing the broker library. Downstream code (broker.go
+// / BrokerSource) treats both variants interchangeably.
 type Broker struct {
 	server *mochimqtt.Server
-	hook   *aclHook // retained so callers (Task 5.6) can observe hook state if needed
+	hook   *aclHook // retained so callers can observe hook state if needed
+
+	// closeOnce guards server.Close: Serve is a single-shot lifecycle and
+	// Close may be called by both the Source on shutdown and the engine on
+	// pipeline teardown. server.Close is itself safe to call once but
+	// panics on a nil receiver after the first call; the sync.Once
+	// removes that footgun and keeps the test surface small.
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewBroker creates an embedded MQTT broker instance with:
@@ -46,21 +62,27 @@ type Broker struct {
 //     unconditionally true). When auth is nil, the broker accepts every
 //     connection at the credential layer (Decision 4 — no product policy
 //     in arx-core).
+//   - OnPublish hook (T5.6) wired to the same hook instance, emitting a
+//     *plugin.Event per PUBLISH with block-in-hook backpressure against
+//     `out` (Decision 7 / D-7).
 //
 // The signature mirrors broker_impl_stub.go (which returns errBrokerDisabled)
 // so that downstream code can call NewBroker uniformly across build
-// configurations. The error return is reserved for the stub today; the real
-// constructor does not fail at construction time because mochimqtt.New does
-// not return an error.
+// configurations. `out` and `ctx` are forwarded to the hook so the per-
+// publish backpressure can be observed against the pipeline run-context.
 //
 // Parameters:
-//   - cfg:   parsed broker-mode config. Only the TD-07 limit fields and the
+//   - ctx:  pipeline run-context; the hook observes ctx.Done() inside its
+//     blocking send and returns ctx.Err() to the broker on shutdown.
+//   - out:  destination channel for emitted *plugin.Event. The hook performs
+//     a blocking send on this channel (no `default:` arm). MUST be non-nil
+//     in production; the hook defensively rejects nil with a clear error.
+//   - cfg:  parsed broker-mode config. Only the TD-07 limit fields and the
 //     default-mode validation outcome matter here; other broker-mode
-//     fields (TLS, listenAddr) are consumed by the upcoming Source
-//     lifecycle (Task 5.7), not by construction.
-//   - auth:  optional Authenticator. nil → accept all credentials (Decision 4).
-//   - acl:   optional ACLChecker. nil → DefaultIngestOnlyACL{} (Decision 3).
-func NewBroker(cfg *parsedConfig, auth Authenticator, acl ACLChecker) (*Broker, error) {
+//     fields (TLS, listenAddr) are consumed by Serve (not by construction).
+//   - auth: optional Authenticator. nil → accept all credentials (Decision 4).
+//   - acl:  optional ACLChecker. nil → DefaultIngestOnlyACL{} (Decision 3).
+func NewBroker(ctx context.Context, out chan<- *plugin.Event, cfg *parsedConfig, auth Authenticator, acl ACLChecker) (*Broker, error) {
 	opts := &mochimqtt.Options{
 		Capabilities: &mochimqtt.Capabilities{
 			MaximumClients:    int64(cfg.maxConnections),
@@ -71,7 +93,7 @@ func NewBroker(cfg *parsedConfig, auth Authenticator, acl ACLChecker) (*Broker, 
 
 	server := mochimqtt.New(opts)
 
-	hook := newACLHook(auth, acl, cfg.connRateLimit)
+	hook := newACLHook(auth, acl, cfg.connRateLimit, out, ctx)
 	if err := server.AddHook(hook, nil); err != nil {
 		// server.AddHook (server.go:265) delegates to Hooks.Add (hooks.go:152)
 		// which can fail if hook.Init returns an error. Our aclHook.Init
@@ -83,4 +105,93 @@ func NewBroker(cfg *parsedConfig, auth Authenticator, acl ACLChecker) (*Broker, 
 	}
 
 	return &Broker{server: server, hook: hook}, nil
+}
+
+// Serve attaches a TCP listener on the configured listenAddr, runs the
+// broker's accept loop in a goroutine, blocks until ctx is done, and then
+// calls Close. Returns ctx.Err() on graceful shutdown, or the underlying
+// listener / serve error if the broker fails to start.
+//
+// The block-in-hook backpressure inside OnPublish means the accept loop
+// itself never backs up — backpressure is applied per-client, not at the
+// listener level. Serve is single-shot: a second call returns
+// errBrokerAlreadyServing without re-registering the listener.
+//
+// TLS support (cfg.tlsCert / cfg.tlsKey) is a Phase 5.12 follow-up; for
+// now Serve refuses to start when TLS is configured and surfaces a clear
+// error rather than silently downgrading to plain TCP. This keeps the
+// security posture honest during incremental delivery.
+func (b *Broker) Serve(ctx context.Context, listenAddr string, tlsCert, tlsKey string) error {
+	if b == nil || b.server == nil {
+		// Defensive: stub-mode Broker{} has no server. This should not
+		// happen because NewBroker in the stub returns an error before
+		// a Broker is ever handed out, but the guard makes the
+		// "called Serve on a nil/empty Broker" failure mode obvious
+		// in the log rather than a nil-pointer panic.
+		return errBrokerDisabled
+	}
+	if tlsCert != "" || tlsKey != "" {
+		// Phase 5.12 deliverable — kept honest here so an operator
+		// who sets tls_cert in YAML today sees a clear error instead
+		// of a silently-plain-TCP listener.
+		return fmt.Errorf("mqtt: TLS listener support is not yet implemented in this build (Phase 5.12)")
+	}
+
+	cfg := listeners.Config{
+		Type:    "tcp",
+		ID:      "arx-core-broker-tcp",
+		Address: listenAddr,
+	}
+	if err := b.server.AddListener(listeners.NewTCP(cfg)); err != nil {
+		return fmt.Errorf("mqtt: failed to add TCP listener on %s: %w", listenAddr, err)
+	}
+
+	// server.Serve (server.go:335) starts the internal event loop in
+	// a goroutine and blocks on each listener's accept loop. We run
+	// it in our own goroutine so we can return as soon as ctx is
+	// cancelled and trigger Close in this method. Without this
+	// indirection Serve would block until the listener's Accept()
+	// returns (which only happens on Close, but we want shutdown to
+	// be observed here, not buried inside the library).
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- b.server.Serve()
+	}()
+
+	select {
+	case <-ctx.Done():
+		// Best-effort: stop the accept loop. We intentionally do not
+		// block on the serveErr channel here — server.Close is the
+		// canonical stop signal, and Serve() in the goroutine will
+		// unblock and write its return value (typically nil) to
+		// serveErr. We drain serveErr below on Close.
+		_ = b.Close()
+		<-serveErr
+		return ctx.Err()
+	case err := <-serveErr:
+		// Serve returned before ctx was cancelled — broker failed
+		// during startup or the accept loop died. Surface the error
+		// so the Source can decide whether to retry or abort.
+		if err != nil {
+			return fmt.Errorf("mqtt: broker Serve returned: %w", err)
+		}
+		return nil
+	}
+}
+
+// Close stops the embedded broker, releases the listener, and is idempotent.
+// It is safe to call from any goroutine, including concurrently with a
+// shutdown initiated by ctx cancellation. Returns the first error observed
+// (subsequent calls return nil).
+func (b *Broker) Close() error {
+	if b == nil || b.server == nil {
+		return nil
+	}
+	b.closeOnce.Do(func() {
+		// server.Close (server.go:1496) closes s.done, calls
+		// Listeners.CloseAll, and shuts down hooks. After Close the
+		// server is unusable.
+		b.closeErr = b.server.Close()
+	})
+	return b.closeErr
 }

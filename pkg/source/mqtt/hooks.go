@@ -19,6 +19,16 @@
 
 package mqtt
 
+import "errors"
+
+// errBrokerDisabled is returned when the host tries to use embedded-broker
+// features without building with `-tags with_mqtt_broker`. Defined here (in
+// a build-tag-free file) so both broker_impl.go and broker_impl_stub.go
+// can reference the same sentinel; callers compare with errors.Is. Kept
+// as a single source of truth so the build-tag and stub builds cannot
+// drift on the user-facing error message.
+var errBrokerDisabled = errors.New("mqtt: broker mode requires build tag with_mqtt_broker")
+
 // Authenticator verifies client credentials at MQTT handshake.
 // Implemented by the product-consumer (Decision 4); arx-core ships no
 // concrete authenticator to avoid baking a product-surface policy into the
