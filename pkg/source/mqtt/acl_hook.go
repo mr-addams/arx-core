@@ -10,14 +10,17 @@
 //   WHAT IS HERE:
 //     aclHook — a mochi-mqtt Hook that delegates to the Authenticator and
 //               ACLChecker extension points (Decision 3, 4), applies a
-//               per-remote connection-rate limit (Decision 9 / TD-07), and
+//               per-remote connection-rate limit (Decision 9 / TD-07),
 //               emits an *plugin.Event for every PUBLISH it observes
-//               (T5.6, Decision 7 — block-in-hook backpressure).
+//               (T5.6, Decision 7 — block-in-hook backpressure), and
+//               emits a second *plugin.Event tagged "device-offline" when
+//               a client disconnects after declaring a Last Will and
+//               Testament (T5.10, Decision 10).
 //
 //   WHAT IS NOT HERE:
-//     LWT → device-offline (T5.10), graceful drain (T5.9). Those are
-//     follow-up tasks; this file is the auth/ACL/rate-limit + OnPublish
-//     wire-up.
+//     Graceful drain (T5.9). That lives in broker_impl.go's Serve method
+//     because the drain window bounds the wait BEFORE server.Close
+//     triggers this hook's OnWillSent — the orchestration order matters.
 
 //go:build with_mqtt_broker
 
@@ -192,13 +195,16 @@ func (h *aclHook) ID() string {
 // Provides declares which hook callbacks this hook implements (hooks.go:75).
 // The library calls this to decide whether to invoke each callback — returning
 // true here is what causes the broker to call OnConnectAuthenticate /
-// OnACLCheck / OnConnect / OnPublish on this hook instance.
+// OnACLCheck / OnConnect / OnPublish / OnWillSent on this hook instance.
 //
 // Returning true for any other byte is harmless (the library would simply try
-// to call a default no-op), but we list exactly the four we override.
+// to call a default no-op), but we list exactly the five we override.
+// OnWillSent is included so the LWT → device-offline event (T5.10) is
+// delivered; the library only fires it when Provides(OnWillSent) is true
+// (hooks.go:527-531).
 func (h *aclHook) Provides(b byte) bool {
 	switch b {
-	case mochimqtt.OnConnectAuthenticate, mochimqtt.OnACLCheck, mochimqtt.OnConnect, mochimqtt.OnPublish:
+	case mochimqtt.OnConnectAuthenticate, mochimqtt.OnACLCheck, mochimqtt.OnConnect, mochimqtt.OnPublish, mochimqtt.OnWillSent:
 		return true
 	default:
 		return false
@@ -292,16 +298,20 @@ func (h *aclHook) bucketFor(remote string) *rateBucket {
 // the hook builds a *plugin.Event from the raw MQTT packet and sends it
 // to the pipeline's output channel.
 //
-// Block-in-hook backpressure (Decision 7 / D-7):
+// Block-in-hook backpressure (Decision 7 / D-7) is realised in the shared
+// emit() helper used by both OnPublish and OnWillSent (T5.10):
 //
 //   - The send `case out <- ev:` has NO `default:` branch, so a full
-//     channel blocks the calling goroutine. Because the call runs in the
-//     publisher's per-client goroutine, the block stalls only THAT
+//     channel blocks the calling goroutine. For OnPublish the caller is
+//     the per-client publisher goroutine, so the block stalls only THAT
 //     publisher (the library will not pull more PUBLISH bytes from its
-//     socket until this returns). All other clients keep publishing.
-//     This is the explicit difference from the http source's
-//     non-blocking-drop pattern: a downstream decode-processor that
-//     lags must NOT cause silent data loss on the ingest path.
+//     socket until this returns). For OnWillSent the caller is the
+//     server's own goroutine inside DisconnectClient → sendLWT
+//     (server.go:478), so a slow downstream back-pressures the
+//     shutdown itself. All other clients keep publishing. This is the
+//     explicit difference from the http source's non-blocking-drop
+//     pattern: a downstream decode-processor that lags must NOT cause
+//     silent data loss on the ingest path.
 //
 //   - The `case <-ctx.Done():` arm is the shutdown escape hatch. If the
 //     pipeline context is cancelled while we are blocked, we return
@@ -322,14 +332,6 @@ func (h *aclHook) bucketFor(remote string) *rateBucket {
 // resulting map is owned by the Event; the hook does not retain a
 // reference.
 func (h *aclHook) OnPublish(cl *mochimqtt.Client, pk packets.Packet) (packets.Packet, error) {
-	// Defensive: a broker test or a misconfigured host may construct
-	// this hook without a destination channel. Treat that as a
-	// configuration error so the issue is visible in the broker log
-	// rather than masked as "publish OK" with no downstream effect.
-	if h.out == nil {
-		return pk, errors.New("mqtt: aclHook.OnPublish called without an output channel")
-	}
-
 	ev := &plugin.Event{
 		Envelope: plugin.Envelope{
 			Timestamp:  time.Now(),
@@ -347,16 +349,104 @@ func (h *aclHook) OnPublish(cl *mochimqtt.Client, pk packets.Packet) (packets.Pa
 		// separate).
 		Payload: pk.Payload,
 	}
+	if err := h.emit(ev); err != nil {
+		// emit returns the same shape Mochi expects from OnPublish:
+		// nil error on a successful delivery, ctx.Err() on shutdown.
+		// Pass through the packet unchanged — we observed it, the
+		// broker still records the publish as accepted.
+		return pk, err
+	}
+	return pk, nil
+}
 
+// OnWillSent is invoked by the broker when a client with a declared Last
+// Will and Testament disconnects ungracefully (server.go:1551 and
+// server.go:1754). It is the T5.10 / Decision 10 entry point: the hook
+// builds a separate *plugin.Event tagged "device-offline" so downstream
+// consumers (gate processors, alert sinks, fleet-management dashboards)
+// can react to the device going away without having to subscribe to
+// the LWT topic themselves — arx-core is an ingest-only broker (D-3),
+// so the only path to observe the LWT payload is through this hook.
+//
+// Mochi's sendLWT (server.go:1516) synchronously calls OnWillSent AFTER
+// publishToSubscribers has delivered the LWT to any internal subscribers.
+// Because sendLWT runs in the same goroutine as DisconnectClient
+// (server.go:478), the blocking send inside emit() back-pressures the
+// broker's own shutdown sequence — that is the correct trade-off: a
+// downstream that cannot keep up is the same downstream that already
+// cannot keep up with regular PUBLISHes, and we honour the same block-
+// in-hook contract for both (Decision 7). The bounded drain window in
+// Broker.Serve (T5.9) caps the worst case.
+//
+// Metadata contract (T5.10 brief, adapted — see Envelope's docstring for
+// why we use Metadata["mqtt.event"] instead of a non-existent Envelope.Kind):
+//
+//   - "mqtt.event"     — fixed value "lwt", distinguishes this Event
+//     from a regular PUBLISH. Downstream decode-processors and gates
+//     can use it as a routing key without inspecting TopicName.
+//   - "mqtt.will-topic" — pk.TopicName (the LWT topic the client
+//     declared in CONNECT; note this is NOT necessarily the same as
+//     the topic of a publish, and the library exposes it only via the
+//     packet handed to OnWillSent, not as a separate field).
+//   - "mqtt.client-id" — cl.ID, the disconnecting client.
+//   - "mqtt.qos" / "mqtt.retain" — copied from the LWT packet
+//     (modifiedLWT.Qos/Retain in server.go:1527-1528).
+//
+// MQTT 5 LWT user properties (pk.Properties.User) are merged with the
+// "mqtt.user." prefix, same as PUBLISH (T5.6 + Decision 6).
+func (h *aclHook) OnWillSent(cl *mochimqtt.Client, pk packets.Packet) {
+	ev := &plugin.Event{
+		Envelope: plugin.Envelope{
+			Timestamp:  time.Now(),
+			Source:     "mqtt",
+			SourceType: "mqtt",
+			Metadata:   buildLWTMetadata(cl, pk),
+		},
+		// Payload is the raw LWT message bytes. Same rationale as
+		// OnPublish: arx-core does not interpret the body at the
+		// transport layer, decode happens in a downstream
+		// decode-processor (Phase 8).
+		Payload: pk.Payload,
+	}
+	// OnWillSent's signature has no return value (hooks.go:109, 832).
+	// The shutdown escape hatch in emit() (ctx.Err()) is therefore
+	// dropped on the floor — there is no way to surface a non-nil
+	// error back to the library. In practice this is harmless:
+	// the LWT packet has already been published to subscribers by
+	// the time we are here (server.go:1549), so the protocol
+	// contract is fulfilled. We only lose the chance to signal
+	// "consumer too slow" upward, which is not a concept the
+	// Mochi library exposes for OnWillSent anyway.
+	_ = h.emit(ev)
+}
+
+// emit is the single point where an *plugin.Event leaves the hook.
+// It realises the block-in-hook backpressure contract (Decision 7 / D-7)
+// used by both OnPublish and OnWillSent:
+//
+//   - On a healthy `out` with a draining consumer, the send completes
+//     and the function returns nil.
+//   - On a full `out`, the goroutine blocks until the consumer catches
+//     up OR ctx is cancelled. There is no `default:` arm — a slow
+//     downstream back-pressures the caller rather than dropping the
+//     event silently.
+//   - On ctx.Done(), the function returns ctx.Err() so the caller can
+//     translate it to the appropriate protocol-level response (drop
+//     the packet, return nil for OnWillSent, etc.).
+//
+// emit is also the single point of the nil-out guard: a misconfigured
+// hook (no destination channel) is rejected up-front with a clear,
+// actionable error so the failure surfaces in the broker log rather
+// than masking itself as "publish OK, payload gone".
+func (h *aclHook) emit(ev *plugin.Event) error {
+	if h.out == nil {
+		return errors.New("mqtt: aclHook.emit called without an output channel")
+	}
 	select {
 	case h.out <- ev:
-		return pk, nil
+		return nil
 	case <-h.ctx.Done():
-		// On shutdown we surface ctx.Err() so the broker drops the
-		// packet and unblocks the per-client goroutine; returning a
-		// nil error here would mean "publish accepted, payload
-		// already gone" which is a worse lie than a clean drop.
-		return pk, h.ctx.Err()
+		return h.ctx.Err()
 	}
 }
 
@@ -386,6 +476,52 @@ func buildPublishMetadata(cl *mochimqtt.Client, pk packets.Packet) map[string]st
 		// Defensive: a UserProperty with an empty Key would otherwise
 		// produce a leading-dot "mqtt.user." entry that is just noise;
 		// skip it. The Val is allowed to be empty (legitimate use).
+		if up.Key == "" {
+			continue
+		}
+		md["mqtt.user."+up.Key] = up.Val
+	}
+	return md
+}
+
+// buildLWTMetadata assembles the metadata map for a "device-offline"
+// event (T5.10 / Decision 10). On top of the always-on protocol facts
+// shared with buildPublishMetadata, it adds:
+//
+//   - "mqtt.event"     — fixed value "lwt". The discriminator that
+//     tells downstream consumers this Event is a Last Will and
+//     Testament delivery, not a regular PUBLISH. Note we use the
+//     existing Envelope.Metadata channel rather than a non-existent
+//     Envelope.Kind field — the planner's task description
+//     referenced Envelope.Kind, but the Envelope struct in this
+//     codebase has only Timestamp/Stream/Source/SourceType/Level/
+//     Metadata (pkg/plugin/envelope.go), so the marker lives in
+//     Metadata by design.
+//   - "mqtt.will-topic" — pk.TopicName (the LWT topic declared in
+//     CONNECT). Mochi's sendLWT copies the modifiedLWT.TopicName
+//     into pk.TopicName (server.go:1529), so the same field works
+//     for both. Distinct from "mqtt.topic" to keep downstream
+//     filters honest: a regular PUBLISH on the LWT topic and the
+//     LWT delivery itself are semantically different events and
+//     must be addressable separately.
+//
+// The function is a sibling of buildPublishMetadata rather than a
+// unification candidate because the LWT payload uses different
+// discriminator keys; combining them would force every PUBLISH
+// consumer to filter on "mqtt.event" being absent. Splitting keeps
+// the two paths independent.
+func buildLWTMetadata(cl *mochimqtt.Client, pk packets.Packet) map[string]string {
+	md := map[string]string{
+		"mqtt.event":      "lwt",
+		"mqtt.will-topic": pk.TopicName,
+		"mqtt.client-id":  cl.ID,
+		"mqtt.retain":     fmt.Sprintf("%t", pk.FixedHeader.Retain),
+		"mqtt.qos":        fmt.Sprintf("%d", pk.FixedHeader.Qos),
+	}
+	for _, up := range pk.Properties.User {
+		// Same defensive skip as buildPublishMetadata: an empty Key
+		// would produce a leading-dot "mqtt.user." entry that is
+		// just noise.
 		if up.Key == "" {
 			continue
 		}

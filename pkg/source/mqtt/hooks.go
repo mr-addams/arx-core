@@ -19,7 +19,10 @@
 
 package mqtt
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 // errBrokerDisabled is returned when the host tries to use embedded-broker
 // features without building with `-tags with_mqtt_broker`. Defined here (in
@@ -28,6 +31,29 @@ import "errors"
 // as a single source of truth so the build-tag and stub builds cannot
 // drift on the user-facing error message.
 var errBrokerDisabled = errors.New("mqtt: broker mode requires build tag with_mqtt_broker")
+
+// defaultDrainTimeout is the bounded wait between ctx.Done() and the
+// forced broker Close (Flow 008 / Decision 7 / T5.9 — TD-13 graceful
+// drain). The window lets in-flight OnPublish calls that are currently
+// blocked on `out <- ev` complete their delivery, on the assumption
+// that the upstream consumer is draining `out` cooperatively during
+// shutdown. Five seconds is a deliberate compromise:
+//
+//   - long enough for a healthy pipeline to absorb a small backlog
+//     (a typical decode-processor pass on raw bytes is sub-millisecond
+//     per event),
+//   - short enough that a stuck upstream consumer does not freeze the
+//     whole pipeline — a hard cap matters more than draining the
+//     absolute last event when the operator has already asked to stop.
+//
+// The constant lives in a build-tag-free file so the same value is
+// referenced by both broker_impl.go and broker_impl_stub.go (the stub
+// never exercises a real drain but the constant must exist for the
+// stub Serve signature to be type-identical to the tagged one). It is
+// a const, not a field on parsedConfig, because it is an operational
+// property of the source, not a policy knob the operator tunes per
+// pipeline. Adjust here only after escalation to /architect.
+const defaultDrainTimeout = 5 * time.Second
 
 // Authenticator verifies client credentials at MQTT handshake.
 // Implemented by the product-consumer (Decision 4); arx-core ships no

@@ -14,8 +14,9 @@
 //              the TCP listener and shut it down gracefully.
 //
 //   WHAT IS NOT HERE:
-//     LWT → device-offline event, graceful drain of pending events. Those are
-//     intentionally deferred to Tasks 5.9 and 5.10.
+//     LWT → device-offline event (T5.10). The OnPublish hook is wired
+//     here, but the LWT-specific OnWillSent hook lives in acl_hook.go
+//     alongside the rest of the mochi-mqtt hook surface.
 
 //go:build with_mqtt_broker
 
@@ -25,6 +26,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	mochimqtt "github.com/mochi-mqtt/server/v2"
 	"github.com/mochi-mqtt/server/v2/listeners"
@@ -117,6 +119,35 @@ func NewBroker(ctx context.Context, out chan<- *plugin.Event, cfg *parsedConfig,
 // listener level. Serve is single-shot: a second call returns
 // errBrokerAlreadyServing without re-registering the listener.
 //
+// SHUTDOWN ORDER (Flow 008 / Decision 7 / T5.9 — TD-13 graceful drain):
+//
+//  1. ctx.Done() fires (the engine cancelled the pipeline).
+//  2. WAIT up to defaultDrainTimeout for in-flight OnPublish calls to
+//     complete their blocking send on `out`. Each per-client goroutine
+//     is parked in `case h.out <- ev` — we cannot force them to finish
+//     from here, only give them time. If they unblock because the
+//     upstream consumer drains `out` cooperatively, the events make it
+//     through. If the upstream is already gone, the OnPublish select
+//     will also break on ctx.Done() and return ctx.Err() to the broker
+//     (drop the packet) — the same path used in normal operation, no
+//     new code path here.
+//  3. Call b.Close() synchronously. server.Close (server.go:1496) does
+//     Listeners.CloseAll → closeListenerClients → DisconnectClient →
+//     sendLWT. sendLWT synchronously calls our OnWillSent hook, which
+//     performs the SAME blocking send on `out` (T5.10) — so a slow
+//     downstream still back-pressures the shutdown itself. This is
+//     intentional: a drain that "succeeds" silently while dropping
+//     would defeat Decision 7. The cap on LWT-driven hangup is the
+//     fact that DisconnectClient is called for every previously-
+//     accepted client, not unbounded time per packet.
+//  4. Wait for the serveErr goroutine to unwind (server.Serve returns
+//     once server.Close finishes). Serve then returns ctx.Err().
+//
+// The drain timeout is BOUNDED — see the rationale in hooks.go
+// (defaultDrainTimeout). We deliberately do not retry the drain loop;
+// the bounded wait is a one-shot concession to in-flight events, not
+// a queue with backpressure-resume semantics.
+//
 // TLS support (cfg.tlsCert / cfg.tlsKey) is a Phase 5.12 follow-up; for
 // now Serve refuses to start when TLS is configured and surfaces a clear
 // error rather than silently downgrading to plain TCP. This keeps the
@@ -158,16 +189,11 @@ func (b *Broker) Serve(ctx context.Context, listenAddr string, tlsCert, tlsKey s
 		serveErr <- b.server.Serve()
 	}()
 
+	// Phase 1: accept loop runs. We block here on either ctx.Done()
+	// (engine asked for shutdown) or an early Serve() failure.
 	select {
 	case <-ctx.Done():
-		// Best-effort: stop the accept loop. We intentionally do not
-		// block on the serveErr channel here — server.Close is the
-		// canonical stop signal, and Serve() in the goroutine will
-		// unblock and write its return value (typically nil) to
-		// serveErr. We drain serveErr below on Close.
-		_ = b.Close()
-		<-serveErr
-		return ctx.Err()
+		// Fall through to the drain phase below.
 	case err := <-serveErr:
 		// Serve returned before ctx was cancelled — broker failed
 		// during startup or the accept loop died. Surface the error
@@ -177,6 +203,40 @@ func (b *Broker) Serve(ctx context.Context, listenAddr string, tlsCert, tlsKey s
 		}
 		return nil
 	}
+
+	// Phase 2: TD-13 graceful drain. Bounded wait that gives in-flight
+	// OnPublish calls parked in `out <- ev` a chance to deliver. The
+	// drain is best-effort: the timer is the only thing that bounds
+	// the wait. We do NOT count in-flight events; the goal is "let the
+	// upstream consumer absorb what it can within the budget", not
+	// "guarantee a specific delivery count".
+	timer := time.NewTimer(defaultDrainTimeout)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		// Drain window expired; proceed to forced close.
+	case <-serveErr:
+		// Server exited during the drain window on its own (e.g. the
+		// listener died). Nothing more to drain — fall through to
+		// the post-close return below.
+		return ctx.Err()
+	}
+
+	// Phase 3: forced close. server.Close is synchronous (server.go:1496):
+	// it closes s.done, calls Listeners.CloseAll (which calls our
+	// closeListenerClients → DisconnectClient → sendLWT, where sendLWT
+	// invokes our OnWillSent hook and we perform the same blocking
+	// `out <- ev` send), then stops the hooks. After Close returns, no
+	// more events can be produced by this broker.
+	_ = b.Close()
+
+	// Phase 4: wait for the serveErr goroutine to unwind. server.Serve
+	// returns once the internal event loop is drained, which happens
+	// after server.Close completes. serveErr is buffered (cap 1) so
+	// the goroutine is not blocked on send even if we have already
+	// returned.
+	<-serveErr
+	return ctx.Err()
 }
 
 // Close stops the embedded broker, releases the listener, and is idempotent.
