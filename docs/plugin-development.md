@@ -951,7 +951,13 @@ and the queue's bytes cross the link in encoded form
 
 A concrete working example of both at once is in the integration test
 `pkg/source/mqtt/mqtt_mesh_integration_test.go` — the rest of this
-section walks through the two topologies it exercises.
+section walks through the two topologies it exercises. For a single-node
+`Chain`-only pipeline against real external MQTT clients instead of
+in-process Go test code, see
+[`examples/mqtt-aggregator/`](../examples/mqtt-aggregator/) — a
+containerized demo (embedded broker, decode, type-based classifier,
+multi-topic sink router, a real Home Assistant consumer) that deliberately
+skips `TransportQueue` to isolate the intra-node half of this section.
 
 ### 12.2 N-node configuration for your own scenario
 
@@ -1098,7 +1104,9 @@ a deployment:
     a linear chain with one or more fan-out points in the middle,
     each fan-out resolving into another chain. The integration test
     in `mqtt_mesh_integration_test.go` is the smallest concrete
-    example of each shape; build up from there.
+    example of each shape; build up from there. For the intra-node
+    half in a real (non-test) deploy shape, see
+    `examples/mqtt-aggregator/` (§12.1 above).
 
 ### 12.3 Build-tag requirements
 

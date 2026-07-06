@@ -1,0 +1,68 @@
+{
+    "BROKER_URL": "arx-core-app",
+    "BROKER_PORT": 1883,
+    "QOS": 1,
+    "TIME_INTERVAL": 5,
+    "TOPICS": [
+        {
+            "TYPE": "list",
+            "PREFIX": "sensors",
+            "LIST": ["th-1/temp", "th-2/temp"],
+            "TIME_INTERVAL": 5,
+            "DATA": [
+                {
+                    "NAME": "value",
+                    "TYPE": "float",
+                    "INITIAL_VALUE": 21.0,
+                    "MIN_VALUE": 18.0,
+                    "MAX_VALUE": 28.0,
+                    "MAX_STEP": 0.3,
+                    "RETAIN_PROBABILITY": 0.4,
+                    "INCREASE_PROBABILITY": 0.5,
+                    "RESTART_ON_BOUNDARIES": true
+                },
+                {
+                    "NAME": "unit",
+                    "TYPE": "raw_values",
+                    "VALUES": ["C"]
+                },
+                {
+                    "NAME": "device",
+                    "TYPE": "raw_values",
+                    "VALUES": ["th-1", "th-2"],
+                    "RESTART_ON_END": true
+                }
+            ]
+        },
+        {
+            "TYPE": "list",
+            "PREFIX": "sensors",
+            "LIST": ["th-1/humidity", "th-2/humidity"],
+            "TIME_INTERVAL": 7,
+            "DATA": [
+                {
+                    "NAME": "value",
+                    "TYPE": "float",
+                    "INITIAL_VALUE": 45.0,
+                    "MIN_VALUE": 30.0,
+                    "MAX_VALUE": 70.0,
+                    "MAX_STEP": 0.5,
+                    "RETAIN_PROBABILITY": 0.3,
+                    "INCREASE_PROBABILITY": 0.5,
+                    "RESTART_ON_BOUNDARIES": true
+                },
+                {
+                    "NAME": "unit",
+                    "TYPE": "raw_values",
+                    "VALUES": ["%"]
+                },
+                {
+                    "NAME": "device",
+                    "TYPE": "raw_values",
+                    "VALUES": ["th-1", "th-2"],
+                    "RESTART_ON_END": true
+                }
+            ]
+        }
+    ]
+}

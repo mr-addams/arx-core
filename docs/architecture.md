@@ -213,6 +213,17 @@ A concrete working example of both at once is in the integration test
 - `TestMQTTMesh_ThreeNodeLinear` — Node A (MQTT broker-source) → `Chain{mqttdecode, rule-gate}` on intermediate Node B → aggregator on Node C, all linked by `TransportQueue` over QUIC-mesh.
 - `TestMQTTMesh_FourNodeFanOut` — the same pattern, with Node A fanning out to two intermediate nodes in parallel (multi-peer) and re-converging on an aggregator node. The two tests together exercise `Chain` (intra-pipeline composition) and `TransportQueue` (inter-pipeline / inter-node composition) in the same scenario.
 
+For the `Chain`-only half of this picture in a real, runnable deploy shape
+(rather than in-process Go test code), see
+[`examples/mqtt-aggregator/`](../examples/mqtt-aggregator/) — a
+containerized demo where an embedded broker, `mqttdecode`, an example-owned
+type classifier, and a multi-topic `TypedSink` router run together on a
+single node against real external MQTT clients (sensor emulators, a
+`mosquitto_sub` consumer, and a real Home Assistant instance). It
+deliberately does not use `TransportQueue` — see its README's "What it
+illustrates" section for how it complements, rather than duplicates, the
+two mesh tests above.
+
 ## 10. Boundary rule (recap)
 
 `pkg/runtime` imports only:

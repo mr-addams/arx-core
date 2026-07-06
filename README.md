@@ -86,9 +86,13 @@ The full entry point for learning arx-core lives under `docs/`:
 - [`docs/build-profiles.md`](docs/build-profiles.md) — `arx_tag` build-tag profiles and their composition rules.
 
 These documents are being populated in subsequent phases of Flow 082.
-For a worked usage example that consumes only public arx-core APIs,
-see [`examples/logaggregator/`](examples/logaggregator/) (added in a
-later flow phase).
+For worked usage examples that consume only public arx-core APIs, see
+[`examples/logaggregator/`](examples/logaggregator/) (a syslog-to-file
+pipeline, added in a later flow phase) and
+[`examples/mqtt-aggregator/`](examples/mqtt-aggregator/) (a containerized
+MQTT sensor-aggregation demo with an embedded broker, per-topic decode,
+type-based stream aggregation, and a real Home Assistant consumer — Flow
+008).
 
 ## Boundary rules
 
