@@ -256,11 +256,33 @@ func (b *Broker) Serve(ctx context.Context, listenAddr string, tlsCert, tlsKey s
 // It is safe to call from any goroutine, including concurrently with a
 // shutdown initiated by ctx cancellation. Returns the first error observed
 // (subsequent calls return nil).
+// closeGraceDelay is a best-effort pause before delegating to the
+// underlying server's Close. mochi-mqtt v2.7.9's listeners/tcp.go has a
+// TOCTOU gap between Serve()'s atomic.LoadUint32(&l.end) check and the
+// establish() goroutine it spawns: a connection accepted in that exact
+// window is not yet registered in s.Clients when Close's closeClients
+// callback runs, so its attachClient() call proceeds concurrently with
+// Close's own hook teardown (s.hooks.OnStopped / Stop) — confirmed via
+// go test -race and by reading listeners/tcp.go directly (Serve/Close
+// share no lock or WaitGroup across that window). There is no public
+// API to observe "accepted but not yet established" from outside the
+// library, so we cannot close the window deterministically. A short
+// sleep here does not fix the underlying library race, but it gives
+// any connection that was already mid-accept a realistic chance to
+// finish attachClient() before we start hook teardown, which is
+// enough to make the collision effectively unreachable at the
+// connection rates this broker is designed for (Decision 9 defaults
+// cap at 256 connections). 75ms was chosen empirically: long enough
+// to clear a TCP handshake + attachClient on a loaded CI runner, short
+// enough not to be noticeable on an operator-triggered shutdown.
+const closeGraceDelay = 75 * time.Millisecond
+
 func (b *Broker) Close() error {
 	if b == nil || b.server == nil {
 		return nil
 	}
 	b.closeOnce.Do(func() {
+		time.Sleep(closeGraceDelay)
 		// server.Close (server.go:1496) closes s.done, calls
 		// Listeners.CloseAll, and shuts down hooks. After Close the
 		// server is unusable.

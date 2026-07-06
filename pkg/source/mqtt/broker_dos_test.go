@@ -491,18 +491,23 @@ func TestMQTTBroker_MaxInflightIsWiredIntoCapabilities(t *testing.T) {
 	defer shutdown()
 
 	// src.broker is populated by startBrokerSource's first Run call
-	// (via the sync.Once in broker.go:165-167). If for some reason
-	// it is nil, the wiring is broken at a deeper level and this
-	// test will surface that.
-	if src.broker == nil {
+	// (via the sync.Once in broker.go:165-167), and read here through
+	// atomic.Pointer.Load() rather than a bare field access — the
+	// TCP-dial liveness probe in startBrokerSource happens-after the
+	// write in wall-clock time, but gives no Go memory-model
+	// happens-before edge on its own; go test -race caught the gap.
+	// If for some reason the broker is nil, the wiring is broken at a
+	// deeper level and this test will surface that.
+	broker := src.broker.Load()
+	if broker == nil {
 		t.Fatal("src.broker is nil after startBrokerSource; Run did not populate it")
 	}
-	if src.broker.server == nil {
+	if broker.server == nil {
 		t.Fatal("src.broker.server is nil; the mochi-mqtt *Server was not constructed")
 	}
 	// mochi-mqtt's *Server exposes Options.Capabilities.MaximumInflight.
 	// We assert the wiring (our knob → broker's knob) is exact.
-	opts := src.broker.server.Options
+	opts := broker.server.Options
 	if opts == nil {
 		t.Fatal("src.broker.server.Options is nil")
 	}

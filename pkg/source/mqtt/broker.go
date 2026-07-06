@@ -86,8 +86,18 @@ type BrokerSource struct {
 	// the first Run the broker field is set (or brokerErr carries the
 	// failure); subsequent Runs return the same outcome rather than
 	// building a second listener-bound instance.
+	//
+	// broker is an atomic.Pointer, not a bare *Broker: sync.Once only
+	// orders repeated calls to Do against each other, it does NOT
+	// publish a happens-before edge to code that reads the field
+	// without going through Do (e.g. Close(), or a test goroutine
+	// reading src.broker directly after observing the listener is up
+	// via a raw TCP dial). That was a real data race caught by
+	// `go test -race` — the TCP-accept happened-after the write in
+	// wall-clock time, but Go's memory model gave no such guarantee.
+	// atomic.Pointer.Store/Load gives the missing cross-goroutine edge.
 	brokerOnce sync.Once
-	broker     *Broker
+	broker     atomic.Pointer[Broker]
 	brokerErr  error
 
 	// counters holds operational counters for Stats(). See the
@@ -142,10 +152,11 @@ func (s *BrokerSource) Stats() plugin.SourceStats {
 // was never built. Returns the result of the underlying *Broker.Close
 // — typically nil on a clean shutdown.
 func (s *BrokerSource) Close() error {
-	if s.broker == nil {
+	b := s.broker.Load()
+	if b == nil {
 		return nil
 	}
-	return s.broker.Close()
+	return b.Close()
 }
 
 // Run starts the broker and blocks until ctx is done. The contract
@@ -163,10 +174,12 @@ func (s *BrokerSource) Close() error {
 // pipeline abort.
 func (s *BrokerSource) Run(ctx context.Context, out chan<- *plugin.Event) error {
 	s.brokerOnce.Do(func() {
-		s.broker, s.brokerErr = NewBroker(ctx, out, s.cfg, s.auth, s.acl)
+		b, err := NewBroker(ctx, out, s.cfg, s.auth, s.acl)
+		s.broker.Store(b)
+		s.brokerErr = err
 	})
 	if s.brokerErr != nil {
 		return fmt.Errorf("mqtt: broker construction failed: %w", s.brokerErr)
 	}
-	return s.broker.Serve(ctx, s.cfg.listenAddr, s.cfg.tlsCert, s.cfg.tlsKey)
+	return s.broker.Load().Serve(ctx, s.cfg.listenAddr, s.cfg.tlsCert, s.cfg.tlsKey)
 }

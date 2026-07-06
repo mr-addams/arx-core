@@ -74,6 +74,7 @@ import (
 	"fmt"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eclipse/paho.golang/autopaho"
@@ -97,8 +98,17 @@ type clientSource struct {
 	// pattern. The first Run builds the *Client with the real ctx and
 	// out (so the OnPublishReceived callback observes the real
 	// destination channel). Subsequent Runs return the cached outcome.
+	//
+	// client is an atomic.Pointer, not a bare *Client: sync.Once only
+	// orders repeated Do calls against each other — it gives no
+	// happens-before edge to Close() reading the field from a
+	// different goroutine while Run's Once.Do is still executing.
+	// go test -race caught this exact race (Close reading client vs
+	// Run.func1 writing it); atomic.Pointer.Store/Load supplies the
+	// missing cross-goroutine synchronization. See broker.go's
+	// `broker` field for the identical fix on the broker side.
 	clientOnce sync.Once
-	client     *Client
+	client     atomic.Pointer[Client]
 	clientErr  error
 
 	// counters holds operational counters for Stats(). See the
@@ -152,10 +162,11 @@ func (s *clientSource) Stats() plugin.SourceStats {
 // *Client.Close — typically nil on a clean shutdown, or a context error
 // if the disconnect wait window expired.
 func (s *clientSource) Close() error {
-	if s.client == nil {
+	c := s.client.Load()
+	if c == nil {
 		return nil
 	}
-	return s.client.Close()
+	return c.Close()
 }
 
 // Run starts the external-broker client and blocks until ctx is done.
@@ -174,12 +185,14 @@ func (s *clientSource) Close() error {
 // (Client.Serve blocks on ctx.Done() and calls Close internally).
 func (s *clientSource) Run(ctx context.Context, out chan<- *plugin.Event) error {
 	s.clientOnce.Do(func() {
-		s.client, s.clientErr = NewClient(ctx, out, s.cfg)
+		c, err := NewClient(ctx, out, s.cfg)
+		s.client.Store(c)
+		s.clientErr = err
 	})
 	if s.clientErr != nil {
 		return fmt.Errorf("mqtt: client construction failed: %w", s.clientErr)
 	}
-	return s.client.Serve(ctx)
+	return s.client.Load().Serve(ctx)
 }
 
 // Client wraps an autopaho ConnectionManager plus a small piece of

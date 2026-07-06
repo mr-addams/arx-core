@@ -178,8 +178,8 @@ func TestBrokerSource_Close_BeforeRunIsNoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newValidBrokerSource: %v", err)
 	}
-	if src.broker != nil {
-		t.Fatalf("test precondition: src.broker should be nil before Run, got %T", src.broker)
+	if b := src.broker.Load(); b != nil {
+		t.Fatalf("test precondition: src.broker should be nil before Run, got %T", b)
 	}
 	if err := src.Close(); err != nil {
 		t.Errorf("Close() before Run = %v, want nil", err)

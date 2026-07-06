@@ -136,8 +136,8 @@ func TestClientSource_Close_BeforeRunIsNoop(t *testing.T) {
 	t.Parallel()
 
 	src := newValidClientSource(t)
-	if src.client != nil {
-		t.Fatalf("test precondition: src.client should be nil before Run, got %T", src.client)
+	if c := src.client.Load(); c != nil {
+		t.Fatalf("test precondition: src.client should be nil before Run, got %T", c)
 	}
 	if err := src.Close(); err != nil {
 		t.Errorf("Close() before Run = %v, want nil", err)
@@ -208,8 +208,8 @@ func TestClientSource_Close_AfterFailedLazyBuildIsSafe(t *testing.T) {
 	t.Parallel()
 
 	src := newValidClientSource(t)
-	if src.client != nil {
-		t.Fatalf("test precondition: src.client should be nil before Run, got %T", src.client)
+	if c := src.client.Load(); c != nil {
+		t.Fatalf("test precondition: src.client should be nil before Run, got %T", c)
 	}
 	// Close before any Run call — the nil-guard path (already covered by
 	// TestClientSource_Close_BeforeRunIsNoop) is the same code path a
