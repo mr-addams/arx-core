@@ -1,0 +1,65 @@
+// ========================== Module: MQTT Auth/ACL Interfaces =================================
+//   Pure-Go extension points for MQTT authentication and authorization.
+//
+//   WHAT IS HERE:
+//     Authenticator  — product-supplied credential verification.
+//     ACLChecker     — product-supplied publish/subscribe authorization.
+//     DefaultIngestOnlyACL — arx-core shipped ACL that realizes Decision 3.
+//
+//   WHAT IS NOT HERE:
+//     No concrete auth policy (no user-list, JWT validator, topic-prefix policy,
+//     file-based config — forbidden by Decision 4). No mochi-mqtt import: this
+//     file must compile in default builds and in with_mqtt_broker builds alike.
+//
+//   DESIGN RATIONALE:
+//     The type lives in a build-tag-free file so product consumers can implement
+//     Authenticator/ACLChecker without importing the heavy embedded-broker
+//     library. Keeping the interface surface small and policy-free preserves
+//     arx-core's position as a domain-agnostic telemetry building block.
+
+package mqtt
+
+// Authenticator verifies client credentials at MQTT handshake.
+// Implemented by the product-consumer (Decision 4); arx-core ships no
+// concrete authenticator to avoid baking a product-surface policy into the
+// library. Returning false terminates the connection.
+type Authenticator interface {
+	Authenticate(clientID, username string, password []byte) bool
+}
+
+// ACLChecker authorizes publish/subscribe operations against a topic filter.
+// Implemented by the product-consumer (Decision 4); arx-core ships only
+// the neutral default below.
+type ACLChecker interface {
+	// CheckPublish returns true if `clientID` is allowed to PUBLISH to `topic`.
+	CheckPublish(clientID, topic string) bool
+	// CheckSubscribe returns true if `clientID` is allowed to SUBSCRIBE to
+	// `topic` (as a filter). The default (DefaultIngestOnlyACL) returns
+	// false unconditionally — see Decision 3.
+	CheckSubscribe(clientID, topic string) bool
+}
+
+// DefaultIngestOnlyACL is the arx-core-shipped ACLChecker that realizes
+// the ingest-only posture (Decision 3): SUBSCRIBE is rejected for every
+// client and every topic filter, PUBLISH is allowed for every client and
+// every topic.
+//
+// Auth is handled separately via the Authenticator interface — this type
+// only encodes topic-level policy, not identity.
+type DefaultIngestOnlyACL struct{}
+
+// CheckSubscribe always returns false: the broker is an ingest ingate,
+// not a pub/sub fan-out point. This is the contract documented in
+// Decision 3 and the acceptance criterion for Task 10.1.
+func (DefaultIngestOnlyACL) CheckSubscribe(clientID, topic string) bool {
+	return false
+}
+
+// CheckPublish returns true for every (clientID, topic) pair.
+// Per Decision 3 / Decision 4, the publish policy is the operator's
+// choice (e.g. a topic-prefix allowlist), and that is a product concern,
+// not a library default. arx-core ships the most permissive default and
+// lets the consumer narrow it.
+func (DefaultIngestOnlyACL) CheckPublish(clientID, topic string) bool {
+	return true
+}
