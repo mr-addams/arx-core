@@ -51,14 +51,40 @@ import (
 // product to pick a Formatter. Sinks depend only on the Formatter
 // interface (pkg/sink/format), not on any concrete product type.
 //
+// Flow 008 / Phase 6: MQTT-поля (MQTT*) added for type="mqtt" sinks
+// (client-publish egress). brokerURL и topic обязательны для MQTT-режима;
+// остальные поля опциональны с разумными дефолтами в pkg/sink/mqtt.
+// TLS-параметры (TLSCert/TLSKey/CACert) присутствуют в конфиге как
+// TD-08 surface; verify-mode и min-TLS-version enforce отложены
+// (см. README pkg/sink/mqtt).
+//
 // This type is independent of internal/config to avoid import cycles.
 type SinkConfig struct {
-	Type      string           // "file", "stdout", "sentinel-threat", etc.
+	Type      string           // "file", "stdout", "sentinel-threat", "mqtt", etc.
 	Name      string           // for type="sentinel-threat"; named channel binding
 	Path      string           // for type="file"; ignored for others
 	Format    string           // "fail2ban", "json", etc. — product hint.
 	Formatter format.Formatter // injected by product code; sinks read this, not Format.
 	Exec      string           // path to exec plugin binary; used when type="exec"
+
+	// MQTT-sink fields (Flow 008, Phase 6). Populated by host-side YAML for
+	// type="mqtt" sinks. Used only by pkg/sink/mqtt; ignored by other sinks.
+	//
+	// These fields are kept on SinkConfig (not on InputConfig) because the
+	// sink-side config surface is intentionally separate from the source-side
+	// surface (Decision 2: sink is a separate package, lifecycle and
+	// configuration differ). Mirrors the separation: pkg/source.InputConfig
+	// holds MQTT* fields for the source, pkg/sink.SinkConfig holds them for
+	// the sink.
+	MQTTBrokerURL string // full URL with scheme, e.g. "tcp://broker:1883" or "ssl://broker:8883". Required for type="mqtt".
+	MQTTTopic     string // target topic for published events. Required for type="mqtt".
+	MQTTQoS       int    // publish QoS: 0, 1, or 2. Default 0.
+	MQTTClientID  string // client identifier; empty = broker-assigned per MQTT spec.
+	MQTTTLSCert   string // path to client TLS certificate (PEM). Optional; mTLS-style wiring. TD-08.
+	MQTTTLSKey    string // path to client TLS private key (PEM). Optional. TD-08.
+	MQTTCACert    string // path to CA certificate (PEM) used to verify the broker. Optional. TD-08.
+	MQTTUsername  string // optional credentials; paho sends as MQTT CONNECT username.
+	MQTTPassword  string // optional credentials; paho sends as MQTT CONNECT password.
 }
 
 // Factory — constructor function for a named sink.
