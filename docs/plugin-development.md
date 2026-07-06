@@ -914,3 +914,257 @@ binary and `bufio.Scanner` to read the response.
 - `arx-core/pkg/{source,sink,detector,processor,executor}/registry.go` — registry APIs.
 - `arx-core/pkg/execplugin/` — exec+JSON protocol, `ManagedProcess`, `ProtoVersion`.
 - `arx-core/pkg/executor/queue/` — `Queue` interface and `memory` / `bbolt` / `redis` backends used by executors.
+
+---
+
+## 12. Building N-node MQTT+Distributed-NCS pipelines
+
+This section is the developer guide for assembling a **distributed
+telemetry-collection and processing network** on top of arx-core's
+MQTT source family (`pkg/source/mqtt`), the `pkg/processor.Chain`
+intra-pipeline composition helper, and the Distributed NCS
+(`pkg/executor/queue` + `pkg/transport` + `pkg/transportbridge`) that
+joins separate pipelines across node boundaries. It exists because
+those three layers solve three different problems and need to be
+assembled in a specific way; the rest of this guide covers the
+plugin-by-plugin mechanics, while this section covers the topology
+mechanics.
+
+### 12.1 Chain vs TransportQueue — when to use which
+
+arx-core has **two** composition mechanisms, and the most common
+misuse is reaching for one when the other is the right tool. They are
+orthogonal by design and must be combined deliberately.
+
+| Mechanism | Scale | Serialisation | Crosses the node boundary? | Use when |
+|---|---|---|---|---|
+| `pkg/processor.Chain` | **Intra-pipeline** — several `LineProcessor` steps run in sequence inside a single `Process()` call on a single event, on a single goroutine, on a single physical node | **None.** Pure in-memory function calls; intermediate values are typed Go values, not bytes. | **No.** Chain is per-pipeline and per-node. | The same event must touch multiple in-pipeline stages: decode, gate, enrich, redact, score, etc. A `Chain` is what you hand to `runtime.Run` as the single `LineProcessor` for the pipeline. |
+| `TransportQueue` (`pkg/executor/queue` + `pkg/transport`) | **Inter-pipeline / inter-node** — separate pipelines (each with its own `LineProcessor` and lifecycle), connected by named queues over the QUIC mesh | **Required.** The Event's `Payload` is encoded to bytes by `pkg/codec` (encoder half) on the sending side, then decoded again at the receiving side. | **Yes.** Different physical nodes, different `runtime.Run` instances, possibly different host processes. | An event needs to leave one pipeline entirely and enter another, possibly on a different sentinel-узел, with its own processor stage and lifecycle. |
+
+If you find yourself wanting a `Chain` to "send an event to a different
+pipeline", you actually want a `TransportQueue`. If you find yourself
+wanting a `TransportQueue` to "do a quick in-memory transformation
+without crossing the wire", you actually want a `Chain`. The two
+compose naturally: a `Chain` on each side of a `TransportQueue` link,
+and the queue's bytes cross the link in encoded form
+(`pkg/codec` does that encoding — see §9.2 of `docs/architecture.md`).
+
+A concrete working example of both at once is in the integration test
+`pkg/source/mqtt/mqtt_mesh_integration_test.go` — the rest of this
+section walks through the two topologies it exercises. For a single-node
+`Chain`-only pipeline against real external MQTT clients instead of
+in-process Go test code, see
+[`examples/mqtt-aggregator/`](../examples/mqtt-aggregator/) — a
+containerized demo (embedded broker, decode, type-based classifier,
+multi-topic sink router, a real Home Assistant consumer) that deliberately
+skips `TransportQueue` to isolate the intra-node half of this section.
+
+### 12.2 N-node configuration for your own scenario
+
+Two real, passing test scenarios are the best starting point for any
+new N-node pipeline:
+
+- `TestMQTTMesh_ThreeNodeLinear` — basic multi-hop.
+- `TestMQTTMesh_FourNodeFanOut` — multi-peer fan-out, demonstrates
+  that `TransportQueue` is **not** limited to one-to-one send/recv.
+
+The patterns are copied from the test file's documentation anchors; the
+test file itself is for verification, this guide is for design
+choices.
+
+#### 12.2.1 3-node linear (A → B → C)
+
+The base multi-hop topology: one ingress node, one intermediate
+processor, one aggregator. Mirrors the canonical "edge → regional
+aggregator → central" deployment of a distributed telemetry network.
+
+```
+┌──────────┐    TransportQueue     ┌──────────┐    TransportQueue     ┌──────────┐
+│ Node A   │  ──── mode=send  ───► │ Node B   │  ──── mode=send  ───► │ Node C   │
+│ (broker) │     peer=B            │ (stub)   │     peer=C            │ (recv)   │
+│ decode → │     queue=q1          │ pass-thr │     queue=q1          │ json dec │
+│ json enc │                       │          │                       │ assert   │
+└──────────┘                       └──────────┘                       └──────────┘
+```
+
+- **Node A** — `pkg/source/mqtt` `mode:"broker"` (PRIMARY ingress,
+  build-tag `with_mqtt_broker`). On `OnPublish` it produces a
+  `*plugin.Event` with raw bytes in `Payload` and `mqtt.topic` in
+  `Envelope.Metadata`. A runs the `mqttdecode.Processor` to resolve
+  the per-topic codec, then encodes the decoded value through
+  `pkg/codec` (e.g. `json.Encode`) and pushes the resulting bytes
+  through its `TransportQueue mode:"send" peer:node-b`. This is the
+  **codec layer reused on top of inter-node transport** — the same
+  `pkg/codec` registry that powers `mqttdecode` also serialises the
+  Event for the QUIC-mesh hop.
+- **Node B** — intermediate gate. `TransportQueue mode:"recv" queue:q1`
+  pops the bytes from A. A non-trivial `Chain` (or in the test, a
+  pass-through stub) processes them, and the result is pushed to C
+  via `TransportQueue mode:"send" peer:node-c`. The intermediate node
+  is the natural place to host the rule-engine gate, the scoring
+  stage, or the dedup filter — anything that operates on the
+  decoded-value level and lives in its own pipeline lifecycle.
+- **Node C** — aggregator. `TransportQueue mode:"recv" queue:q1` pops
+  the bytes and `pkg/codec.json.Decode` turns them back into a
+  Go value. The test asserts the decoded value equals what A
+  produced after `mqttdecode` — this is the round-trip integrity
+  check (and the reason the encode/decode half is real, not
+  stubbed).
+
+What this topology exercises: broker → QUIC transport delivery,
+decode on an intermediate node, second hop delivery. It is the
+**base** case of multi-node MQTT telemetry. Reach for it first; it
+covers the most common distributed-collection shape and validates
+the entire end-to-end path (broker ingress → intra-pipeline
+decode → inter-node transport → intra-pipeline decode again →
+assertion) in one test.
+
+#### 12.2.2 4-node fan-out (A → {B, C} → D)
+
+The "one ingress, two parallel processors, re-converge on
+aggregator" shape. Useful when the same event must reach two
+independent processing pipelines (one writes to historical storage,
+the other drives real-time alerting) and their results must be
+combined downstream.
+
+```
+┌──────────┐   TransportQueue    ┌──────────┐   TransportQueue    ┌──────────┐
+│ Node A   │ ── mode=send ─►B   │ Node B   │ ── mode=send ─►D   │ Node D   │
+│ (broker) │    peer=B  queue=q1│ (stub)   │    peer=D  queue=q1│ (agg)    │
+│ decode → │                    │ pass-thr │                     │ recv q1  │
+│ json enc │ ── mode=send ─►C   │          │                     │ Pop x2   │
+│          │    peer=C  queue=q1│          │                     │ assert   │
+│          │                    │ Node C   │ ── mode=send ─►D   │ both eq  │
+│          │                    │ (stub)   │    peer=D  queue=q1│          │
+│          │                    │ pass-thr │                     │          │
+└──────────┘                    └──────────┘                     └──────────┘
+```
+
+- **Node A** — same broker ingress as in §12.2.1, but the
+  pipeline-sink configuration carries **two** `mode:"send"`
+  `TransportQueue` entries with different `peerHost`s (B and C) and
+  the **same** `meshQueueName:"q1"`. This is the fan-out: a single
+  logical event produces two wire-level `EventForward` frames, each
+  travelling on its own QUIC uni-stream.
+- **Nodes B and C** — each holds its own `mode:"recv"` `TransportQueue`
+  for A's frames (registered under the same name `"q1"`; the
+  receiving side is the one that calls `RegisterInboundQueue`, so
+  name-sharing works for the recv side, while the send side does
+  not register and therefore does not collide). Each node processes
+  independently and pushes its result via its own
+  `mode:"send" peer:node-d` to the aggregator.
+- **Node D** — aggregator. Holds a **single** `mode:"recv"`
+  `TransportQueue` that catches both B's and C's forwards on the
+  same `"q1"` name. Arrival order is **not guaranteed** (each
+  `EventForward` travels on its own independent QUIC uni-stream),
+  so consumers must collect into an unordered set / map, not by
+  position.
+
+What this topology exercises, beyond §12.2.1: multi-peer
+`TransportQueue` fan-out, queue-name sharing across the recv
+boundary, unordered arrival semantics, and re-convergence on a
+single aggregator. It is a stronger coverage claim than "4 nodes in
+a linear chain": it says `TransportQueue` is **not** limited to
+one-to-one send/recv — one logical event can fan out to N
+destinations and the receiving side can collect them all through a
+single named queue.
+
+A linear A → B → C → D chain would be the wrong next step from
+§12.2.1: it adds another hop but no new semantic. The fan-out is
+the scenario that justifies a fourth node in the test matrix.
+
+#### 12.2.3 Adapting the test patterns to your deployment
+
+The two test topologies are deliberately minimal — they exercise the
+mechanisms, not the operational reality. To turn a test topology into
+a deployment:
+
+- Replace the embedded broker on Node A with a real MQTT broker
+  (e.g. Mosquitto, HiveMQ, EMQX) and the `paho` test publisher with
+  the actual device fleet; the `mode:"client"` source sub-mode (no
+  build tag) is the right choice for that — see
+  `pkg/source/mqtt/README.md` "Client mode (bridge)".
+- Replace the "rule-engine-gate stub" on Node B with the real
+  product-side `Chain` (a `Chain` of `Step`s, each a
+  `LineProcessorFactory` + `Build`/`Reload`-allocated state — see
+  `pkg/processor/README.md`).
+- Replace the "json dec → assert" stub on Node C / D with the real
+  sink chain (file, stdout, NCS queue, MQTT egress — see the
+  `sink` subpackages).
+- Replace the `TransportQueue` peer addressing with the real
+  sentinel-узел addresses (per `pkg/transport/transport_v2.go`'s
+  peer configuration — same surface as the test, just real DNS/IPs).
+- Pick the right topology:
+  - **Linear (§12.2.1)** when there is exactly one path per event
+    and processing is sequential.
+  - **Fan-out (§12.2.2)** when the same event must reach multiple
+    independent downstream pipelines in parallel and their results
+    must converge.
+  - For more complex shapes (DAG, mesh), compose the two patterns:
+    a linear chain with one or more fan-out points in the middle,
+    each fan-out resolving into another chain. The integration test
+    in `mqtt_mesh_integration_test.go` is the smallest concrete
+    example of each shape; build up from there. For the intra-node
+    half in a real (non-test) deploy shape, see
+    `examples/mqtt-aggregator/` (§12.1 above).
+
+### 12.3 Build-tag requirements
+
+The MQTT family has a two-level build-tag scheme — see
+`arx-core/docs/build-profiles.md` §10 "Two-level build tags — the
+MQTT precedent" for the full mechanics. The summary for the N-node
+guide:
+
+- `with_mqtt_broker` is required **only** for the embedded-broker
+  path (`pkg/source/mqtt` `mode:"broker"`). Without the tag, broker
+  registration returns `errBrokerDisabled` at run time.
+- `mode:"client"` (external MQTT client bridge on the source side)
+  and the `pkg/sink/mqtt` egress **do not** require
+  `with_mqtt_broker`. They are compiled into the default build.
+- The `pkg/transport` QUIC-mesh library (`quic-go`) is compiled in
+  unconditionally; it is **not** behind any tag. This is a known
+  deviation from the build-tag contract — the new two-level scheme
+  introduced for MQTT is the project-wide precedent going forward.
+- `arx_tag` and the host-side profile YAMLs are **host-side** (in
+  the consumer's `cmd/<host>/`). arx-core does not own those. To
+  wire the MQTT family into a host binary, see the example in
+  `docs/build-profiles.md` §10.
+
+### 12.4 Threat Model defaults
+
+The MQTT family ships with **secure-by-default** knobs. The full
+checklist is in `pkg/source/mqtt/README.md` "Threat Model Summary" —
+do not duplicate it here. The summary for the N-node guide:
+
+- **D-3 ingest-only** — `DefaultIngestOnlyACL` denies `SUBSCRIBE` at
+  the broker's real ACL path (not a pre-dispatch interception); the
+  connection stays open and the client receives a proper
+  `SUBACK`-with-`NotAuthorized`. This is verified end-to-end in
+  `TestMQTTBroker_SubscribeIsRejected` (real paho client against a
+  real broker, not a mock).
+- **TD-07 DoS-limits** — `maxConnections` (default 256),
+  `maxPacketSize` (default 256 KiB), `maxInflightPerClient`
+  (default 32), `connRateLimit` (default 10/s per remote IP). All
+  four are exposed as configuration knobs; their defaults are
+  conservative floors, not ceilings, and there is no
+  "unlimited" configuration (Flow 008 / Decision 9).
+- **D-7 block-in-hook backpressure** — `OnPublish` performs a
+  blocking `out <- ev` (no `default:` arm), which **addressably**
+  backpressures the single slow client (its inflight window fills,
+  the MQTT protocol itself stalls it) without dropping events or
+  blocking other clients. Per-client inflight cap (TD-07) limits
+  the memory exposure of one stuck client. `Stats().Dropped`
+  remains 0 by design — any non-zero value is a bug (Flow 008 /
+  Decision 7).
+- **D-4 / ADR-002** — arx-core ships only the neutral
+  `DefaultIngestOnlyACL` and a `nil` auth fallback. No concrete
+  user-list / JWT / topic-prefix policy in the code. Hosts that
+  need auth implement their own `ACLChecker` /
+  `Authenticator`; arx-core does not provide one.
+
+For the N-node guide, the takeaway is: the broker defaults are
+already conservative; the only knob a typical operator touches is
+`maxConnections` (raise it for high-fan-in deployments). Do not
+silently disable the rate-limiter or the per-client inflight cap
+"to make the system faster" — both are load-bearing for the
+ingest-only contract.

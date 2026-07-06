@@ -410,3 +410,161 @@ bash scripts/check-build-profiles.sh
 When in doubt, prefer extending an existing profile over creating a new
 one — every new profile is a new combination the verifier, the CI matrix,
 and the documentation must keep in sync.
+
+---
+
+## 10. Two-level build tags — the MQTT precedent
+
+> **First precedent in the project.** All transports shipped before MQTT
+> (HTTP, syslog, stdin/stdout, file, exec, queue, …) were one-level: a
+> single `arx_tag`+profile-tag combo either pulls the transport in or it
+> is linker-eliminated. MQTT introduces a **second, library-internal**
+> build tag (`with_mqtt_broker`) that further gates a single heavy
+> dependency — the embedded MQTT broker — independently of the host's
+> profile choice. Read this section in full before wiring MQTT into a
+> host profile; the two layers have separate responsibilities and
+> collapse easily in mental models.
+
+The reason two levels exist at all: arx-core is a library, and the
+embedded MQTT broker (`github.com/mochi-mqtt/server/v2`, see
+`pkg/source/mqtt/broker_impl.go`) is a heavy dependency that some hosts
+will not want in their binary even when they want the MQTT transports.
+The MQTT client libraries (`eclipse/paho.golang` for the sink,
+`eclipse/paho.golang/autopaho` for the client-source bridge) are
+lightweight in comparison and are deliberately NOT gated by
+`with_mqtt_broker` — see
+[DECISIONS.md — Decision 5](../.opencode/flows/008_2026-07-06_mqtt-support/DECISIONS.md#decision-5--build-tag-изоляция-embedded-broker-зависимости)
+for the rationale.
+
+### 10.1 The two levels at a glance
+
+| Level | Tag | Where it is declared | Purpose |
+| --- | --- | --- | --- |
+| External (host-side, **already covered by §3–§6 above**) | `arx_tag` + profile-name (e.g. `mqtt`) | `cmd/<host>/plugins_mqtt.go` via `//go:build arx_tag && mqtt` | Decides which arx-core transports enter the host binary. Same mechanism as every other transport. |
+| Internal (library-side, **new with MQTT**) | `with_mqtt_broker` | `pkg/source/mqtt/broker_impl.go` (`//go:build with_mqtt_broker`) and `pkg/source/mqtt/broker_impl_stub.go` (`//go:build !with_mqtt_broker`) | Decides whether the embedded-broker implementation compiles in. Pure compile-time isolation of a heavy dependency. |
+
+The two levels are **orthogonal** in the sense that the host can
+combine them independently: `arx_tag`+`mqtt` alone gives client-mode
+sources/sink (no broker); `arx_tag`+`mqtt`+`with_mqtt_broker` also
+pulls in the embedded broker. The embedded broker CANNOT be activated
+without the host choosing the MQTT profile first — that is a hard
+library-side invariant, not a recommendation.
+
+### 10.2 What the host must add
+
+A host that wants MQTT transports creates a `plugins_mqtt.go` file in
+`cmd/<host>/` following the §4.1 generated-file shape, with one
+**blank import per role** that the host wants:
+
+```go
+//go:build arx_tag && mqtt
+
+// cmd/<host>/plugins_mqtt.go — MQTT host-side wiring (external level).
+// Blank-imports pull the source and sink packages into the binary; their
+// init() runs and calls Register("mqtt", …) for each role.
+//
+// The broker-impl file pkg/source/mqtt/broker_impl.go is a SEPARATE concern
+// gated by `with_mqtt_broker` — see §10.3.
+package main
+
+import (
+    _ "github.com/mr-addams/arx-core/pkg/source/mqtt"
+    _ "github.com/mr-addams/arx-core/pkg/sink/mqtt"
+)
+```
+
+The profile YAML entry the generator consumes (per §2.1 / §6.1):
+
+```yaml
+# profiles/mqtt.yaml — example MQTT host profile.
+name: mqtt
+description: "MQTT transports (broker-source + client-source + client-sink)."
+plugins:
+  sources:
+    - name: mqtt
+      module: arx-core
+  sinks:
+    - name: mqtt
+      module: arx-core
+```
+
+`module: arx-core` is the multi-module import prefix (§2.2). For a
+single-module host, the generator will translate it to the in-repo
+path.
+
+### 10.3 The internal `with_mqtt_broker` tag
+
+The host adds `with_mqtt_broker` to its **build command** (not to a
+file) **only** when it wants the embedded broker to be operational.
+The library has already done the file-level split:
+
+- `pkg/source/mqtt/broker_impl.go` carries
+  `//go:build with_mqtt_broker` and imports the mochi-mqtt library.
+- `pkg/source/mqtt/broker_impl_stub.go` carries
+  `//go:build !with_mqtt_broker` and returns `errBrokerDisabled` if the
+  broker-mode is constructed at runtime.
+
+The runtime consequence: a binary built without `with_mqtt_broker`
+that is configured with `mode: "broker"` fails fast with a clear,
+actionable error — the silent panic alternative would be far worse
+(see `pkg/source/mqtt/broker_impl_stub.go`). The client-mode
+`mode: "client"` is unaffected by the tag (it uses the lightweight
+autopaho client in `pkg/source/mqtt/client.go`).
+
+### 10.4 Build commands for a host
+
+The commands below are exactly what a host runs. They differ from the
+single-level commands in §7 only by the optional third tag.
+
+```bash
+# MQTT client-only (source client-mode + sink). No embedded broker:
+go build -tags "arx_tag mqtt" ./...
+
+# MQTT with embedded broker (broker-source + client-source + sink):
+go build -tags "arx_tag mqtt with_mqtt_broker" ./...
+
+# Integration tests with broker (gated by both `integration` and
+# `with_mqtt_broker`; the host's CI matrix is the right place for the
+# `integration` build):
+go test -race -count=1 -tags "arx_tag mqtt with_mqtt_broker integration" ./pkg/source/mqtt/...
+```
+
+Never put `with_mqtt_broker` in a `//go:build` constraint on a
+**file** in the host — it is a library-internal contract that the
+host activates by adding the tag to its build invocation only.
+
+### 10.5 Why this is the precedent to copy
+
+Two-level build tags are the right answer when a transport is
+structurally a **family** of sub-features with very different weight
+profiles: a small client half that every consumer of the family
+needs, and a heavy server half that some consumers want and others
+find unacceptable. Future heavy transports (a hypothetical embedded
+QUIC relay, an in-process cache, an ML inference engine) should
+follow the same pattern:
+
+1. The lightweight client half is registered normally and pulled in by
+   a single `cmd/<host>/plugins_<name>.go` blank-import under
+   `//go:build arx_tag && <name>`.
+2. The heavy server half is split into `*_impl.go`
+   (`//go:build with_<name>`) and `*_impl_stub.go`
+   (`//go:build !with_<name>`), and the library returns a clear,
+   actionable error from the stub path.
+3. The host's profile YAML only needs the role entries (step 1); the
+   internal tag is opted into via the build command (step 4), not via
+   the profile schema.
+
+### 10.6 What this is NOT — caveat on `pkg/transport`
+
+`pkg/transport` (QUIC mesh) imports `github.com/quic-go/quic-go`
+**unconditionally** — there is no internal build tag isolating the
+heavy dependency. This is a known deviation from the contract in this
+document, recorded as a known caveat rather than as a recommended
+pattern. When/if `pkg/transport` is retrofitted, the right template
+to follow is the MQTT one above, not the current `pkg/transport`
+behaviour. Do not copy the unconditional-import pattern into new
+transports.
+
+---
+
+

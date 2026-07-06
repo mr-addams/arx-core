@@ -1,0 +1,38 @@
+{
+    "BROKER_URL": "arx-core-app",
+    "BROKER_PORT": 1883,
+    "QOS": 1,
+    "TIME_INTERVAL": 3,
+    "TOPICS": [
+        {
+            "TYPE": "list",
+            "PREFIX": "sensors",
+            "LIST": ["lux-1", "lux-2"],
+            "TIME_INTERVAL": 3,
+            "DATA": [
+                {
+                    "NAME": "value",
+                    "TYPE": "float",
+                    "INITIAL_VALUE": 350.0,
+                    "MIN_VALUE": 0.0,
+                    "MAX_VALUE": 1000.0,
+                    "MAX_STEP": 20.0,
+                    "RETAIN_PROBABILITY": 0.3,
+                    "INCREASE_PROBABILITY": 0.5,
+                    "RESTART_ON_BOUNDARIES": true
+                },
+                {
+                    "NAME": "unit",
+                    "TYPE": "raw_values",
+                    "VALUES": ["lx"]
+                },
+                {
+                    "NAME": "device",
+                    "TYPE": "raw_values",
+                    "VALUES": ["lux-1", "lux-2"],
+                    "RESTART_ON_END": true
+                }
+            ]
+        }
+    ]
+}

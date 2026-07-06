@@ -111,6 +111,19 @@ jobs:
         # кто-то сломал сигнатуру в integration-файле, упадёт здесь.
         run: go build -tags integration ./...
 
+      - name: go build -tags with_mqtt_broker
+        # Подтверждаем, что embedded-broker-зависимость (mochi-mqtt) компилируется
+        # под своим тегом отдельно от integration. Это библиотечный тег arx-core,
+        # хост-приложения активируют его через -tags "arx_tag mqtt with_mqtt_broker"
+        # (см. docs/build-profiles.md §10). Здесь проверяем только компиляцию
+        # самой библиотеки, без host-side профилей — arx-core не владеет cmd/.
+        run: go build -tags with_mqtt_broker ./...
+
+      - name: go build -tags "integration with_mqtt_broker"
+        # Оба тега вместе — полная integration-сборка с embedded broker.
+        # Если кто-то сломает broker_impl.go или integration-блоки, упадёт здесь.
+        run: go build -tags "integration with_mqtt_broker" ./...
+
   # ── 4. Integration-тесты очередей (bbolt + redis) ───────────────────────
   # bbolt использует t.TempDir() — внешних зависимостей не требует,
   # просто файловая система, доступная всегда. Redis поднимается как
@@ -162,3 +175,81 @@ jobs:
         # PushPopSmoke, SharedStateBetweenReplicas, PushAfterCloseIsRejected,
         # ConcurrentAccess.
         run: go test -tags integration -run TestRedisIntegration ./pkg/executor/queue/ -v -count=1
+
+  # ── 5. Integration-тесты MQTT (embedded broker + external mosquitto) ─────
+  # Структурно зеркалит queue-backends: services.<name> + env + steps. Mosquitto
+  # поднимается как GitHub Actions service container; runner пробрасывает порт
+  # 1883 на localhost, отсюда MQTT_BROKER_URL=tcp://localhost:1883 в env job'а.
+  #
+  # Healthcheck: официальный образ eclipse-mosquitto:2 НЕ включает встроенный
+  # HEALTHCHECK в Dockerfile (в отличие от redis:7, где есть redis-cli ping).
+  # Попытка встроить health-cmd через options: >- упрётся в отсутствие
+  # mosquitto_sub/mosquitto_pub в PATH минимального образа либо в общую
+  # ненадёжность exec-проверки. Поэтому healthcheck не настраиваем — вместо
+  # этого тесты делают t.Skip() если MQTT_BROKER_URL недоступен (см.
+  # client_integration_test.go и sink_integration_test.go), так что job
+  # идемпотентен: при сломанном брокере пропускает external-тесты, embedded
+  # broker (TestMQTTBroker_*) работает в-process без сети.
+  #
+  # Тег образа: плавающий major "2" — соответствует стилю queue-backends
+  # (redis:7). На момент добавления указывает на 2.0.22 (см. Docker Hub
+  # eclipse-mosquitto/tags). Закреплять минор не нужно: для CI достаточно
+  # любого стабильного 2.x; контракт — протокол MQTT 3.1.1/5.0, не версия
+  # демона.
+  mqtt-backends:
+    name: MQTT backends (embedded broker + external mosquitto)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      mosquitto:
+        image: eclipse-mosquitto:2
+        ports:
+          - 1883:1883
+
+    env:
+      # URL для external-broker integration тестов (client-source и sink).
+      # Тесты делают t.Skip() если брокер недоступен — fail-soft.
+      MQTT_BROKER_URL: tcp://localhost:1883
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Run embedded broker integration tests
+        # -run TestMQTTBroker сматчит все 9 кейсов в pkg/source/mqtt/:
+        # broker_integration_test.go (//go:build integration && with_mqtt_broker):
+        #   TestMQTTBroker_PublishProducesEvent,
+        #   TestMQTTBroker_SubscribeIsRejected,
+        #   TestMQTTBroker_PublishThenSubscribe,
+        #   TestMQTTBroker_MultiplePublishes
+        # broker_dos_test.go (//go:build integration && with_mqtt_broker):
+        #   TestMQTTBroker_MaxConnections_RejectsExtra,
+        #   TestMQTTBroker_ConnRateLimit_RejectsExtra,
+        #   TestMQTTBroker_MaxPacketSize_RejectsOversizedPublish,
+        #   TestMQTTBroker_MaxPacketSize_AcceptsSmallPublish,
+        #   TestMQTTBroker_MaxInflightIsWiredIntoCapabilities
+        # Self-contained: mochi-mqtt broker поднимается in-process, external
+        # mosquitto не требуется.
+        run: go test -tags "integration with_mqtt_broker" -run TestMQTTBroker ./pkg/source/mqtt/ -v -count=1
+
+      - name: Run client-source integration tests (external mosquitto)
+        # -run TestMQTTClient сматчит в client_integration_test.go
+        # (//go:build integration):
+        #   TestMQTTClient_ExternalBroker_PublishProducesEvent,
+        #   TestMQTTClient_ExternalBroker_MultiplePublishesAndQuietGap
+        # Требует доступный MQTT_BROKER_URL (mosquitto service container).
+        run: go test -tags integration -run TestMQTTClient ./pkg/source/mqtt/ -v -count=1
+
+      - name: Run sink integration tests (external mosquitto)
+        # -run TestMQTTSink сматчит в sink_integration_test.go
+        # (//go:build integration):
+        #   TestMQTTSink_ExternalBroker_WriteReachesSubscriber
+        # Требует доступный MQTT_BROKER_URL (mosquitto service container).
+        run: go test -tags integration -run TestMQTTSink ./pkg/sink/mqtt/ -v -count=1

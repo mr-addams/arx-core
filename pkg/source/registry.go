@@ -61,6 +61,28 @@ type InputConfig struct {
 	PullInterval   string // polling interval for pull mode, e.g. "30s"
 	MaxBodyBytes   int    // max request body size; default 10485760 (10MB)
 	MaxConnections int    // max concurrent TCP connections; syslog only, default 0 = use defaultMaxConns (1000)
+
+	// MQTT-mode fields (Flow 008, Phase 4). Populated by host-side YAML for
+	// type="mqtt" sources. Mode selects between embedded broker and external
+	// client; broker-specific TD-07 knobs (Decision 9) are reused here rather
+	// than duplicated as MQTT* fields where possible.
+	//
+	// Shared field note: MaxConnections above is reused as the broker-mode
+	// connection cap (TD-07 default 256). It is intentionally NOT a new
+	// MQTTMaxConnections field — see pkg/source/mqtt/config.go parse function
+	// for the per-mode validation. Similarly TLSCert/TLSKey above are reused
+	// for the broker's TLS listener (no MQTTTLSCert/MQTTTLSKey duplicates).
+	MQTTMode             string            // "broker" (embedded server) | "client" (bridge to external). Default: "broker".
+	MQTTBrokerURL        string            // client mode: full broker URL, e.g. "tcp://broker:1883". Required when MQTTMode=="client".
+	MQTTListenAddr       string            // broker mode: listen address, e.g. "0.0.0.0:1883". Required when MQTTMode=="broker".
+	MQTTTopics           []string          // client mode: topics to subscribe to. Required (non-empty) when MQTTMode=="client".
+	MQTTQoS              int               // client mode: subscription QoS (0, 1, 2). Default 0.
+	MQTTClientID         string            // client mode: client identifier; empty = broker-assigned per MQTT spec.
+	MQTTCodecDefault     string            // default codec for topics not present in MQTTTopicCodecMap. Default "plain".
+	MQTTTopicCodecMap    map[string]string // per-topic codec assignments (Decision 11); wildcards (+/#) resolved at decode-processor.
+	MQTTMaxPacketSize    int               // broker mode: TD-07 maximum PUBLISH payload size in bytes. Default 262144 (256 KiB).
+	MaxInflightPerClient int               // broker mode: TD-07 per-client in-flight cap. Default 32.
+	ConnRateLimit        int               // broker mode: TD-07 new-connection rate cap, in connections/sec. Default 10.
 }
 
 // LineParser — read-only view of a log line parser.

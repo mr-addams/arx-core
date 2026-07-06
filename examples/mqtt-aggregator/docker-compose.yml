@@ -1,0 +1,133 @@
+# mqtt-aggregator — full container demo (Flow 008 Phase 14, Decision 20).
+#
+# Topology (single node, single MQTT entry point — Decision 20):
+#
+#   sim-th, sim-co, sim-lux (mqtt-simulator, 3 containers, 6 virtual
+#   devices, 8 topics)
+#         │ publish
+#         ▼
+#   arx-core-app  (embedded broker + decode + classify + typed republish)
+#         │ publish (out/temperature, out/humidity, out/co, out/illuminance)
+#         ├──────────────┬──────────────┬──────────────┐
+#         ▼              ▼              ▼              ▼
+#   consumer-temp  consumer-humidity  consumer-co  consumer-illuminance
+#   (mosquitto_sub -> file)                              │
+#         │                                              │
+#         └──────────────────── + homeassistant (subscribes, see README
+#                                 "Home Assistant" section for the
+#                                 manual UI step — the broker config in
+#                                 configuration.yaml was removed from
+#                                 modern Home Assistant, HA docs 2026)
+#
+# Run: `docker compose up` (see README.md for expected startup timing
+# and the manual Home Assistant step). This compose file is NOT run in
+# CI — Decision 22 (local manual smoke-test, nightly deferred).
+
+services:
+  # ── Sensor emulators (Decision 21) ───────────────────────────────
+  sim-th:
+    build:
+      context: https://github.com/DamascenoRafael/mqtt-simulator.git
+    volumes:
+      - ./sensors/sensors-th.json:/data/settings.json:ro
+    command: ["-f", "/data/settings.json"]
+    depends_on:
+      - arx-core-app
+    restart: unless-stopped
+
+  sim-co:
+    build:
+      context: https://github.com/DamascenoRafael/mqtt-simulator.git
+    volumes:
+      - ./sensors/sensors-co.json:/data/settings.json:ro
+    command: ["-f", "/data/settings.json"]
+    depends_on:
+      - arx-core-app
+    restart: unless-stopped
+
+  sim-lux:
+    build:
+      context: https://github.com/DamascenoRafael/mqtt-simulator.git
+    volumes:
+      - ./sensors/sensors-lux.json:/data/settings.json:ro
+    command: ["-f", "/data/settings.json"]
+    depends_on:
+      - arx-core-app
+    restart: unless-stopped
+
+  # ── arx-core application (broker + decode + classify + republish) ─
+  arx-core-app:
+    build:
+      context: ../..
+      dockerfile: examples/mqtt-aggregator/Dockerfile
+    ports:
+      - "1883:1883"
+    command: ["-listen", "0.0.0.0:1883", "-codec-default", "json"]
+    # No healthcheck: the runtime image is distroless (no shell, no
+    # curl/nc), so an exec-form probe is not possible from inside the
+    # container. depends_on below is plain start-order (not
+    # condition: service_healthy); the simulators and mosquitto_sub
+    # consumers use restart: unless-stopped, so a failed first
+    # connect (broker not accepting yet) is retried automatically.
+    restart: unless-stopped
+
+  # ── File-writing consumers (one per output topic) ────────────────
+  consumer-temperature:
+    image: eclipse-mosquitto:2
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "mosquitto_sub -h arx-core-app -p 1883 -t out/temperature -v >> /data/out.log"
+    volumes:
+      - ./data/consumer-temperature:/data
+    depends_on:
+      - arx-core-app
+    restart: unless-stopped
+
+  consumer-humidity:
+    image: eclipse-mosquitto:2
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "mosquitto_sub -h arx-core-app -p 1883 -t out/humidity -v >> /data/out.log"
+    volumes:
+      - ./data/consumer-humidity:/data
+    depends_on:
+      - arx-core-app
+    restart: unless-stopped
+
+  consumer-co:
+    image: eclipse-mosquitto:2
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "mosquitto_sub -h arx-core-app -p 1883 -t out/co -v >> /data/out.log"
+    volumes:
+      - ./data/consumer-co:/data
+    depends_on:
+      - arx-core-app
+    restart: unless-stopped
+
+  consumer-illuminance:
+    image: eclipse-mosquitto:2
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "mosquitto_sub -h arx-core-app -p 1883 -t out/illuminance -v >> /data/out.log"
+    volumes:
+      - ./data/consumer-illuminance:/data
+    depends_on:
+      - arx-core-app
+    restart: unless-stopped
+
+  # ── Home Assistant (real consumer, not a mock) ────────────────────
+  # The MQTT broker connection is NOT wired here via configuration.yaml
+  # — modern Home Assistant removed YAML-based broker configuration in
+  # favour of the UI config flow (Settings > Devices & Services > Add
+  # Integration > MQTT). See README.md "Home Assistant" section for the
+  # one-time manual step required after `docker compose up`.
+  homeassistant:
+    image: "ghcr.io/home-assistant/home-assistant:stable"
+    volumes:
+      - ./data/homeassistant:/config
+    ports:
+      - "8123:8123"
+    depends_on:
+      - arx-core-app
+    restart: unless-stopped

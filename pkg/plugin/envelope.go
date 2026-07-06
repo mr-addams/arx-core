@@ -7,7 +7,7 @@
 //
 //   WHAT IS HERE:
 //     - Envelope — value struct of transport metadata (Timestamp/Stream/Source/
-//       SourceType/Level)
+//       SourceType/Level/Metadata)
 //     - NewEnvelope — constructor that timestamps the envelope at creation
 //
 //   WHAT IS NOT HERE:
@@ -55,6 +55,27 @@ type Envelope struct {
 	// (e.g. conditional sinks, severity-driven routing) agree on their own
 	// tag set; pkg/plugin imposes none.
 	Level string
+
+	// Metadata carries transport-protocol-specific string properties that
+	// downstream processors and decode-stages need but the engine itself
+	// never interprets. Typical keys: "mqtt.topic", "mqtt.qos",
+	// "mqtt.client-id", "mqtt.will-topic" (LWT — see Flow 008 / Decision
+	// 10), and for MQTT 5 user-properties "user.<name>".
+	//
+	// Additive-extension contract (Flow 008 / Decision 6): the zero value
+	// is a nil map. Existing constructors (NewEnvelope, Envelope{...}
+	// struct literals) and every call-site that did not touch Metadata
+	// before this field was introduced continue to work without change
+	// — a range over a nil map is a no-op in Go, and a nil map reads
+	// back the zero value for any key. There is no migration step
+	// required for existing callers.
+	//
+	// Sources that DO have transport metadata populate this map at
+	// construction time (typically via parser.WrapLogEntry or directly
+	// when minting a new Envelope). The engine does not read or write
+	// this field; only the transport's own plugin code and the
+	// decode-processors that consume the metadata do.
+	Metadata map[string]string
 }
 
 // NewEnvelope constructs an Envelope with Timestamp set to the current time.
