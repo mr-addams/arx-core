@@ -10,7 +10,8 @@
 //
 //   WHAT IS HERE:
 //     Broker + NewBroker with the same signatures as the tag-gated
-//     implementation. NewBroker returns errBrokerDisabled.
+//     implementation. NewBroker ignores the auth/acl/parsedConfig arguments
+//     (no real broker to wire up) and returns errBrokerDisabled.
 
 //go:build !with_mqtt_broker
 
@@ -30,9 +31,18 @@ var errBrokerDisabled = errors.New("mqtt: broker mode requires build tag with_mq
 // unconditionally while default builds remain free of the broker library.
 type Broker struct{}
 
-// NewBroker returns errBrokerDisabled because the real embedded broker is
-// excluded from this build. Host code must compile with
-// `-tags with_mqtt_broker` to obtain a functional broker.
-func NewBroker() (*Broker, error) {
+// NewBroker mirrors the tag-gated signature but does not link the broker
+// library, so it cannot honour parsedConfig, Authenticator, or ACLChecker.
+// All three parameters are intentionally unused in the stub: their presence
+// in the signature is purely to keep call sites identical across build
+// configurations (Decision 5). Returns errBrokerDisabled so the host sees a
+// clear, actionable error at registration/build time.
+//
+// Host code must compile with `-tags with_mqtt_broker` to obtain a
+// functional broker.
+func NewBroker(cfg *parsedConfig, auth Authenticator, acl ACLChecker) (*Broker, error) {
+	_ = cfg
+	_ = auth
+	_ = acl
 	return nil, errBrokerDisabled
 }
