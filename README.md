@@ -72,7 +72,7 @@ Top-level packages:
 The full entry point for learning arx-core lives under `docs/`:
 
 - [`docs/architecture.md`](docs/architecture.md) — engine lifecycle, NCS wiring, fan-in contracts, the generic `runtime.Run` execution model.
-- [`docs/contract.md`](docs/contract.md) — reference of the public runtime contract: `Run`, `LineProcessor`, `LineProcessorFactory`, `Action`, `EventContext`, `ProcessorState`, `RunOptions`.
+- [`docs/contract.md`](docs/contract.md) — reference of the public runtime contract: `Run`, `LineProcessor`, `LineProcessorFactory`, `Action`, `EventContext`, `ProcessorState`.
 - [`docs/plugin-development.md`](docs/plugin-development.md) — how to author source/detector/sink/executor plugins: interfaces, registries, blank-imports, manifests, and lifecycle hooks.
 - [`docs/build-profiles.md`](docs/build-profiles.md) — `arx_tag` build-tag profiles and their composition rules.
 

@@ -238,19 +238,11 @@ type StreamSpec struct {
 - `StatsInterval` — period for the stats goroutine. `0` means the engine uses its internal default (`30s`).
 - `Pipelines` — pipelines to run in parallel within this stream.
 
-### 12. `RunOptions` (struct, reserved)
+### 12. (removed in v0.7.0)
 
-Source: `run_options.go`.
-
-```go
-type RunOptions struct {
-    BufferSize      int
-    ShutdownTimeout time.Duration
-    TrackerGroup    string
-}
-```
-
-> **NOTE — reserved type, not yet wired.** `RunOptions` exists in `run_options.go` as a future-consolidation candidate for the parameters currently embedded in `StreamSpec`. **Today's `Run` signature does not take `RunOptions`** — the relevant fields are passed directly via `StreamSpec` (`BufferSize`, `ShutdownTimeout`, `TrackerGroup`). The type is documented faithfully so Product implementers know it exists, but it must not be passed to `Run` yet — there is no parameter for it.
+`RunOptions` was a reserved stub (never wired into `Run`, parameters already
+covered by `StreamSpec`) — removed as dead public API. See Flow 007
+DECISIONS.md, Decision 2.
 
 ### 13. `Run` (top-level function)
 
@@ -331,7 +323,6 @@ types.go:type SharedResources struct { ... }
 types.go:type MetricsCallbacks struct { ... }
 spec.go:type PipelineSpec struct { ... }
 spec.go:type StreamSpec struct { ... }
-run_options.go:type RunOptions struct { ... }
 engine.go:func Run(ctx context.Context, streamSpec StreamSpec, factory LineProcessorFactory, shared SharedResources, reloadCh <-chan struct{}, logFn LogFn) error
 ```
 

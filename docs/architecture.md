@@ -159,7 +159,6 @@ types.go:type SharedResources struct { ... }
 types.go:type MetricsCallbacks struct { ... }
 spec.go:type PipelineSpec struct { ... }
 spec.go:type StreamSpec struct { ... }
-run_options.go:type RunOptions struct { ... }
 engine.go:func Run(ctx context.Context, streamSpec StreamSpec, factory LineProcessorFactory, shared SharedResources, reloadCh <-chan struct{}, logFn LogFn) error
 ```
 
