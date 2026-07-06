@@ -21,6 +21,7 @@ package mqtt
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"strings"
 
 	pkgsource "github.com/mr-addams/arx-core/pkg/source"
@@ -183,6 +184,15 @@ func applyClientConfig(pc *parsedConfig, cfg pkgsource.InputConfig) error {
 	}
 	if !strings.Contains(cfg.MQTTBrokerURL, "://") {
 		return fmt.Errorf("mqtt source: mqtt_broker_url %q must include a scheme (e.g. tcp://, ssl://)", cfg.MQTTBrokerURL)
+	}
+	// Reject a scheme-only URL (e.g. "tcp://") with no host now, at
+	// config-parse time. Found on review: autopaho.NewConnection does NOT
+	// reject a hostless URL synchronously — it starts a background
+	// reconnect loop that retries indefinitely, so Client.Run would block
+	// forever waiting on a connection that can never succeed, instead of
+	// surfacing a clear configuration error. Fail fast here instead.
+	if u, err := url.Parse(cfg.MQTTBrokerURL); err != nil || u.Host == "" {
+		return fmt.Errorf("mqtt source: mqtt_broker_url %q has no host", cfg.MQTTBrokerURL)
 	}
 
 	if len(cfg.MQTTTopics) == 0 {

@@ -4,28 +4,25 @@
 //   WHAT IS HERE:
 //     - factory closure that parses InputConfig, dispatches on cfg.mode, and
 //       returns the right plugin.Source implementation. mode=="broker" →
-//       *BrokerSource (Phase 5). mode=="client" → explicit
-//       "not yet implemented" error (Phase 7 follow-up; no panic, no
-//       half-constructed source).
+//       *BrokerSource (Phase 5). mode=="client" → *ClientSource (Phase 7).
 //     - Manifest() registered under "mqtt" so the field-level validator can
 //       read the data contract without constructing a source.
 //
 //   WHAT IS NOT HERE:
-//     Concrete client-side source (Phase 7). The factory intentionally
-//     returns a clear error rather than a stub so a host that mistakenly
-//     sets mode="client" today sees a precise pointer to the missing
-//     work item.
+//     Concrete broker / client implementations — those live in broker.go
+//     (Phase 5) and client.go (Phase 7). The factory here is a pure
+//     dispatcher: parse the InputConfig, pick the right Source, return.
 //
 //   BUILD-TAG NOTE:
 //     This file is build-tag-free: importing it is safe in both
 //     default and with_mqtt_broker builds. The factory closes over
-//     newBrokerSource (in broker.go) which itself is build-tag-free;
-//     the *Broker is constructed lazily inside Run, where the real
-//     ctx and out are available. The *Broker resolves to the tagged
-//     implementation in with_mqtt_broker builds and to the stub
-//     otherwise. The error returned from NewBroker in stub builds is
-//     errBrokerDisabled — the host gets a clear, actionable error
-//     instead of a nil broker.
+//     newBrokerSource (in broker.go) and newClientSource (in client.go)
+//     — both build-tag-free. The *Broker is constructed lazily inside
+//     Run, where the real ctx and out are available; the *Broker
+//     resolves to the tagged implementation in with_mqtt_broker builds
+//     and to the stub otherwise. The error returned from NewBroker in
+//     stub builds is errBrokerDisabled — the host gets a clear,
+//     actionable error instead of a nil broker.
 
 package mqtt
 
@@ -50,11 +47,15 @@ import (
 //   - mode == "broker"  → constructs *BrokerSource via newBrokerSource
 //     and returns it. The *Broker is built lazily inside Run so the
 //     hook can be wired with the real ctx/out. This is the PRIMARY
-//     ingest path (Decision 2).
-//   - mode == "client"  → returns a clear "not yet implemented" error
-//     pointing at Phase 7 / T7.x. We do NOT panic and we do NOT
-//     return a half-constructed source; a wrong mode should fail
-//     loudly at registration, not silently at Run.
+//     ingest path (Decision 2). Requires build-tag
+//     `with_mqtt_broker` to be operational; default builds return
+//     errBrokerDisabled on first Run.
+//   - mode == "client"  → constructs *ClientSource via newClientSource
+//     and returns it. The *Client is built lazily inside Run so the
+//     autopaho message handler can be wired with the real ctx/out.
+//     This is the SECONDARY bridge to an external broker (ChirpStack /
+//     zigbee2mqtt class scenarios, Decision 2). Requires NO build-tag:
+//     autopaho is a lightweight client (Decision 5).
 //   - any other value   → parseConfig already rejects it; the error
 //     path here is defensive (a future refactor that bypasses
 //     parseConfig would otherwise reach this branch).
@@ -75,9 +76,13 @@ func factory(cfg pkgsource.InputConfig, opts pkgsource.BuildOptions) (plugin.Sou
 		// nil — see hooks.go and broker_impl.go).
 		return newBrokerSource(parsed, nil, nil), nil
 	case "client":
-		// Phase 7 deliverable. Surface a precise error so a host that
-		// sets mqtt_mode: client today sees exactly what is missing.
-		return nil, fmt.Errorf("mqtt source: client mode is not yet implemented (see Flow 008 / Phase 7, T7.1–T7.5)")
+		// Phase 7 deliverable. The *Client is built lazily inside
+		// Run so the autopaho OnPublishReceived closure can be
+		// wired with the real ctx/out (the closure captures the
+		// pipeline run-context for the Decision 7 block-in-hook
+		// escape hatch). No build-tag required: autopaho is a
+		// lightweight client (Decision 5).
+		return newClientSource(parsed), nil
 	default:
 		// parseConfig should have rejected this; defensive guard.
 		return nil, fmt.Errorf("mqtt source: unsupported mode %q after parseConfig", parsed.mode)

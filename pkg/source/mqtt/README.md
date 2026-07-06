@@ -19,9 +19,10 @@ connection stays open). Phase 10 covers the end-to-end integration test
 for this behaviour.
 
 Use the **client** mode when you already operate an external MQTT broker
-(Mosquitto, HiveMQ, EMQX, AWS IoT Core, …) and want arx-core to attach
-to it as a subscriber. Client mode is not yet implemented in this
-milestone — see `register.go` and Phase 7 of Flow 008.
+(Mosquitto, HiveMQ, EMQX, AWS IoT Core, …), or when a bridge product
+(ChirpStack for LoRaWAN, zigbee2mqtt for Zigbee) republishes third-party
+telemetry onto MQTT — and you want arx-core to attach to that broker as a
+subscriber. See "Client mode (bridge)" below.
 
 ## Build tag (broker)
 
@@ -103,6 +104,77 @@ still applies.
   semantics. If you need a longer drain window, escalate to
   `/architect` — the constant is a property of the source, not a
   per-pipeline knob.
+
+## Client mode (bridge)
+
+`mode: client` attaches arx-core to an **external** MQTT broker as a
+subscriber, via `github.com/eclipse/paho.golang/autopaho` (`ClientSource`
+in `client.go`). No build tag is required — `autopaho` is a lightweight
+client, unlike the embedded broker (Decision 5).
+
+Typical use: arx-core sits behind a bridge product that republishes
+third-party telemetry onto MQTT — ChirpStack for LoRaWAN devices,
+zigbee2mqtt for a Zigbee mesh — and arx-core subscribes to the topics that
+bridge exposes, rather than speaking LoRaWAN/Zigbee itself.
+
+Configuration (`InputConfig` / `mqtt_*` keys, client-mode fields):
+
+| Field | Required | Notes |
+|---|---|---|
+| `mqtt_broker_url` | yes | Full URL with scheme and host, e.g. `"tcp://broker:1883"`. A scheme-only URL (no host, e.g. `"tcp://"`) is rejected by `parseConfig` — see "Hostless-URL guard" below. |
+| `mqtt_topics` | yes | At least one topic filter to subscribe to. |
+| `mqtt_qos` | no | 0–2, default 0. |
+| `mqtt_client_id` | no | Empty = broker-assigned per MQTT 3.1.1 §3.1.3.7. |
+
+**Reconnect / backoff.** Delegated entirely to `autopaho` — arx-core does
+not implement its own reconnect logic here (contrast with the broker's
+`OnConnect` rate-limiter in Phase 5, which exists only because the
+embedded-broker library has no equivalent knob). `autopaho.ConnectionManager`
+resubscribes to `cfg.topics` automatically on every reconnect via its
+`OnConnectionUp` callback.
+
+**Backpressure — different scale than the broker.** `emitClientEvent`
+uses the same `select { case out <- ev: case <-ctx.Done(): } ` pattern as
+the broker's `OnPublish` (Decision 7), but the semantics are simpler here:
+there is exactly ONE upstream connection, not N independent publishers. A
+full `out` channel blocks the single message-handler goroutine for this
+client — there are no "other clients" to keep isolated, because there is
+only one. Do not read this as "the same per-client fairness guarantee as
+the broker" — it is a strictly simpler case (one producer, one consumer),
+where blocking is just ordinary backpressure, not a fairness mechanism.
+
+**Hostless-URL guard (found on review).** `autopaho.NewConnection` does
+NOT reject a scheme-only URL (e.g. `"tcp://"`, no host) synchronously — it
+starts a background reconnect loop that retries indefinitely, which would
+leave `Client.Serve` (and therefore `ClientSource.Run`) blocked forever
+instead of surfacing a configuration error. `parseConfig` rejects a
+hostless `mqtt_broker_url` up front; `NewClient` repeats the same check as
+defence-in-depth, in case a future caller builds a `parsedConfig` directly
+without going through `parseConfig`.
+
+**TLS — different (better) status than the sink side.** Unlike
+`pkg/sink/mqtt` (whose hand-rolled `dialBroker` always dials plain TCP and
+therefore must reject `ssl://`/`tls://`/`mqtts://` outright, see that
+package's README), the client-source's transport is `autopaho`, which
+natively dispatches on the URL scheme (`autopaho/net.go`): `ssl://` /
+`tls://` / `mqtts://` / `tcps://` establish a real `tls.Dialer`-based
+connection with standard certificate verification against the system CA
+pool (a nil `TlsCfg` is a zero-value `tls.Config`, which means
+"verify against system roots", not "skip verification"). So `ssl://`
+already gives a genuinely encrypted, verified connection today — it is
+**not** a silent downgrade.
+What is NOT wired yet: custom CA-pinning and client-certificate (mTLS)
+authentication — `parsedConfig` carries `tlsCert`/`tlsKey` only for the
+broker's own TLS *listener* (Phase 5), not for the client's outbound
+connection, and there is no client-side `caCert` field at all. An
+operator who needs a private CA or mTLS against their external broker
+must wait for that wiring (track as a Phase 8/9 follow-up) — but the
+default case (public-CA-signed broker certificate) already works securely
+with `ssl://` as-is.
+
+**Not covered by client mode:** LWT (a broker-side concept — the
+subscriber does not originate Wills), graceful drain beyond `autopaho`'s
+own `Disconnect` (well-tested by the library itself).
 
 ## TLS
 
