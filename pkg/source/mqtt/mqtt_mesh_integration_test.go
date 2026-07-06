@@ -5,6 +5,18 @@
 // node A traverses the QUIC mesh to node C in decoded form, via node B
 // acting as a "rule-engine-gate stub" pass-through.
 //
+// DOCUMENTATION ANCHOR (Task 12.4):
+//   A detailed write-up of BOTH this 3-node linear topology AND the
+//   4-node fan-out topology (TestMQTTMesh_FourNodeFanOut, below) —
+//   when to choose which, how to wire them in a real deployment,
+//   build-tag requirements, threat-model defaults — will live in
+//   `docs/plugin-development.md` under the section "Building N-node
+//   MQTT+Distributed-NCS pipelines" (Task 13.4, Phase 13). This test
+//   file deliberately does NOT duplicate that documentation: the test
+//   file is for verification, the docs page is for design guidance.
+//   The anchor here exists so a future reader of this test can find
+//   the documentation without grepping the codebase.
+//
 // Topology (Decision 15 — 3-node linear A → B → C):
 //
 //   ┌──────────┐    TransportQueue     ┌──────────┐    TransportQueue     ┌──────────┐
@@ -561,5 +573,402 @@ waitForBrokerEvent:
 	}
 	if fmt.Sprintf("%v", wantMap) != fmt.Sprintf("%v", gotMap) {
 		t.Errorf("decoded map on A (%v) != decoded map on C (%v); mesh corrupted payload", wantMap, gotMap)
+	}
+}
+
+// ========================== Flow 008 Phase 12b — 4-node fan-out =================
+//
+// 4-node integration test (Task 12.3). Decision 15 deliberately chose this
+// topology over a 4-hop linear A→B→C→D for a specific reason — explaining
+// it here so the test name itself is self-justifying:
+//
+//	WHY FAN-OUT, NOT "JUST ANOTHER HOP"?
+//
+//	The 3-node test (Phase 12a, above) already proves that
+//	TransportQueue supports an arbitrary-length linear chain. Adding a
+//	4th hop in series would re-prove the same property at one more
+//	position — no new coverage.
+//
+//	The fan-out A→{B,C}→D is different in kind. It demonstrates that
+//	TransportQueue supports MULTI-PEER distribution of a single logical
+//	event: node A holds TWO independent send-mode TransportQueue
+//	instances with the same queue_name but different peerHosts, and
+//	pushes the SAME bytes to both. The bytes are not duplicated by a
+//	protocol feature; they are two distinct Push calls on two distinct
+//	TransportQueue instances, each routing to its own peer.
+//
+//	Then B and C, each receiving their own copy independently, push
+//	their bytes (untouched) into their own send-mode TransportQueue
+//	that both peer with D. D holds a SINGLE recv-mode TransportQueue
+//	and reads from it twice. The test collects both reads into an
+//	unordered set and asserts both equal the bytes A originally
+//	pushed.
+//
+//	That is a stronger coverage claim than a 4th linear hop would
+//	give: it says "the queue mechanism is not limited to one
+//	destination per logical event" — i.e., fan-out at the queue
+//	level works, not just 1-to-1 send/recv.
+//
+//	Topology (Decision 15 — 4-node fan-out A → {B, C} → D):
+//
+//	  ┌──────────┐   TransportQueue    ┌──────────┐   TransportQueue    ┌──────────┐
+//	  │ Node A   │ ── mode=send ─►B   │ Node B   │ ── mode=send ─►D   │ Node D   │
+//	  │ (broker) │    peer=B  queue=q1│ (stub)   │    peer=D  queue=q1│ (agg)    │
+//	  │ decode → │                    │ pass-thr │                     │ recv q1  │
+//	  │ json enc │ ── mode=send ─►C   │          │                     │ Pop x2   │
+//	  │          │    peer=C  queue=q1│          │                     │ assert   │
+//	  │          │                    │ Node C   │ ── mode=send ─►D   │ both eq  │
+//	  │          │                    │ (stub)   │    peer=D  queue=q1│          │
+//	  │          │                    │ pass-thr │                     │          │
+//	  │          │ ◄─mode=recv q1(A)─│  ◄─mode=recv q1(A)─           │          │
+//	  │          │   (A has no recv)  │           │                     │          │
+//	  └──────────┘                    └──────────┘                     └──────────┘
+//
+//	  (A does NOT have a recv-mode queue in this topology — it is the
+//	  ingress-side fan-out source. B and C each have a recv queue for
+//	  A's frames (on the same name "q1"); D has a single recv queue
+//	  that catches both B's and C's forwards.)
+//
+//	Queue-name sharing: ALL six TransportQueue instances on nodes A, B,
+//	C, D use the same logical name "q1" (meshQueueName). This is
+//	exactly the "fan-out on the same logical queue" pattern Decision
+//	15 calls out: A's two send-queues are independent, but they share
+//	the name "q1" so the wire-level EventForward.queue_name is "q1"
+//	on both — the receiving side (B's recv and C's recv) registers
+//	one queue under that name, and both A→B and A→C frames land in
+//	their respective recv queues. The send-queues do NOT register
+//	(see pkg/executor/queue/transport_queue.go:163-173 — recv-mode
+//	is the only mode that calls RegisterInboundQueue), so there is
+//	no name collision on the send side.
+//
+//	For the B→D and C→D legs the same name "q1" is reused, and D
+//	holds a single recv-mode TransportQueue that catches both. The
+//	recvCh is a single channel; arrival order of B's and C's frames
+//	is not guaranteed (each EventForward travels on its own
+//	independent QUIC uni-stream — see transport_queue.go:222-225),
+//	so the test must collect via an unordered set, not by position.
+//
+//	DOCUMENTATION ANCHOR (Task 12.4):
+//
+//	  A detailed write-up of BOTH the 3-node linear and the 4-node
+//	  fan-out topologies — when to choose which, how to wire them
+//	  in a real deployment, build-tag requirements, threat-model
+//	  defaults — will live in `docs/plugin-development.md` under
+//	  the section "Building N-node MQTT+Distributed-NCS pipelines"
+//	  (Task 13.4, Phase 13). This test deliberately does NOT
+//	  duplicate that documentation: the test file is for
+//	  verification, the docs page is for design guidance. The
+//	  anchor here exists so a future reader of either test
+//	  (Phase 12a's ThreeNodeLinear, above, OR this test) can find
+//	  the documentation without grepping the codebase.
+//
+//	RESOURCE DISCIPLINE:
+//	  - D listens on a PRE-RESERVED UDP port (dAddr).
+//	  - B and C each listen on a PRE-RESERVED UDP port (bAddr, cAddr).
+//	    They each need to be reachable by their upstream peer (A for
+//	    B and C, D for the second hop), so concrete addresses are
+//	    needed at transport.New time.
+//	  - A listens on 127.0.0.1:0 (nobody dials A in this topology).
+//	  - The embedded broker is on a separately-reserved random TCP port.
+//	    - The test is bounded by a 30s top-level timeout (vs 20s on the
+//	      3-node test) — 4 nodes, more peer-redial windows to absorb
+//	      on the second-hop race, more startup overhead. 30s = 5s
+//	      broker-wait + 2×10s second-hop pop budget + headroom for
+//	      cold QUIC handshake (transportQueueRetryMaxWait is 40s in
+//	      the worst case, so the per-Pop budget of 10s is the tighter
+//	      constraint; the top-level ctx must be at least that much).
+//	      A hang becomes a clear "timed out" failure.
+//
+//	BUILD-TAG: `//go:build integration && with_mqtt_broker` (file-level,
+//	applies to the whole test file — set in the package declaration
+//	above).
+func TestMQTTMesh_FourNodeFanOut(t *testing.T) {
+	// Use a per-test timeout that comfortably exceeds the worst-case
+	// pop budget (10s × 2 dRecv.Pop calls = 20s for the dRecv
+	// aggregator alone, plus 5s for the broker-wait, plus 2×10s for
+	// bRecv/cRecv.Pop, plus transport peer-redial headroom). 30s
+	// gives ~10s of slack over the worst-case sequential sum, so a
+	// cold QUIC handshake (transport redial starts at 1s and can
+	// spend up to transportQueueRetryMaxWait=40s on a single
+	// peer-unavailable retry) does not push the test into a
+	// context-deadline failure that masks the real assertion. A
+	// hang still surfaces as a clear failure within CI; 30s is
+	// well under the per-job CI step budget for integration tests.
+	fourNodeTimeout := 30 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), fourNodeTimeout)
+	defer cancel()
+
+	// Reserve the three peer-reachable listen addresses up front
+	// (D, B, C). A is the only node nobody dials, so 127.0.0.1:0
+	// is fine for A.
+	dAddr := reserveUDPAddr(t)
+	bAddr := reserveUDPAddr(t)
+	cAddr := reserveUDPAddr(t)
+
+	// Start the receiver side first (D), then the intermediates
+	// (B and C — order between them does not matter; both must
+	// come up before A so the second-hop peers are known), then
+	// the sender (A). This matches the natural data-flow order
+	// and the brief's startup sequence.
+	dNode := startMeshNode(t, dAddr, nil)
+	bNode := startMeshNode(t, bAddr, []transport.PeerConfig{{Host: dAddr}})
+	cNode := startMeshNode(t, cAddr, []transport.PeerConfig{{Host: dAddr}})
+	aNode := startMeshNode(t, "127.0.0.1:0", []transport.PeerConfig{
+		{Host: bAddr},
+		{Host: cAddr},
+	})
+
+	// Bring up the embedded MQTT broker on a random TCP port. The
+	// broker lives on node A's "side" in the topology sense (it is
+	// what feeds A's decode + push pipeline), even though the
+	// broker is its own listening socket independent of A's QUIC
+	// transport listen.
+	brokerAddr := fmt.Sprintf("127.0.0.1:%d", freeTCPPort(t))
+	_, brokerOut, brokerShutdown := startBrokerSource(t, ctx, brokerAddr, brokerTestOptions{})
+	defer brokerShutdown()
+	defer drainEvents(brokerOut)
+
+	// Build the decode processor once, on node A's behalf. Same
+	// helper as the 3-node test (Phase 12a) — the processor is
+	// independent of topology.
+	decProc := buildMeshDecodeProcessor(t)
+
+	// Construct the TransportQueues for the four nodes.
+	//
+	// A: TWO send-mode queues, same name (meshQueueName), different
+	//    peerHosts — this is the fan-out. Push on each independently
+	//    to send the same bytes to a different peer.
+	//
+	// B: ONE recv queue (catches A→B) + ONE send queue (forwards
+	//    to D). Two distinct TransportQueue instances, both with
+	//    the same name "q1"; on the wire both produce frames with
+	//    EventForward.queue_name="q1", and D's single recv queue
+	//    routes both B→D and C→D frames into its recvCh.
+	//
+	// C: ONE recv queue (catches A→C) + ONE send queue (forwards
+	//    to D). Same shape as B.
+	//
+	// D: ONE recv queue. Catches both B's and C's forwards. Pop
+	//    twice to drain both.
+	aToB, err := queue.NewTransportQueue(meshQueueName, bAddr, "send", aNode.tr, nil)
+	if err != nil {
+		t.Fatalf("NewTransportQueue(A→B): %v", err)
+	}
+	defer aToB.Close()
+
+	aToC, err := queue.NewTransportQueue(meshQueueName, cAddr, "send", aNode.tr, nil)
+	if err != nil {
+		t.Fatalf("NewTransportQueue(A→C): %v", err)
+	}
+	defer aToC.Close()
+
+	bRecv, err := queue.NewTransportQueue(meshQueueName, "", "recv", bNode.tr, nil)
+	if err != nil {
+		t.Fatalf("NewTransportQueue(B-recv): %v", err)
+	}
+	defer bRecv.Close()
+
+	bToD, err := queue.NewTransportQueue(meshQueueName, dAddr, "send", bNode.tr, nil)
+	if err != nil {
+		t.Fatalf("NewTransportQueue(B→D): %v", err)
+	}
+	defer bToD.Close()
+
+	cRecv, err := queue.NewTransportQueue(meshQueueName, "", "recv", cNode.tr, nil)
+	if err != nil {
+		t.Fatalf("NewTransportQueue(C-recv): %v", err)
+	}
+	defer cRecv.Close()
+
+	cToD, err := queue.NewTransportQueue(meshQueueName, dAddr, "send", cNode.tr, nil)
+	if err != nil {
+		t.Fatalf("NewTransportQueue(C→D): %v", err)
+	}
+	defer cToD.Close()
+
+	// ONE recv queue on D for both B's and C's forwards. This is
+	// the wire-level fan-IN counterpart to A's fan-OUT: D
+	// aggregates both branches of the fan into a single
+	// TransportQueue. The transport's inbound router
+	// (RegisterInboundQueue called inside NewTransportQueue with
+	// mode=recv) only stores ONE handler per queue_name, so
+	// registering once is the only legal option — registering
+	// twice would either fail or overwrite; the design has
+	// "exactly one recv handler per (node, queue_name)" baked in.
+	dRecv, err := queue.NewTransportQueue(meshQueueName, "", "recv", dNode.tr, nil)
+	if err != nil {
+		t.Fatalf("NewTransportQueue(D-recv): %v", err)
+	}
+	defer dRecv.Close()
+
+	// The expected payload (single source of truth) — what A
+	// encodes, what B and C forward verbatim, what D must receive
+	// twice (once from B, once from C, in any order).
+	const (
+		expectedTopic  = meshTopic
+		rawJSON        = `{"sensor":"fanout-01","value":42.0,"unit":"C"}`
+		expectedSensor = "fanout-01"
+	)
+
+	// Publish the JSON payload from a real paho client. Same
+	// shape as the 3-node test: keep the client+conn alive past
+	// Publish so the broker's read-side goroutine does not race
+	// the OnPublish invocation.
+	pubClient, pubConn := pahoPublishJSON(t, brokerAddr, "t12b-publisher", meshTopic, []byte(rawJSON))
+	defer pubConn.Close()
+	defer func() { _ = pubClient.Disconnect(&pahoclient.Disconnect{ReasonCode: 0}) }()
+
+	// Wait for the broker's OnPublish to deliver the Event —
+	// same "broker is hot" signal the 3-node test uses.
+	waitForBrokerEventTimer := time.NewTimer(5 * time.Second)
+	defer waitForBrokerEventTimer.Stop()
+	var brokerEvent *plugin.Event
+waitForBrokerEvent:
+	for {
+		select {
+		case ev := <-brokerOut:
+			if ev == nil {
+				continue
+			}
+			if ev.Metadata["mqtt.topic"] != expectedTopic {
+				continue
+			}
+			brokerEvent = ev
+			break waitForBrokerEvent
+		case <-waitForBrokerEventTimer.C:
+			t.Fatal("did not receive *plugin.Event from broker within 5s of paho publish")
+		}
+	}
+	if gotBytes, ok := brokerEvent.Payload.([]byte); !ok {
+		t.Fatalf("broker Event.Payload type = %T, want []byte", brokerEvent.Payload)
+	} else if string(gotBytes) != rawJSON {
+		t.Fatalf("broker Event.Payload = %q, want %q", gotBytes, rawJSON)
+	}
+
+	// Node A pipeline: mqttdecode → codec.json.Encode → push to
+	// BOTH B and C. The bytes are the same for both pushes — this
+	// is the fan-out at the TransportQueue level. Each push goes
+	// on its own TransportQueue (different peerHost), so they
+	// produce independent EventForward frames on independent QUIC
+	// uni-streams; the transport router on the receiving side
+	// delivers each frame to its respective recv-mode queue on B
+	// or C.
+	decAction := decProc.Process(ctx, brokerEvent, decProc, runtime.EventContext{
+		StreamName:   "mesh",
+		PipelineName: "12b-fanout",
+		SourceName:   "node-a-broker",
+		SourceType:   "mqtt",
+	})
+	if decAction.Skip {
+		t.Fatalf("mqttdecode.Processor.Skip = true on node A; want decoded Event. Entry: %+v", brokerEvent)
+	}
+	if decAction.Payload == nil {
+		t.Fatalf("mqttdecode.Processor.Payload is nil; want *plugin.Event. Action: %+v", decAction)
+	}
+	encoded := encodeJSON(t, decAction.Payload.Payload)
+
+	if err := aToB.Push(ctx, encoded); err != nil {
+		t.Fatalf("aToB.Push: %v", err)
+	}
+	if err := aToC.Push(ctx, encoded); err != nil {
+		t.Fatalf("aToC.Push: %v", err)
+	}
+
+	// Nodes B and C: each pops its own copy from A and forwards
+	// it verbatim to D. The "rule-engine-gate stub" remains a
+	// pass-through, same shape as the 3-node test's B. The bytes
+	// at D must equal the bytes A pushed — pass-through preserves
+	// them on both second-hop legs independently.
+	popCtx, popCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer popCancel()
+
+	poppedAtB, err := bRecv.Pop(popCtx)
+	if err != nil {
+		t.Fatalf("bRecv.Pop: %v", err)
+	}
+	if string(poppedAtB) != string(encoded) {
+		t.Fatalf("B received %q, want %q (A→B pass-through must preserve bytes)", poppedAtB, encoded)
+	}
+	if err := bToD.Push(ctx, poppedAtB); err != nil {
+		t.Fatalf("bToD.Push: %v", err)
+	}
+
+	poppedAtC, err := cRecv.Pop(popCtx)
+	if err != nil {
+		t.Fatalf("cRecv.Pop: %v", err)
+	}
+	if string(poppedAtC) != string(encoded) {
+		t.Fatalf("C received %q, want %q (A→C pass-through must preserve bytes)", poppedAtC, encoded)
+	}
+	if err := cToD.Push(ctx, poppedAtC); err != nil {
+		t.Fatalf("cToD.Push: %v", err)
+	}
+
+	// Node D: aggregator. Pop TWICE — once for B's forward, once
+	// for C's forward. The arrival order is NOT guaranteed (two
+	// independent EventForward frames travel on two independent
+	// QUIC uni-streams, see transport_queue.go:222-225).
+	//
+	// The bytes at D are EQUAL on both legs, by design: the
+	// second hop is pass-through (no re-encode), and A pushed the
+	// SAME encoded bytes to BOTH B and C. So the test cannot
+	// distinguish B's frame from C's frame by content — there is
+	// no source marker, no per-peer flag, nothing to discriminate
+	// the two. The way this test verifies the fan-out is by
+	// demanding that BOTH Pop calls return without error: if only
+	// one of B/C forwarded, the second Pop would time out under
+	// popCtx (10s budget) and the test would fail with a clear
+	// message. The byte-equality check on each Pop then confirms
+	// the pass-through preserved the bytes.
+	//
+	// (This is the assertion the brief's Task 12.3 calls for: both
+	// payloads at D must equal A's `encoded` bytes — pass-through
+	// on both B and C preserves the original by design.)
+	var pop1, pop2 []byte
+	var err1, err2 error
+	if pop1, err1 = dRecv.Pop(popCtx); err1 != nil {
+		t.Fatalf("dRecv.Pop #1: %v", err1)
+	}
+	if pop2, err2 = dRecv.Pop(popCtx); err2 != nil {
+		t.Fatalf("dRecv.Pop #2: %v (B and C must each forward their own copy; second-hop fail = fan-out fan-IN side did not deliver)", err2)
+	}
+	// Empty-payload guard: a non-nil-but-empty Pop means the mesh
+	// forwarded a frame whose payload is zero-length, which would
+	// bypass the byte-equality checks below as a false-positive
+	// ("empty bytes == empty bytes"). Fatal because the test
+	// cannot continue meaningfully if the frames are empty.
+	if len(pop1) == 0 || len(pop2) == 0 {
+		t.Fatalf("D received empty payloads: pop1 len=%d, pop2 len=%d (want non-empty from both B and C)", len(pop1), len(pop2))
+	}
+	if string(pop1) != string(encoded) {
+		t.Errorf("D's first Pop = %q, want %q (fan-out first arrival must equal A's encoded bytes)", pop1, encoded)
+	}
+	if string(pop2) != string(encoded) {
+		t.Errorf("D's second Pop = %q, want %q (fan-out second arrival must equal A's encoded bytes — pass-through)", pop2, encoded)
+	}
+
+	// Strongest end-to-end check: round-trip both bytes D received
+	// through codec.json.Decode and verify the semantic content
+	// (the decoded map) matches what A produced after mqttdecode.
+	// This re-asserts the codec path on the receiver side (Phase
+	// 12a asserted the same path; we re-assert it on a different
+	// topology to guard against "codec layer only works for
+	// 1-hop paths" regressions).
+	wantMap, ok := decAction.Payload.Payload.(map[string]any)
+	if !ok {
+		t.Fatalf("decodedEvent.Payload type = %T, want map[string]any", decAction.Payload.Payload)
+	}
+	for i, payload := range [][]byte{pop1, pop2} {
+		decoded := decodeJSON(t, payload)
+		decodedMap, ok := decoded.(map[string]any)
+		if !ok {
+			t.Fatalf("decoded payload #%d on D type = %T, want map[string]any", i+1, decoded)
+		}
+		if v, ok := decodedMap["sensor"].(string); !ok || v != expectedSensor {
+			t.Errorf("decoded sensor on D (pop #%d) = %v, want %q", i+1, decodedMap["sensor"], expectedSensor)
+		}
+		if fmt.Sprintf("%v", wantMap) != fmt.Sprintf("%v", decodedMap) {
+			t.Errorf("decoded map on A (%v) != decoded map on D pop #%d (%v); fan-out mesh corrupted payload", wantMap, i+1, decodedMap)
+		}
 	}
 }
