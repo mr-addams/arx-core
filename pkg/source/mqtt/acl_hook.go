@@ -30,6 +30,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -271,7 +272,21 @@ func (h *aclHook) OnConnect(cl *mochimqtt.Client, pk packets.Packet) error {
 		// rate-limit check rather than blocking legitimate internal use.
 		return nil
 	}
-	bucket := h.bucketFor(remote)
+	// Found on review: cl.Net.Remote is net.Conn.RemoteAddr().String()
+	// (clients.go:186), which is "ip:port" — the ephemeral client port is
+	// different on EVERY connection, even from the same source host. Keying
+	// the bucket on the full string made the limiter a no-op in practice
+	// (every connection landed in its own single-use bucket). Strip the
+	// port so the bucket is keyed on the source IP alone, which is what
+	// "per-remote connection rate limit" (Decision 9 / TD-07) actually means.
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		// Malformed/unexpected format (should not happen for a real TCP
+		// peer) — fall back to the raw string rather than failing the
+		// connection outright on a parsing quirk.
+		host = remote
+	}
+	bucket := h.bucketFor(host)
 	if !bucket.allow(h.rateLimit) {
 		return errConnRateLimited
 	}

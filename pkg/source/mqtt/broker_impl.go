@@ -85,12 +85,25 @@ type Broker struct {
 //   - auth: optional Authenticator. nil → accept all credentials (Decision 4).
 //   - acl:  optional ACLChecker. nil → DefaultIngestOnlyACL{} (Decision 3).
 func NewBroker(ctx context.Context, out chan<- *plugin.Event, cfg *parsedConfig, auth Authenticator, acl ACLChecker) (*Broker, error) {
+	// Start from the library's own defaults and override only the TD-07
+	// knobs we actually configure. Found on review: building Capabilities
+	// from a bare struct literal leaves every other field at Go's zero
+	// value — in particular ReceiveMaximum (server's own inbound QoS
+	// concurrency quota, default 1024 per NewDefaultServerCapabilities)
+	// would be silently set to 0. mochi-mqtt's processPublish disconnects
+	// a client the instant its per-connection receive quota is 0
+	// (server.go:861-864, ErrReceiveMaximum) — with the zero-value
+	// literal, EVERY publish on EVERY connection was rejected immediately
+	// after CONNECT, regardless of QoS. Overriding only MaximumClients/
+	// MaximumPacketSize/MaximumInflight on top of the real defaults fixes
+	// this without touching any field we do not have an opinion on.
+	caps := mochimqtt.NewDefaultServerCapabilities()
+	caps.MaximumClients = int64(cfg.maxConnections)
+	caps.MaximumPacketSize = uint32(cfg.maxPacketSize)
+	caps.MaximumInflight = uint16(cfg.maxInflightPerClient)
+
 	opts := &mochimqtt.Options{
-		Capabilities: &mochimqtt.Capabilities{
-			MaximumClients:    int64(cfg.maxConnections),
-			MaximumPacketSize: uint32(cfg.maxPacketSize),
-			MaximumInflight:   uint16(cfg.maxInflightPerClient),
-		},
+		Capabilities: caps,
 	}
 
 	server := mochimqtt.New(opts)
