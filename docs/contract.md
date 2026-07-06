@@ -26,9 +26,10 @@ The contract types below describe the runtime *control* surface. The *data*
 surface — what actually flows between plugins — lives in `pkg/plugin` and is
 documented in [`pkg/plugin/README.md`](../pkg/plugin/README.md):
 
-- **`Envelope`** — transport metadata (`Timestamp/Stream/Source/SourceType/Level`)
-  that the engine reads for metrics and routing. The only payload-shaped data
-  the engine inspects.
+- **`Envelope`** — transport metadata (`Timestamp/Stream/Source/SourceType/Level/
+  Metadata`) that the engine reads for metrics and routing. The only
+  payload-shaped data the engine inspects. `Metadata` is an additive extension
+  (Flow 008 / Decision 6) — see §15.
 - **`Event{Envelope; Payload any}`** — the generic event carrier. `Payload` is
   opaque; the owning plugins agree on its concrete type, the engine never reads it.
 - **`FieldDecl` + `Manifest.Produces`/`Consumes`** — the field-level contract a
@@ -305,6 +306,53 @@ func (p *myProcessor) Process(ctx context.Context, entry *plugin.Event, state Pr
 
 Because `engine.Run` type-asserts `factory.(LineProcessor)`, the same `*myProcessor` value is passed both as `LineProcessorFactory` (for `Build`/`Reload`) and as `LineProcessor` (for per-row `Process`).
 
+### 15. `Envelope.Metadata` (additive, Flow 008 / Decision 6)
+
+Source: `pkg/plugin/envelope.go`.
+
+```go
+type Envelope struct {
+    Timestamp  time.Time
+    Stream     string
+    Source     string
+    SourceType string
+    Level      string
+    Metadata   map[string]string // <-- added in Flow 008, see Decision 6
+}
+```
+
+`Metadata` carries transport-protocol-specific string properties that downstream
+processors and decode-stages need but the engine itself never interprets.
+Typical keys for the MQTT family (see `docs/architecture.md` §9.3):
+
+- `mqtt.topic` — the topic the message was published on.
+- `mqtt.qos` — the QoS level (0/1/2) the message arrived with.
+- `mqtt.client-id` — the publishing client identifier.
+- `mqtt.will-topic` — for LWT messages, the topic the broker had on record
+  in the client's CONNECT (see `pkg/source/mqtt/README.md` "LWT →
+  device-offline event").
+- `mqtt.event` — set to `"lwt"` for LWT-emitted events; empty for normal
+  publishes. Used by downstream gates to route LWT separately from
+  telemetry.
+- `mqtt.user.<name>` — MQTT 5 user properties, flattened under the
+  `mqtt.user.` prefix.
+
+**Additive contract — NOT a breaking change.** The zero value of `Metadata`
+is a `nil` map. Existing constructors (`NewEnvelope`, `Envelope{…}` struct
+literals) and every call-site that did not touch `Metadata` before this
+field was introduced continue to work without change — a `range` over a
+nil map is a no-op in Go, and reading a nil map returns the zero value
+for any key. There is no migration step required for existing callers.
+This is the contrast with §12 (the `RunOptions` removal in Flow 007),
+where the semantic was **remove**; here the semantic is **pure
+addition**, which is why no version bump accompanies this change (Flow
+008 / Decision 16).
+
+**Engine scope.** The runtime does NOT read or write `Metadata`. The
+field is reserved for the transport's own plugin code and the
+decode-processors that consume the metadata. Adding a new
+`Metadata` key is a plugin-level concern, not a contract change.
+
 ---
 
 ## Index of contract symbols (canonical list)
@@ -323,7 +371,12 @@ types.go:type SharedResources struct { ... }
 types.go:type MetricsCallbacks struct { ... }
 spec.go:type PipelineSpec struct { ... }
 spec.go:type StreamSpec struct { ... }
+plugin/envelope.go:type Envelope struct { Timestamp; Stream; Source; SourceType; Level; Metadata }
 engine.go:func Run(ctx context.Context, streamSpec StreamSpec, factory LineProcessorFactory, shared SharedResources, reloadCh <-chan struct{}, logFn LogFn) error
 ```
+
+`Envelope.Metadata` is part of `pkg/plugin` (the data-model package
+referenced from §"Data model"), not `pkg/runtime` — the runtime does
+not see it. Its additive contract is documented in §15.
 
 (The grep additionally surfaces private helpers — `runPipeline`, `dispatchEntry`, `runStats`, `logTag`, `sourceMetadata`, `noopLogFn` — which are described above where the public contract depends on them.)

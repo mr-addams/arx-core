@@ -39,6 +39,7 @@ responsibilities, and invariants for the public runtime contract live in
 
 Top-level packages:
 
+- **codec** — transport-neutral Decoder/Encoder registry (`Decoder.Decode`, `Encoder.Encode`) for Family A transports; self-registering codecs (built-in: `json`, `plain`).
 - **dedup** — TTL-window key store with `Contains` (read-only) and `Mark` (side-effect) for duplicate-suppression of repeated events.
 - **detector** — registry of detector plugin factories plus shared config helpers; detectors self-register via `init()` and are looked up by name.
 - **execplugin** — out-of-process plugin adapters: source/detector/sink/executor implementations that communicate with a child process over NDJSON.
@@ -50,22 +51,30 @@ Top-level packages:
 - **pipeline** — configuration validator that checks `DataType` compatibility between adjacent plugins in a chain (fail-fast on mismatch).
 - **plugin** — shared types used across the registries: `DataType`, `Manifest`, and the interfaces that source/processor/detector/sink/executor plugins implement.
 - **pluginregistry** — generic `Registry[F, M]` core: a type-parameterised, mutex-guarded name → factory/manifest store shared by every concrete registry.
-- **processor** — registry of processor plugin factories; processors transform events between source and detector stages.
+- **processor** — registry of processor plugin factories; processors transform events between source and detector stages. The package also hosts `Chain`, a compositional helper for intra-pipeline composition of several `LineProcessor` steps in a single `Process()` call (Flow 008 / Decision 8).
 - **runtime** — generic line-streaming engine: `Run`, `LineProcessor` dispatch, SIGHUP reload; orchestrates per-pipeline goroutines (Merge → Process → Sinks).
 - **sink** — registry of sink plugin factories. Subpackages:
   - `exec` — fan events out to a child process via stdin.
   - `file` — append lines to a file (with rotation hooks).
   - `format` — render events through a pluggable text/JSON encoder before downstream dispatch.
+  - `mqtt` — client-publish egress via `eclipse/paho.golang` (Publish events to an MQTT broker).
   - `sentinel` — emit to an internal sentinel channel for in-process fan-out.
   - `stdout` — write to standard output.
 - **source** — registry of source plugin factories. Subpackages:
   - `exec` — collect lines from a child process's stdout.
   - `file` — tail a file with logrotate awareness (fsnotify-based).
   - `http` — accept line payloads over HTTP.
+  - `mqtt` — MQTT ingress in two sub-modes: embedded broker (primary, behind the `with_mqtt_broker` build tag) or external client bridge.
   - `sentinel` — receive lines from an in-process sentinel channel.
   - `stdin` — read lines from standard input.
   - `syslog` — receive RFC 5424 syslog messages over UDP/TCP.
 - **tail** — `tail -f`-style file reader with logrotate support (rename and copytruncate); consumed by `source/file`.
+
+Processor subpackages (specialised line-processors that implement
+`runtime.LineProcessorFactory` and are intended to be composed via
+`processor.Chain`):
+
+- **processor/mqttdecode** — per-topic codec routing decode-processor for MQTT; pulls `Envelope.Metadata["mqtt.topic"]`, picks a codec from `pkg/codec` (exact match → wildcards → `DefaultCodec`), decodes the payload.
 
 ## Documentation
 
@@ -77,9 +86,13 @@ The full entry point for learning arx-core lives under `docs/`:
 - [`docs/build-profiles.md`](docs/build-profiles.md) — `arx_tag` build-tag profiles and their composition rules.
 
 These documents are being populated in subsequent phases of Flow 082.
-For a worked usage example that consumes only public arx-core APIs,
-see [`examples/logaggregator/`](examples/logaggregator/) (added in a
-later flow phase).
+For worked usage examples that consume only public arx-core APIs, see
+[`examples/logaggregator/`](examples/logaggregator/) (a syslog-to-file
+pipeline, added in a later flow phase) and
+[`examples/mqtt-aggregator/`](examples/mqtt-aggregator/) (a containerized
+MQTT sensor-aggregation demo with an embedded broker, per-topic decode,
+type-based stream aggregation, and a real Home Assistant consumer — Flow
+008).
 
 ## Boundary rules
 

@@ -1,0 +1,38 @@
+{
+    "BROKER_URL": "arx-core-app",
+    "BROKER_PORT": 1883,
+    "QOS": 1,
+    "TIME_INTERVAL": 4,
+    "TOPICS": [
+        {
+            "TYPE": "list",
+            "PREFIX": "sensors",
+            "LIST": ["co-1", "co-2"],
+            "TIME_INTERVAL": 4,
+            "DATA": [
+                {
+                    "NAME": "value",
+                    "TYPE": "float",
+                    "INITIAL_VALUE": 5.0,
+                    "MIN_VALUE": 0.0,
+                    "MAX_VALUE": 50.0,
+                    "MAX_STEP": 0.5,
+                    "RETAIN_PROBABILITY": 0.4,
+                    "INCREASE_PROBABILITY": 0.5,
+                    "RESTART_ON_BOUNDARIES": true
+                },
+                {
+                    "NAME": "unit",
+                    "TYPE": "raw_values",
+                    "VALUES": ["ppm"]
+                },
+                {
+                    "NAME": "device",
+                    "TYPE": "raw_values",
+                    "VALUES": ["co-1", "co-2"],
+                    "RESTART_ON_END": true
+                }
+            ]
+        }
+    ]
+}
