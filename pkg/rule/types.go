@@ -1,38 +1,38 @@
 // ========================== pkg/rule — Value type system =================================
-//   The Value type is the universal, payload-agnostic value carrier used throughout the
-//   rule engine. It represents the result of resolving a field at evaluation time, the
-//   operands of literal sub-expressions, and the intermediate results of operator
-//   evaluation. Every operator, function, and comparison in the rule language operates
-//   on Values — never on plugin-specific payload types.
 //
-//   WHAT IS HERE:
-//     - Kind — typed enum identifying the storage variant of a Value
-//     - Value — union struct with one private storage slot per Kind
-//     - AsXxx() — kind-checked accessors returning (T, bool) where bool == false means
-//       "kind mismatch" (caller MUST check before using T)
-//     - Constructors (NewString / NewInt / …) — defensive copies so the resulting
-//       Value is immutable-by-convention
-//     - String() / Kind.String() — stable, human-readable formatters for logs/errors
-//     - Equal / IsZero — semantic equality and zero-state checks
+//	The Value type is the universal, payload-agnostic value carrier used throughout the
+//	rule engine. It represents the result of resolving a field at evaluation time, the
+//	operands of literal sub-expressions, and the intermediate results of operator
+//	evaluation. Every operator, function, and comparison in the rule language operates
+//	on Values — never on plugin-specific payload types.
 //
-//   WHAT IS NOT HERE:
-//     - FieldResolver interface (resolver.go, Group A — Task A2)
-//     - Catalog / Scheme (scheme.go, Group A — Task A3)
-//     - Lexer / Parser / AST (parser/, Group B)
-//     - Compiler / Evaluator (Group C)
-//     - RuleSet / Builder (Group E)
-//     - Any non-stdlib dependency
+//	WHAT IS HERE:
+//	  - Kind — typed enum identifying the storage variant of a Value
+//	  - Value — union struct with one private storage slot per Kind
+//	  - AsXxx() — kind-checked accessors returning (T, bool) where bool == false means
+//	    "kind mismatch" (caller MUST check before using T)
+//	  - Constructors (NewString / NewInt / …) — defensive copies so the resulting
+//	    Value is immutable-by-convention
+//	  - String() / Kind.String() — stable, human-readable formatters for logs/errors
+//	  - Equal / IsZero — semantic equality and zero-state checks
 //
-//   DEPENDENCY RULE:
-//     pkg/rule → stdlib only, plus sibling arx-core/pkg/plugin for the Event boundary
-//     referenced by FieldResolver (resolver.go). The Value system itself has no plugin
-//     dependency — it is pure data.
+//	WHAT IS NOT HERE:
+//	  - FieldResolver interface (resolver.go, Group A — Task A2)
+//	  - Catalog / Scheme (scheme.go, Group A — Task A3)
+//	  - Lexer / Parser / AST (parser/, Group B)
+//	  - Compiler / Evaluator (Group C)
+//	  - RuleSet / Builder (Group E)
+//	  - Any non-stdlib dependency
 //
-//   CONCURRENCY:
-//     Value is a value-type. All New* constructors copy their inputs; the resulting
-//     Value may be shared across goroutines without further synchronization, matching
-//     the immutability requirement of compiled plans (DECISION D4) and Event itself.
-
+//	DEPENDENCY RULE:
+//	  pkg/rule → stdlib only, plus sibling arx-core/pkg/plugin for the Event boundary
+//	  referenced by FieldResolver (resolver.go). The Value system itself has no plugin
+//	  dependency — it is pure data.
+//
+//	CONCURRENCY:
+//	  Value is a value-type. All New* constructors copy their inputs; the resulting
+//	  Value may be shared across goroutines without further synchronization, matching
+//	  the immutability requirement of compiled plans (DECISION D4) and Event itself.
 package rule
 
 import (

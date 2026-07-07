@@ -1,24 +1,24 @@
 // ========================== Module parser/json ==========================================
-//   Parser for nginx JSON log format.
-//   Implements the Parser interface.
 //
-//   WHAT IS HERE:
-//     - JSONParser — implements Parser for user-configurable JSON log format
-//     - Field mapping via JSONFieldsConfig: nginx JSON key → LogEntry field
-//     - Graceful handling of missing/unknown fields and broken JSON
+//	Parser for nginx JSON log format.
+//	Implements the Parser interface.
 //
-//   Expected nginx log_format example:
-//     log_format json_log escape=json '{"remote_addr":"$remote_addr",'
-//       '"time_iso8601":"$time_iso8601","request":"$request",'
-//       '"status":"$status","bytes_sent":"$bytes_sent",'
-//       '"http_referer":"$http_referer","http_user_agent":"$http_user_agent",'
-//       '"real_ip":"$real_ip"}';
+//	WHAT IS HERE:
+//	  - JSONParser — implements Parser for user-configurable JSON log format
+//	  - Field mapping via JSONFieldsConfig: nginx JSON key → LogEntry field
+//	  - Graceful handling of missing/unknown fields and broken JSON
 //
-//   WHAT IS NOT HERE:
-//     - LogEntry struct (parser.go — shared output type)
-//     - CombinedParser (combined.go)
-//     - Logging — caller handles skips
-
+//	Expected nginx log_format example:
+//	  log_format json_log escape=json '{"remote_addr":"$remote_addr",'
+//	    '"time_iso8601":"$time_iso8601","request":"$request",'
+//	    '"status":"$status","bytes_sent":"$bytes_sent",'
+//	    '"http_referer":"$http_referer","http_user_agent":"$http_user_agent",'
+//	    '"real_ip":"$real_ip"}';
+//
+//	WHAT IS NOT HERE:
+//	  - LogEntry struct (parser.go — shared output type)
+//	  - CombinedParser (combined.go)
+//	  - Logging — caller handles skips
 package parser
 
 import (

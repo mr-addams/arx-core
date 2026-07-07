@@ -1,21 +1,21 @@
 // ========================== Module: pkg/logger =========================================
-//   Operational logger contract for the arx-core libraries (Phase 1.2 of the
-//   arxsentinel -> arx-core split). This is the single Logger interface that
-//   pkg/ packages depend on, instead of importing internal/sys/utils.Log
-//   directly. The pkg -> internal dependency was what blocked publishing
-//   pkg/ as a standalone library.
 //
-//   WHAT IS HERE:
-//     - Logger interface: a single Log(tag, msg, level string) method
-//     - NopLogger implementation (zero-cost no-op) and the shared Nop variable
-//     - String level constants that match utils.Log's level vocabulary
+//	Operational logger contract for the arx-core libraries (Phase 1.2 of the
+//	arxsentinel -> arx-core split). This is the single Logger interface that
+//	pkg/ packages depend on, instead of importing internal/sys/utils.Log
+//	directly. The pkg -> internal dependency was what blocked publishing
+//	pkg/ as a standalone library.
 //
-//   WHAT IS NOT HERE:
-//     - No formatting, colors, timestamps, file output — the adapter's job
-//     - No arxsentinel-specific vocabulary (no threat / executor / sentinel)
-//     - No imports from internal/ — this is the ADR-002 boundary in code
-//     - No Logf / LogWithFields — kept minimal on purpose (Simplicity First)
-
+//	WHAT IS HERE:
+//	  - Logger interface: a single Log(tag, msg, level string) method
+//	  - NopLogger implementation (zero-cost no-op) and the shared Nop variable
+//	  - String level constants that match utils.Log's level vocabulary
+//
+//	WHAT IS NOT HERE:
+//	  - No formatting, colors, timestamps, file output — the adapter's job
+//	  - No arxsentinel-specific vocabulary (no threat / executor / sentinel)
+//	  - No imports from internal/ — this is the ADR-002 boundary in code
+//	  - No Logf / LogWithFields — kept minimal on purpose (Simplicity First)
 package logger
 
 // Level constants. String values match the canonical level vocabulary documented

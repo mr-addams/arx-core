@@ -1,7 +1,7 @@
 // ========================== pkg/source/file — Manifest ========================================
-//   Plugin metadata for the file source.
-//   Describes identity and data contract for pipeline validation.
-
+//
+//	Plugin metadata for the file source.
+//	Describes identity and data contract for pipeline validation.
 package file
 
 import "github.com/mr-addams/arx-core/pkg/plugin"

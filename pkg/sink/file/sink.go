@@ -1,15 +1,15 @@
 // ====== Module: pkg/sink/file — File Sink ======
-//   Writes pipeline events to a local file. Serialization is delegated to
-//   an injected Formatter (pkg/sink/format.Formatter); the file sink owns
-//   only the I/O loop and the lifecycle (open / write / sync / close / reload).
 //
-//   Gate B (Flow 083 / Task 3.3 / RESOLVED-D): the Gate A type-assert
-//   on the product-owned ThreatEvent payload was removed. The sink now calls
-//   s.formatter.Format(event) directly on the generic *plugin.Event; the
-//   injected Formatter (a product-side implementation from
-//   cmd/arxsentinel/internal/threat/format) owns the type-assertion on its
-//   side. The core sink has no knowledge of the payload type.
-
+//	Writes pipeline events to a local file. Serialization is delegated to
+//	an injected Formatter (pkg/sink/format.Formatter); the file sink owns
+//	only the I/O loop and the lifecycle (open / write / sync / close / reload).
+//
+//	Gate B (Flow 083 / Task 3.3 / RESOLVED-D): the Gate A type-assert
+//	on the product-owned ThreatEvent payload was removed. The sink now calls
+//	s.formatter.Format(event) directly on the generic *plugin.Event; the
+//	injected Formatter (a product-side implementation from
+//	cmd/arxsentinel/internal/threat/format) owns the type-assertion on its
+//	side. The core sink has no knowledge of the payload type.
 package file
 
 import (

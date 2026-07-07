@@ -1,7 +1,7 @@
 // ========================== pkg/source/stdin — Manifest ========================================
-//   Plugin metadata for the stdin source.
-//   Describes identity and data contract for pipeline validation.
-
+//
+//	Plugin metadata for the stdin source.
+//	Describes identity and data contract for pipeline validation.
 package stdin
 
 import "github.com/mr-addams/arx-core/pkg/plugin"

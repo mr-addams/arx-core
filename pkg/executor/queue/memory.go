@@ -1,21 +1,22 @@
 // ========================== Module: queue/memory ================================
-//   In-memory bounded queue backed by a buffered channel.
 //
-//   WHAT IS HERE:
-//     NewMemoryQueue — constructor, bufferSize ≤ 0 defaults to 1000
-//     MemoryQueue    — implements Queue via channel + closed sentinel channel
+//	In-memory bounded queue backed by a buffered channel.
 //
-//   WHAT IS NOT HERE:
-//     Persistence (bbolt.go), external queue (redis.go)
+//	WHAT IS HERE:
+//	  NewMemoryQueue — constructor, bufferSize ≤ 0 defaults to 1000
+//	  MemoryQueue    — implements Queue via channel + closed sentinel channel
 //
-//   CONCURRENCY:
-//     Push and Pop are safe for concurrent use.
-//     Close is idempotent (sync.Once). q.ch is never closed — only q.closed
-//     signals shutdown. This avoids "send on closed channel" panics.
+//	WHAT IS NOT HERE:
+//	  Persistence (bbolt.go), external queue (redis.go)
 //
-//   Phase 2.2: payload is opaque []byte. See queue.go for rationale.
+//	CONCURRENCY:
+//	  Push and Pop are safe for concurrent use.
+//	  Close is idempotent (sync.Once). q.ch is never closed — only q.closed
+//	  signals shutdown. This avoids "send on closed channel" panics.
+//
+//	Phase 2.2: payload is opaque []byte. See queue.go for rationale.
+//
 // ================================================================================
-
 package queue
 
 import (

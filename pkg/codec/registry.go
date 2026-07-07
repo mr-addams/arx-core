@@ -1,33 +1,33 @@
 // ========================== Module pkg/codec/registry ===================================
-//   Named registry of codecs. Each codec implementation registers itself via
-//   init() so a decode-processor (or future encode-sink) can pick a codec by
-//   name from YAML config without a hard-coded switch.
 //
-//   Mirrors the pattern of pkg/source/http/adapters/registry.go
-//   (Flow 070) and pkg/processor/registry.go (Flow 070 / Task 1.1.6) —
-//   the generic core (store + mutex + Register/Get/Names) lives in
-//   pkg/pluginregistry, the thin host wrapper here supplies the
-//   codec-specific Names/Build/Has surface.
+//	Named registry of codecs. Each codec implementation registers itself via
+//	init() so a decode-processor (or future encode-sink) can pick a codec by
+//	name from YAML config without a hard-coded switch.
 //
-//   WHAT IS HERE:
-//     Register  — called from init() of each codec file (json.go, plain.go).
-//     Build     — instantiate a codec by name. Returns a Codec interface
-//                 so the caller does not need to know whether the
-//                 registration is a Codec, a Decoder-only, or an
-//                 Encoder-only value.
-//     Names     — sorted list of registered codec names.
-//     Has       — boolean lookup (cheaper than Build for validation).
+//	Mirrors the pattern of pkg/source/http/adapters/registry.go
+//	(Flow 070) and pkg/processor/registry.go (Flow 070 / Task 1.1.6) —
+//	the generic core (store + mutex + Register/Get/Names) lives in
+//	pkg/pluginregistry, the thin host wrapper here supplies the
+//	codec-specific Names/Build/Has surface.
 //
-//   WHAT IS NOT HERE:
-//     Codec implementations — each self-registers via init().
-//     Per-topic routing, decode-failure drop policy, wildcard matching —
-//     those live in pkg/processor/mqttdecode (Phase 8 of Flow 008).
+//	WHAT IS HERE:
+//	  Register  — called from init() of each codec file (json.go, plain.go).
+//	  Build     — instantiate a codec by name. Returns a Codec interface
+//	              so the caller does not need to know whether the
+//	              registration is a Codec, a Decoder-only, or an
+//	              Encoder-only value.
+//	  Names     — sorted list of registered codec names.
+//	  Has       — boolean lookup (cheaper than Build for validation).
 //
-//   DEPENDENCY RULE:
-//     pkg/codec → stdlib + pkg/pluginregistry. No import of internal/ —
-//     external developers must be able to add new codecs without touching
-//     this package.
-
+//	WHAT IS NOT HERE:
+//	  Codec implementations — each self-registers via init().
+//	  Per-topic routing, decode-failure drop policy, wildcard matching —
+//	  those live in pkg/processor/mqttdecode (Phase 8 of Flow 008).
+//
+//	DEPENDENCY RULE:
+//	  pkg/codec → stdlib + pkg/pluginregistry. No import of internal/ —
+//	  external developers must be able to add new codecs without touching
+//	  this package.
 package codec
 
 import (

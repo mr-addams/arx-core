@@ -1,17 +1,17 @@
 // ========================== Module pkg/detector/params ==================================
-//   Helper functions for extracting typed values from DetectorConfig.Params.
 //
-//   yaml.v3 parses map[string]interface{} values as Go native types:
-//     integers  → int
-//     floats    → float64
-//     booleans  → bool
-//     strings   → string
-//     sequences → []interface{}
-//   These helpers handle all realistic type variants so factories stay clean.
+//	Helper functions for extracting typed values from DetectorConfig.Params.
 //
-//   All helpers return the provided default when the key is absent or the type
-//   cannot be converted — silent degradation keeps legacy configs working.
-
+//	yaml.v3 parses map[string]interface{} values as Go native types:
+//	  integers  → int
+//	  floats    → float64
+//	  booleans  → bool
+//	  strings   → string
+//	  sequences → []interface{}
+//	These helpers handle all realistic type variants so factories stay clean.
+//
+//	All helpers return the provided default when the key is absent or the type
+//	cannot be converted — silent degradation keeps legacy configs working.
 package detector
 
 import (

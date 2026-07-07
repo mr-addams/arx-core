@@ -2,9 +2,8 @@
 // Accepts log events via HTTP/HTTPS in various cloud formats.
 // Supports push (webhook) and pull (polling) modes with protocol-specific adapters.
 //
-//   Phase 2.2 (Flow 083 / RESOLVED-Q9): emits *plugin.Event with parser-owned
-//   LogEntry as Payload (built via WrapLogEntry).
-
+//	Phase 2.2 (Flow 083 / RESOLVED-Q9): emits *plugin.Event with parser-owned
+//	LogEntry as Payload (built via WrapLogEntry).
 package http
 
 import (

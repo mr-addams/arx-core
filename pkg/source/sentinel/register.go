@@ -1,7 +1,7 @@
 // ========================== pkg/source/sentinel — Registration ============================
-//   Self-registering source plugin entry point.
-//   Регистрирует "sentinel" как input type в pkg/source registry.
-
+//
+//	Self-registering source plugin entry point.
+//	Registers "sentinel" as an input type in the pkg/source registry.
 package sentinel
 
 import (
@@ -9,16 +9,16 @@ import (
 	pkgsource "github.com/mr-addams/arx-core/pkg/source"
 )
 
-// init регистрирует "sentinel" source в глобальном registry.
-// Вызывается автоматически при импорте пакета.
+// init registers the "sentinel" source in the global registry.
+// Called automatically when the package is imported.
 //
 // Factory:
 //
-//	cfg.Addr   → "ncs://<queue-name>" (имя NCS-очереди)
+//	cfg.Addr   → "ncs://<queue-name>" (NCS queue name)
 //	cfg.Mode   → "" (default, opaque ThreatEvent) | "raw" (decoded *parser.LogEntry) — see MODE in source.go
-//	opts.LogFn → log callback (nil допустим)
+//	opts.LogFn → log callback (nil is allowed)
 //
-// BuildOptions.Parser игнорируется — sentinel-threat уже структура, parser не нужен.
+// BuildOptions.Parser is ignored — sentinel-threat is already structured, no parser is needed.
 func init() {
 	pkgsource.Register("sentinel", func(cfg pkgsource.InputConfig, opts pkgsource.BuildOptions) (plugin.Source, error) {
 		return New(cfg.Addr, cfg.Mode, opts.LogFn)

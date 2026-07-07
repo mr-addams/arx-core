@@ -1,18 +1,18 @@
 // ====== Module: pkg/sink/sentinel — Sentinel Threat Sink ======
-//   Writes pipeline events to the NCS bridge via executor queue.
-//   Acts as a bridge: receives events from the pipeline and enqueues them
-//   for asynchronous processing by a downstream executor that reads from
-//   the same named queue.
-//   Implements back-pressure: drops events silently when the queue is full.
 //
-//   Gate B (Flow 083 / Task 3.3 / RESOLVED-D):
-//   - The sink consumes the generic *plugin.Event. It serializes via an
-//     injected Formatter (interface from pkg/sink/format) and pushes the
-//     resulting bytes onto the NCS queue. Core owns the bridge, the
-//     transport, and the lifecycle; product owns the wire format.
-//   - Gate A type-assert on Event.Payload was removed; the Formatter impl
-//     (a product-side formatter) owns the type-assertion.
-
+//	Writes pipeline events to the NCS bridge via executor queue.
+//	Acts as a bridge: receives events from the pipeline and enqueues them
+//	for asynchronous processing by a downstream executor that reads from
+//	the same named queue.
+//	Implements back-pressure: drops events silently when the queue is full.
+//
+//	Gate B (Flow 083 / Task 3.3 / RESOLVED-D):
+//	- The sink consumes the generic *plugin.Event. It serializes via an
+//	  injected Formatter (interface from pkg/sink/format) and pushes the
+//	  resulting bytes onto the NCS queue. Core owns the bridge, the
+//	  transport, and the lifecycle; product owns the wire format.
+//	- Gate A type-assert on Event.Payload was removed; the Formatter impl
+//	  (a product-side formatter) owns the type-assertion.
 package sentinel
 
 import (

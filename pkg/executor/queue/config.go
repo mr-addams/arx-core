@@ -1,8 +1,9 @@
 // ========================== Module: queue/config ================================
-//   Configuration types for pluggable queue backends.
-//   QueueConfig is embedded in ExecutorSourceRef for per-source queue selection.
+//
+//	Configuration types for pluggable queue backends.
+//	QueueConfig is embedded in ExecutorSourceRef for per-source queue selection.
+//
 // ================================================================================
-
 package queue
 
 // QueueType identifies the queue backend implementation.

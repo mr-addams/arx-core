@@ -1,14 +1,14 @@
 // ========================== pkg/execplugin — ExecExecutor ================================
-//   Executor that delegates enforcement actions to an external plugin process.
 //
-//   WHAT IS HERE:
-//     - ExecExecutor — implements plugin.Executor using subprocess communication
-//     - Serialization of ExecuteRequest and deserialization of ExecuteResponse
+//	Executor that delegates enforcement actions to an external plugin process.
 //
-//   WHAT IS NOT HERE:
-//     - ManagedProcess lifecycle (process.go)
-//     - Protocol message types (protocol.go)
-
+//	WHAT IS HERE:
+//	  - ExecExecutor — implements plugin.Executor using subprocess communication
+//	  - Serialization of ExecuteRequest and deserialization of ExecuteResponse
+//
+//	WHAT IS NOT HERE:
+//	  - ManagedProcess lifecycle (process.go)
+//	  - Protocol message types (protocol.go)
 package execplugin
 
 import (

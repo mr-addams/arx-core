@@ -1,21 +1,21 @@
 // ========================== pkg/source/file — FileSource =====================================
-//   Reads access log lines from a file using tail-like following.
-//   Parses each line with a Parser and sends *plugin.Event to the pipeline.
-//   Supports log rotation via inotify (TailReader).
 //
-//   WHAT IS HERE:
-//     FileSource — plugin.Source implementation that tails a file
-//     NewFileSource — constructor
+//	Reads access log lines from a file using tail-like following.
+//	Parses each line with a Parser and sends *plugin.Event to the pipeline.
+//	Supports log rotation via inotify (TailReader).
 //
-//   WHAT IS NOT HERE:
-//     manifest.go — PluginID, Role, DataType declarations
-//     arx-core/pkg/tail — platform-specific file tailing (inotify/FSEvents)
+//	WHAT IS HERE:
+//	  FileSource — plugin.Source implementation that tails a file
+//	  NewFileSource — constructor
 //
-//   Phase 2.2 (Flow 083 / RESOLVED-Q9): the source emits *plugin.Event with
-//   the parser-owned LogEntry as Payload (built via WrapLogEntry). Envelope
-//   fields Source / SourceType / Stream / Timestamp are filled by the source;
-//   Level is left empty (downstream scoring fills later).
-
+//	WHAT IS NOT HERE:
+//	  manifest.go — PluginID, Role, DataType declarations
+//	  arx-core/pkg/tail — platform-specific file tailing (inotify/FSEvents)
+//
+//	Phase 2.2 (Flow 083 / RESOLVED-Q9): the source emits *plugin.Event with
+//	the parser-owned LogEntry as Payload (built via WrapLogEntry). Envelope
+//	fields Source / SourceType / Stream / Timestamp are filled by the source;
+//	Level is left empty (downstream scoring fills later).
 package file
 
 import (

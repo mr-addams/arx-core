@@ -1,33 +1,33 @@
 // ========================== pkg/rule/lexer — token types =================================
-//   WHAT IS HERE:
-//     - TokenKind — closed enum of every token the lexer can emit (D14). Bumping the
-//       enum is a breaking change to the parser (B2); do NOT add kinds speculatively.
-//     - Token — the value carrier. One struct per token; payload fields (Value / Bytes /
-//       Bool) are valid only for the corresponding Kind — the lexer always sets them
-//       to their zero value otherwise so callers can rely on a stable shape.
-//     - TokenKind.String() — stable lowercase diagnostic name. Mirrors the Kind.String()
-//       pattern in pkg/rule/types.go.
-//     - IsReserved() — exported lookup for the parser to share. Reserved words are the
-//       operator keywords (and, or, not, in, eq, ne, lt, le, gt, ge, contains,
-//       starts_with, ends_with, matches, wildcard, strict). true / false are TBool, NOT
-//       TKeyword, so they are NOT in this set.
-//     - Error() — helper to build a TError token at a given source position; reused
-//       by the lexer internally and exposed for tests / future parser-driven diagnostics.
 //
-//   WHAT IS NOT HERE:
-//     - The lexer state machine (lexer.go).
-//     - Source-to-token conversion (Lex in lexer.go).
-//     - Any semantic validation — duration strings, RFC3339 timestamps, IP addresses,
-//       and CIDR ranges are validated by the parser / compiler, NOT here. The lexer
-//       only enforces lexical well-formedness.
+//	WHAT IS HERE:
+//	  - TokenKind — closed enum of every token the lexer can emit (D14). Bumping the
+//	    enum is a breaking change to the parser (B2); do NOT add kinds speculatively.
+//	  - Token — the value carrier. One struct per token; payload fields (Value / Bytes /
+//	    Bool) are valid only for the corresponding Kind — the lexer always sets them
+//	    to their zero value otherwise so callers can rely on a stable shape.
+//	  - TokenKind.String() — stable lowercase diagnostic name. Mirrors the Kind.String()
+//	    pattern in pkg/rule/types.go.
+//	  - IsReserved() — exported lookup for the parser to share. Reserved words are the
+//	    operator keywords (and, or, not, in, eq, ne, lt, le, gt, ge, contains,
+//	    starts_with, ends_with, matches, wildcard, strict). true / false are TBool, NOT
+//	    TKeyword, so they are NOT in this set.
+//	  - Error() — helper to build a TError token at a given source position; reused
+//	    by the lexer internally and exposed for tests / future parser-driven diagnostics.
 //
-//   DEPENDENCY RULE:
-//     stdlib only (D2). No external imports beyond what the Go standard library ships.
+//	WHAT IS NOT HERE:
+//	  - The lexer state machine (lexer.go).
+//	  - Source-to-token conversion (Lex in lexer.go).
+//	  - Any semantic validation — duration strings, RFC3339 timestamps, IP addresses,
+//	    and CIDR ranges are validated by the parser / compiler, NOT here. The lexer
+//	    only enforces lexical well-formedness.
 //
-//   CONCURRENCY:
-//     Token is a plain value type. TokenKind is a typed uint8 constant enum.
-//     Tokens may be shared across goroutines without synchronization.
-
+//	DEPENDENCY RULE:
+//	  stdlib only (D2). No external imports beyond what the Go standard library ships.
+//
+//	CONCURRENCY:
+//	  Token is a plain value type. TokenKind is a typed uint8 constant enum.
+//	  Tokens may be shared across goroutines without synchronization.
 package lexer
 
 import "strconv"

@@ -1,40 +1,40 @@
 // ========================== pkg/rule/compiler — timestamp functions ===========================
-//   Timestamp family for the v0.3.0 function registry (DECISION D16, Group E — Task E2).
 //
-//   This file registers the time functions:
+//	Timestamp family for the v0.3.0 function registry (DECISION D16, Group E — Task E2).
 //
-//     now()                       -> timestamp   (allocating; time.Now + Value copy)
-//     unix_time(ts:timestamp)       -> int          (alloc-free; NewInt is value-typed)
-//     format_time(ts, layout)     -> string       (allocating; time.Format returns a new string)
+//	This file registers the time functions:
 //
-//   TIME REPRESENTATION:
-//     The rule engine stores timestamps as time.Time and durations as
-//     time.Duration. now() returns the current wall-clock time at eval time; it
-//     is intentionally non-deterministic and is best used for relative checks
-//     against other timestamps or for logging.
+//	  now()                       -> timestamp   (allocating; time.Now + Value copy)
+//	  unix_time(ts:timestamp)       -> int          (alloc-free; NewInt is value-typed)
+//	  format_time(ts, layout)     -> string       (allocating; time.Format returns a new string)
 //
-//   FORMAT CONTRACT:
-//     format_time passes the layout argument through to Go's time.Format. The
-//     caller is responsible for providing a valid reference layout
-//     ("Mon Jan 2 15:04:05 MST 2006"). The engine does NOT validate layouts in
-//     advance and does NOT error on a non-reference layout: Go's parser is
-//     permissive and will produce some deterministic string for any input.
-//     Malformed layouts are therefore caller error, surfaced as an unexpected
-//     formatted result rather than a runtime panic or compile error.
+//	TIME REPRESENTATION:
+//	  The rule engine stores timestamps as time.Time and durations as
+//	  time.Duration. now() returns the current wall-clock time at eval time; it
+//	  is intentionally non-deterministic and is best used for relative checks
+//	  against other timestamps or for logging.
 //
-//   WHAT IS NOT HERE:
-//     - IP / coercion / string functions — they live in adjacent files.
-//     - The function registry itself — functions.go.
+//	FORMAT CONTRACT:
+//	  format_time passes the layout argument through to Go's time.Format. The
+//	  caller is responsible for providing a valid reference layout
+//	  ("Mon Jan 2 15:04:05 MST 2006"). The engine does NOT validate layouts in
+//	  advance and does NOT error on a non-reference layout: Go's parser is
+//	  permissive and will produce some deterministic string for any input.
+//	  Malformed layouts are therefore caller error, surfaced as an unexpected
+//	  formatted result rather than a runtime panic or compile error.
 //
-//   DEPENDENCY RULE:
-//     stdlib only (D2): time. Plus sibling pkg/rule (Value / Kind).
+//	WHAT IS NOT HERE:
+//	  - IP / coercion / string functions — they live in adjacent files.
+//	  - The function registry itself — functions.go.
 //
-//   ALLOCATION CONTRACT (D16 §4):
-//     now() and format_time() are marked Allocating=true because they produce a
-//     new time.Time or a new string per call. unix_time() is marked
-//     Allocating=false because ts.Unix() is a header read and NewInt returns a
-//     struct-valued Value with no engine-side heap bookkeeping.
-
+//	DEPENDENCY RULE:
+//	  stdlib only (D2): time. Plus sibling pkg/rule (Value / Kind).
+//
+//	ALLOCATION CONTRACT (D16 §4):
+//	  now() and format_time() are marked Allocating=true because they produce a
+//	  new time.Time or a new string per call. unix_time() is marked
+//	  Allocating=false because ts.Unix() is a header read and NewInt returns a
+//	  struct-valued Value with no engine-side heap bookkeeping.
 package compiler
 
 import (

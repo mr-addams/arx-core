@@ -7,20 +7,20 @@
 // configuration errors before the sink starts sending HTTP requests.
 //
 // Decisions that affect the contents of this file:
-//   • Decision 10  — maxBatchSize = 1000 (Datadog's external limit on
+//   - Decision 10  — maxBatchSize = 1000 (Datadog's external limit on
 //     POST /api/v2/logs). Exceeding it → parseConfig error, not a clamp
 //     and not a silent split. The error message names the limit explicitly.
-//   • Decision 11  — DatadogGzip defaults to false (operator opt-in),
+//   - Decision 11  — DatadogGzip defaults to false (operator opt-in),
 //     parity with Loki/Splunk. Datadog recommends gzip, but this is a
 //     deliberate decision: compatibility with the operator's existing
 //     configs and predictable traffic.
-//   • Decision 13  — the URL is set as a whole (including the regional
+//   - Decision 13  — the URL is set as a whole (including the regional
 //     host), the parser only checks the http:// or https:// prefix.
 //
 // NOT here:
-//   • HTTP/network logic (Task 10.10).
-//   • Sink registration in the registry (Task 10.10).
-//   • README (separate task).
+//   - HTTP/network logic (Task 10.10).
+//   - Sink registration in the registry (Task 10.10).
+//   - README (separate task).
 //
 // Coupled TLS fields: DatadogTLSCert ↔ DatadogTLSKey (both or neither),
 // DatadogCACert is independent. Same scheme as in loki/config.go and
@@ -30,7 +30,6 @@
 // ("env:prod,team:sre") — this is Datadog's own format for ddtags.
 // In sink.go it will be copied into the log object's ddtags field
 // as-is; splitting it into a map/slice is Datadog API's concern, not ours.
-
 package datadog
 
 import (

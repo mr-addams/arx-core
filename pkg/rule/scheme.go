@@ -1,48 +1,48 @@
 // ========================== pkg/rule — Scheme / Catalog ===================================
-//   Catalog is the runtime registry of every field known to the engine. It is append-only
-//   after startup (DECISION D6, "Catalog is the global, all-loaded-plugins registry"):
-//   once a field is registered it stays for the lifetime of the process — there is no
-//   Unregister. A plan compiled against an older Catalog revision stays valid until the
-//   plan itself is recompiled (D13).
 //
-//   Scheme is the per-use-case projection of a Catalog (D6, D9). It is an immutable
-//   snapshot: the fields known at the moment of Project(...) are frozen, and subsequent
-//   Register calls into the source Catalog have no effect on a Scheme created before
-//   them. Multiple Schemes can coexist — one per profile ("waf", "syslog-anomaly", ...)
-//   each carrying the FieldInfo set the profile is allowed to reference.
+//	Catalog is the runtime registry of every field known to the engine. It is append-only
+//	after startup (DECISION D6, "Catalog is the global, all-loaded-plugins registry"):
+//	once a field is registered it stays for the lifetime of the process — there is no
+//	Unregister. A plan compiled against an older Catalog revision stays valid until the
+//	plan itself is recompiled (D13).
 //
-//   WHAT IS HERE:
-//     - FieldType — type alias re-exported from pkg/plugin (DECISION D8.1). The canonical
-//       definition lives in pkg/plugin/manifest.go next to FieldDecl; pkg/rule carries
-//       an alias and the constant block so existing callers (compiler, parser, evaluator,
-//       tests, future builder) keep compiling without importing pkg/plugin. A
-//       rule.FieldType IS a plugin.FieldType (same identity, not just convertible).
-//     - FieldInfo — Namespace + Name + Type triple, the unit of registration and
-//       projection.
-//     - Catalog — thread-safe Registry (D6, D13): Register / Fields / Has / Revision.
-//     - Scheme — immutable snapshot, the unit of compilation (D9).
+//	Scheme is the per-use-case projection of a Catalog (D6, D9). It is an immutable
+//	snapshot: the fields known at the moment of Project(...) are frozen, and subsequent
+//	Register calls into the source Catalog have no effect on a Scheme created before
+//	them. Multiple Schemes can coexist — one per profile ("waf", "syslog-anomaly", ...)
+//	each carrying the FieldInfo set the profile is allowed to reference.
 //
-//   WHAT IS NOT HERE:
-//     - Parser / compiler that consumes Scheme (Group B / C).
-//     - RuleSet built on top of Scheme (E1).
-//     - Builder glue for ergonomic registration from a Manifest (E2).
-//     - HTTP / syslog / <custom> resolvers — owned by their plugins, not Core (D3, D7).
-//     - Any non-stdlib dependency (D2).
+//	WHAT IS HERE:
+//	  - FieldType — type alias re-exported from pkg/plugin (DECISION D8.1). The canonical
+//	    definition lives in pkg/plugin/manifest.go next to FieldDecl; pkg/rule carries
+//	    an alias and the constant block so existing callers (compiler, parser, evaluator,
+//	    tests, future builder) keep compiling without importing pkg/plugin. A
+//	    rule.FieldType IS a plugin.FieldType (same identity, not just convertible).
+//	  - FieldInfo — Namespace + Name + Type triple, the unit of registration and
+//	    projection.
+//	  - Catalog — thread-safe Registry (D6, D13): Register / Fields / Has / Revision.
+//	  - Scheme — immutable snapshot, the unit of compilation (D9).
 //
-//   DEPENDENCY RULE:
-//     pkg/rule → stdlib only, plus sibling arx-core/pkg/plugin for the Event boundary
-//     referenced by FieldResolver (resolver.go) AND for the canonical FieldType
-//     definition (D8.1). Catalog and Scheme themselves never touch pkg/plugin — they
-//     are pure data.
+//	WHAT IS NOT HERE:
+//	  - Parser / compiler that consumes Scheme (Group B / C).
+//	  - RuleSet built on top of Scheme (E1).
+//	  - Builder glue for ergonomic registration from a Manifest (E2).
+//	  - HTTP / syslog / <custom> resolvers — owned by their plugins, not Core (D3, D7).
+//	  - Any non-stdlib dependency (D2).
 //
-//   CONCURRENCY:
-//     - Register holds the write lock and bumps an atomic Revision counter, so
-//       concurrent Readers (Fields / Has / Revision) never block on the lock just to
-//       read the counter.
-//     - Fields() / Has() / Revision() / Project(...) hold the read lock.
-//     - Scheme is constructed under the read lock and is immutable thereafter — it
-//       may be passed across goroutines without coordination.
-
+//	DEPENDENCY RULE:
+//	  pkg/rule → stdlib only, plus sibling arx-core/pkg/plugin for the Event boundary
+//	  referenced by FieldResolver (resolver.go) AND for the canonical FieldType
+//	  definition (D8.1). Catalog and Scheme themselves never touch pkg/plugin — they
+//	  are pure data.
+//
+//	CONCURRENCY:
+//	  - Register holds the write lock and bumps an atomic Revision counter, so
+//	    concurrent Readers (Fields / Has / Revision) never block on the lock just to
+//	    read the counter.
+//	  - Fields() / Has() / Revision() / Project(...) hold the read lock.
+//	  - Scheme is constructed under the read lock and is immutable thereafter — it
+//	    may be passed across goroutines without coordination.
 package rule
 
 import (

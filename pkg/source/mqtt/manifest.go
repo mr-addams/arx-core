@@ -1,27 +1,27 @@
 // ========================== Module: MQTT Manifest =========================================
-//   Declares the static Manifest for the MQTT source plugin.
 //
-//   WHAT IS HERE:
-//     Manifest() plugin.Manifest — describes the data contract of the MQTT
-//     source regardless of mode (broker or client). The same PluginID is used
-//     for both modes; runtime dispatch on Mode happens in Phase 5/7.
+//	Declares the static Manifest for the MQTT source plugin.
 //
-//   WHAT IS NOT HERE:
-//     The actual Source implementation (Run/Close) and the Factory wiring
-//     (Register/RegisterManifest via init). Those land in broker.go/client.go
-//     in Phases 5/7 respectively.
+//	WHAT IS HERE:
+//	  Manifest() plugin.Manifest — describes the data contract of the MQTT
+//	  source regardless of mode (broker or client). The same PluginID is used
+//	  for both modes; runtime dispatch on Mode happens in Phase 5/7.
 //
-//   DATA CONTRACT NOTES:
-//     InputType is TypeNone because the MQTT source is a producer — it has no
-//     upstream consumer of its own. OutputType is TypeRawLog: MQTT PUBLISH
-//     payloads are raw bytes (post-decode work happens in a downstream
-//     decode-processor, see Phase 8), and TypeRawLog is the closest existing
-//     DataType for "raw bytes off the wire" (per Decision 16 / Phase 4 brief).
+//	WHAT IS NOT HERE:
+//	  The actual Source implementation (Run/Close) and the Factory wiring
+//	  (Register/RegisterManifest via init). Those land in broker.go/client.go
+//	  in Phases 5/7 respectively.
 //
-//     Produces includes Envelope.Metadata (Decision 6 / Phase 3) so downstream
-//     decode-processors can declare Consumes{"Metadata"} and the field-level
-//     validator will accept the wiring.
-
+//	DATA CONTRACT NOTES:
+//	  InputType is TypeNone because the MQTT source is a producer — it has no
+//	  upstream consumer of its own. OutputType is TypeRawLog: MQTT PUBLISH
+//	  payloads are raw bytes (post-decode work happens in a downstream
+//	  decode-processor, see Phase 8), and TypeRawLog is the closest existing
+//	  DataType for "raw bytes off the wire" (per Decision 16 / Phase 4 brief).
+//
+//	  Produces includes Envelope.Metadata (Decision 6 / Phase 3) so downstream
+//	  decode-processors can declare Consumes{"Metadata"} and the field-level
+//	  validator will accept the wiring.
 package mqtt
 
 import (

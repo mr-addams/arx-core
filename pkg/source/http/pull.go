@@ -1,7 +1,6 @@
 // ====== Module: HTTP Pull Client ======
 // Implements HTTP polling client for pulling logs from external sources.
 // Periodically fetches from URL, decodes via protocol adapter, sends to pipeline.
-
 package http
 
 import (

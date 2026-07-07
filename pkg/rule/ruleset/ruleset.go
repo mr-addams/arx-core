@@ -1,77 +1,77 @@
 // ========================== pkg/rule — RuleSet (Task E1) ===================================
-//   RuleSet is the named, mutable, thread-safe collection of compiled rule expressions
-//   built on top of the catalog / scheme / compiler pipeline (DECISION D13). It is the
-//   runtime lifecycle owner of rules in arx-core: product plugins embed a RuleSet, Add
-//   / Remove / Replace rules as their configuration changes, and call Match for every
-//   event to obtain a predicate verdict (the engine never performs the action itself —
-//   D12).
 //
-//   WHAT IS HERE:
-//     - RuleInfo — public snapshot row: {Name, Expression}.
-//     - RuleSet — the typed collection with New / Add / Remove / Replace / Match /
-//       Rules / Stats.
-//     - compiledRule — unexported slot holding Name, source text, immutable *Plan, and
-//       a monotonically increasing atomic match counter.
-//     - ErrRuleExists, ErrRuleNotFound — public error sentinels for Add / Replace.
-//     - compileExpr — the locked, lex → parse → compile pipeline used by both
-//       Add and Replace. NEVER split across locks (D13: "compile under lock").
+//	RuleSet is the named, mutable, thread-safe collection of compiled rule expressions
+//	built on top of the catalog / scheme / compiler pipeline (DECISION D13). It is the
+//	runtime lifecycle owner of rules in arx-core: product plugins embed a RuleSet, Add
+//	/ Remove / Replace rules as their configuration changes, and call Match for every
+//	event to obtain a predicate verdict (the engine never performs the action itself —
+//	D12).
 //
-//   WHAT IS NOT HERE:
-//     - Builder helpers / fluent registration — owned by Task E2 (builder.go).
-//     - HTTP/syslog/<custom> resolvers — owned by embedding plugins (D3).
-//     - Action mapping (pass / drop / enrich) — plugin concern; RuleSet.Match returns
-//       (name, matched bool) only (D12).
-//     - Plan.Rev staleness detection at Match time — the engine surfaces a stale plan
-//       by returning false; downstream detection (via Plan.Rev vs Scheme.Revision())
-//       is the engine's responsibility, not RuleSet's (D13: "live Catalog mutations are
-//       detected via Plan.Rev vs Scheme.Revision() at the engine level, NOT by RuleSet
-//       auto-recompiling").
+//	WHAT IS HERE:
+//	  - RuleInfo — public snapshot row: {Name, Expression}.
+//	  - RuleSet — the typed collection with New / Add / Remove / Replace / Match /
+//	    Rules / Stats.
+//	  - compiledRule — unexported slot holding Name, source text, immutable *Plan, and
+//	    a monotonically increasing atomic match counter.
+//	  - ErrRuleExists, ErrRuleNotFound — public error sentinels for Add / Replace.
+//	  - compileExpr — the locked, lex → parse → compile pipeline used by both
+//	    Add and Replace. NEVER split across locks (D13: "compile under lock").
 //
-//   DEPENDENCY RULE (D2):
-//     stdlib only, plus sibling pkg/rule (parent — for Catalog, Scheme, FieldResolver,
-//     Value), sibling pkg/rule/compiler (Plan, Compiler, CompileError), sibling
-//     pkg/rule/parser (Parse → AST), and sibling pkg/plugin (Event boundary, used
-//     by Match). The lexer is encapsulated inside parser.Parse — the RuleSet never
-//     imports pkg/rule/lexer directly.
+//	WHAT IS NOT HERE:
+//	  - Builder helpers / fluent registration — owned by Task E2 (builder.go).
+//	  - HTTP/syslog/<custom> resolvers — owned by embedding plugins (D3).
+//	  - Action mapping (pass / drop / enrich) — plugin concern; RuleSet.Match returns
+//	    (name, matched bool) only (D12).
+//	  - Plan.Rev staleness detection at Match time — the engine surfaces a stale plan
+//	    by returning false; downstream detection (via Plan.Rev vs Scheme.Revision())
+//	    is the engine's responsibility, not RuleSet's (D13: "live Catalog mutations are
+//	    detected via Plan.Rev vs Scheme.Revision() at the engine level, NOT by RuleSet
+//	    auto-recompiling").
 //
-//   LOCATION — note for reviewers:
-//     RuleSet lives in the subpackage `pkg/rule/ruleset` rather than directly in
-//     `pkg/rule` for the same reason compiler.go is in a subpackage: pkg/rule/
-//     compiler imports pkg/rule (for Kind, FieldType, Scheme), and pkg/rule/parser
-//     also imports pkg/rule (for Value). Putting RuleSet inside pkg/rule would
-//     require pkg/rule to import pkg/rule/compiler and pkg/rule/parser, closing
-//     the cycle. As with the compiler subpackage, a future cleanup that lifts
-//     Value/Kind to a stdlib-only leaf package can hoist RuleSet back to pkg/rule;
-//     the public API is package-agnostic via type aliases declared in the parent
-//     package (RuleSet = ruleset.RuleSet, etc.), so consumers see a single name
-//     either way.
+//	DEPENDENCY RULE (D2):
+//	  stdlib only, plus sibling pkg/rule (parent — for Catalog, Scheme, FieldResolver,
+//	  Value), sibling pkg/rule/compiler (Plan, Compiler, CompileError), sibling
+//	  pkg/rule/parser (Parse → AST), and sibling pkg/plugin (Event boundary, used
+//	  by Match). The lexer is encapsulated inside parser.Parse — the RuleSet never
+//	  imports pkg/rule/lexer directly.
 //
-//   CONCURRENCY (D13):
-//     The internal `rules` slice is guarded by a sync.RWMutex:
-//       - Match / Rules / Stats hold the read lock for the duration of the operation.
-//       - Add / Remove / Replace compile the expression WITHOUT holding the lock,
-//         then acquire the write lock only for the duplicate-check and slice mutation.
+//	LOCATION — note for reviewers:
+//	  RuleSet lives in the subpackage `pkg/rule/ruleset` rather than directly in
+//	  `pkg/rule` for the same reason compiler.go is in a subpackage: pkg/rule/
+//	  compiler imports pkg/rule (for Kind, FieldType, Scheme), and pkg/rule/parser
+//	  also imports pkg/rule (for Value). Putting RuleSet inside pkg/rule would
+//	  require pkg/rule to import pkg/rule/compiler and pkg/rule/parser, closing
+//	  the cycle. As with the compiler subpackage, a future cleanup that lifts
+//	  Value/Kind to a stdlib-only leaf package can hoist RuleSet back to pkg/rule;
+//	  the public API is package-agnostic via type aliases declared in the parent
+//	  package (RuleSet = ruleset.RuleSet, etc.), so consumers see a single name
+//	  either way.
 //
-//     Why compile outside the write lock:
-//       Compile is pure and read-only against the immutable Scheme, so it is safe to
-//       run concurrently with other Adds or concurrent Matches. The write lock is
-//       taken only for the brief publish step, minimising contention on the hot path.
-//       Atomicity is preserved: if compileExpr returns an error, the lock is never
-//       taken and the existing rules slice is untouched (bad expression leaves the set
-//       unchanged; bad Replace expression leaves the old rule in place). If profiling
-//       later shows contention on the publish step itself, a per-slot CAS is the next
-//       logical optimisation; the public API does not change.
+//	CONCURRENCY (D13):
+//	  The internal `rules` slice is guarded by a sync.RWMutex:
+//	    - Match / Rules / Stats hold the read lock for the duration of the operation.
+//	    - Add / Remove / Replace compile the expression WITHOUT holding the lock,
+//	      then acquire the write lock only for the duplicate-check and slice mutation.
 //
-//     Match increments the matched rule's counter via sync/atomic.Uint64.Add. The
-//     counter lives on the compiledRule slot, accessed through the slice head pointer
-//     loaded under the read lock. Read lock + atomic add is race-free: the slice head
-//     is stable across the RLock, and the counter is a separate atomic word.
+//	  Why compile outside the write lock:
+//	    Compile is pure and read-only against the immutable Scheme, so it is safe to
+//	    run concurrently with other Adds or concurrent Matches. The write lock is
+//	    taken only for the brief publish step, minimising contention on the hot path.
+//	    Atomicity is preserved: if compileExpr returns an error, the lock is never
+//	    taken and the existing rules slice is untouched (bad expression leaves the set
+//	    unchanged; bad Replace expression leaves the old rule in place). If profiling
+//	    later shows contention on the publish step itself, a per-slot CAS is the next
+//	    logical optimisation; the public API does not change.
 //
-//     Compile path: RuleSet caches a single *compiler.Compiler constructed once from
-//     the captured Scheme. The Compiler is immutable (DECISION Group C, C1) and safe
-//     for concurrent use, but every Add / Replace also takes the write lock, so the
-//     cached Compiler is used in series with no parallelism pressure on it.
-
+//	  Match increments the matched rule's counter via sync/atomic.Uint64.Add. The
+//	  counter lives on the compiledRule slot, accessed through the slice head pointer
+//	  loaded under the read lock. Read lock + atomic add is race-free: the slice head
+//	  is stable across the RLock, and the counter is a separate atomic word.
+//
+//	  Compile path: RuleSet caches a single *compiler.Compiler constructed once from
+//	  the captured Scheme. The Compiler is immutable (DECISION Group C, C1) and safe
+//	  for concurrent use, but every Add / Replace also takes the write lock, so the
+//	  cached Compiler is used in series with no parallelism pressure on it.
 package ruleset
 
 import (

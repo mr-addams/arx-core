@@ -1,32 +1,32 @@
 // ========================== Module pkg/sink/registry ==================================
-//   Central registry for named sink factories.
-//   Each sink implementation registers itself via init() so the pipeline can
-//   instantiate sinks by name from YAML config without a hard-coded factory list.
 //
-//   WHAT IS HERE:
-//     SinkConfig      — runtime config passed to Factory (independent type, not from internal/)
-//     Factory         — constructor signature: (ctx, SinkConfig) → Sink
-//     Register        — called from init() of each sink file
-//     Build           — instantiate by cfg.Type, propagating ctx
-//     Names           — sorted list of registered names
+//	Central registry for named sink factories.
+//	Each sink implementation registers itself via init() so the pipeline can
+//	instantiate sinks by name from YAML config without a hard-coded factory list.
 //
-//   WHAT IS NOT HERE:
-//     Sink implementations (file.go, stdout.go, ...) — each self-registers via init()
-//     main.go bridging — main.go converts config.SinkConfig → SinkConfig
+//	WHAT IS HERE:
+//	  SinkConfig      — runtime config passed to Factory (independent type, not from internal/)
+//	  Factory         — constructor signature: (ctx, SinkConfig) → Sink
+//	  Register        — called from init() of each sink file
+//	  Build           — instantiate by cfg.Type, propagating ctx
+//	  Names           — sorted list of registered names
 //
-//   DEPENDENCY RULE:
-//     This package imports only pkg/plugin, pkg/pluginregistry and stdlib.
-//     No import from internal/ — external developers must be able to use this package.
+//	WHAT IS NOT HERE:
+//	  Sink implementations (file.go, stdout.go, ...) — each self-registers via init()
+//	  main.go bridging — main.go converts config.SinkConfig → SinkConfig
 //
-//   GENERIC CORE (Flow 070 / Task 1.1.3):
-//     Store + mutex + Register/Get/Names/Manifest* are delegated to a singleton
-//     *pluginregistry.Registry[Factory, plugin.Manifest]. The thin Build() wrapper
-//     stays here because its signature is sink-specific (ctx propagation,
-//     lookup by cfg.Type) — this is the "variadic logic stays in wrappers"
-//     rule from Decision 2. The public API is preserved byte-for-byte: every
-//     package-level function still has the same signature, so plugin init()
-//     call-sites (stdout, file, exec, sentinel) compile unchanged.
-
+//	DEPENDENCY RULE:
+//	  This package imports only pkg/plugin, pkg/pluginregistry and stdlib.
+//	  No import from internal/ — external developers must be able to use this package.
+//
+//	GENERIC CORE (Flow 070 / Task 1.1.3):
+//	  Store + mutex + Register/Get/Names/Manifest* are delegated to a singleton
+//	  *pluginregistry.Registry[Factory, plugin.Manifest]. The thin Build() wrapper
+//	  stays here because its signature is sink-specific (ctx propagation,
+//	  lookup by cfg.Type) — this is the "variadic logic stays in wrappers"
+//	  rule from Decision 2. The public API is preserved byte-for-byte: every
+//	  package-level function still has the same signature, so plugin init()
+//	  call-sites (stdout, file, exec, sentinel) compile unchanged.
 package sink
 
 import (

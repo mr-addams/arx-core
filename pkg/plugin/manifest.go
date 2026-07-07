@@ -1,8 +1,8 @@
 // ========================== pkg/plugin — Manifest declaration ==============================
-//   Manifest describes a plugin's identity and data contract for the pipeline framework.
-//   It is populated from the plugin's embedded metadata at registration time and validated
-//   by the pipeline bootstrapper before any data flows.
-
+//
+//	Manifest describes a plugin's identity and data contract for the pipeline framework.
+//	It is populated from the plugin's embedded metadata at registration time and validated
+//	by the pipeline bootstrapper before any data flows.
 package plugin
 
 // ========================== FieldType — field contract mirror of Kind =======================

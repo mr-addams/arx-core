@@ -1,25 +1,25 @@
 // ========================== Module parser/regex ==========================================
-//   Parser for arbitrary text log formats via a Go regex with named capture groups.
-//   Implements the Parser interface.
 //
-//   WHAT IS HERE:
-//     - RegexParser — implements Parser using a user-supplied compiled regex
-//     - NewRegexParser(pattern) — constructor; validates mandatory groups at startup
-//     - Parse(line) — extracts LogEntry from a single log line
+//	Parser for arbitrary text log formats via a Go regex with named capture groups.
+//	Implements the Parser interface.
 //
-//   Named group contract (Decision 1):
-//     Mandatory: remote_addr, time, request, status, bytes_sent
-//     Optional:  http_referer, http_user_agent, real_ip
-//     Unknown groups are silently ignored.
+//	WHAT IS HERE:
+//	  - RegexParser — implements Parser using a user-supplied compiled regex
+//	  - NewRegexParser(pattern) — constructor; validates mandatory groups at startup
+//	  - Parse(line) — extracts LogEntry from a single log line
 //
-//   Time parsing uses the same nginxTimeLayout as CombinedParser.
-//   If the time field does not match nginxTimeLayout, time.Time{} is used —
-//   detectors that do not use time still work.
+//	Named group contract (Decision 1):
+//	  Mandatory: remote_addr, time, request, status, bytes_sent
+//	  Optional:  http_referer, http_user_agent, real_ip
+//	  Unknown groups are silently ignored.
 //
-//   WHAT IS NOT HERE:
-//     - LogEntry struct (parser.go)
-//     - CombinedParser / JSONParser (separate files)
-
+//	Time parsing uses the same nginxTimeLayout as CombinedParser.
+//	If the time field does not match nginxTimeLayout, time.Time{} is used —
+//	detectors that do not use time still work.
+//
+//	WHAT IS NOT HERE:
+//	  - LogEntry struct (parser.go)
+//	  - CombinedParser / JSONParser (separate files)
 package parser
 
 import (

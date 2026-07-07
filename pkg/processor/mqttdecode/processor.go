@@ -1,49 +1,49 @@
 // ========================== pkg/processor/mqttdecode — per-topic codec decode ============
-//   Decode-processor for the MQTT ingress (Family A transport, Decision 1).
-//   Pulls the topic out of Envelope.Metadata["mqtt.topic"] (the canonical key
-//   used by both broker-mode in pkg/source/mqtt/acl_hook.go and client-mode
-//   in pkg/source/mqtt/client.go), picks a codec from the user-supplied
-//   topic → codec-name map, and decodes the raw payload.
 //
-//   This is the producer side of the Decoder/Encoder split in pkg/codec — the
-//   sibling pkg/sink/mqtt will reuse the same registry on the encoder side.
-//   The processor itself is the only piece of arx-core that knows about
-//   "topic → codec" routing; pkg/codec stays transport-neutral (Decision 12).
+//	Decode-processor for the MQTT ingress (Family A transport, Decision 1).
+//	Pulls the topic out of Envelope.Metadata["mqtt.topic"] (the canonical key
+//	used by both broker-mode in pkg/source/mqtt/acl_hook.go and client-mode
+//	in pkg/source/mqtt/client.go), picks a codec from the user-supplied
+//	topic → codec-name map, and decodes the raw payload.
 //
-//   WHAT IS HERE:
-//     - Config — user-supplied routing table (default codec + per-topic map).
-//     - Processor — implements both runtime.LineProcessor and
-//       runtime.LineProcessorFactory in one type, as documented in
-//       pkg/runtime/types.go (engine.go does a type-assert on entry and fails
-//       fast otherwise). Mirrors the pattern of examples/logaggregator/filter.go.
-//     - Build/Reload — one-time resolution of Config into an internal matcher.
-//     - Process — extract topic, resolve codec, decode, wrap into a new Event.
-//     - matcher + rule — the compiled routing table used by the hot path.
+//	This is the producer side of the Decoder/Encoder split in pkg/codec — the
+//	sibling pkg/sink/mqtt will reuse the same registry on the encoder side.
+//	The processor itself is the only piece of arx-core that knows about
+//	"topic → codec" routing; pkg/codec stays transport-neutral (Decision 12).
 //
-//   WHAT IS NOT HERE:
-//     - The actual byte-level MQTT topic matcher from the library — we use a
-//       small hand-rolled matcher (see topicMatch) so this package stays
-//       stdlib-only. Decision 11 explicitly forbids pulling path.Match for
-//       this: MQTT '+'/'#' semantics differ from glob '*'/'**'.
-//     - Decoder/Encoder implementations — those live in pkg/codec and are
-//       pulled in by the host's blank-imports (or the test's blank-imports).
+//	WHAT IS HERE:
+//	  - Config — user-supplied routing table (default codec + per-topic map).
+//	  - Processor — implements both runtime.LineProcessor and
+//	    runtime.LineProcessorFactory in one type, as documented in
+//	    pkg/runtime/types.go (engine.go does a type-assert on entry and fails
+//	    fast otherwise). Mirrors the pattern of examples/logaggregator/filter.go.
+//	  - Build/Reload — one-time resolution of Config into an internal matcher.
+//	  - Process — extract topic, resolve codec, decode, wrap into a new Event.
+//	  - matcher + rule — the compiled routing table used by the hot path.
 //
-//   DEPENDENCY RULE:
-//     pkg/processor/mqttdecode → stdlib + pkg/codec + pkg/plugin + pkg/runtime.
-//     No imports from pkg/source/mqtt, pkg/sink/mqtt, or any transport package:
-//     this processor is reusable for any Family A transport that delivers
-//     events with the "topic" carried in Envelope.Metadata (MQTT is the first
-//     user; future WS-routed or HTTP-routed pipelines can use the same code).
+//	WHAT IS NOT HERE:
+//	  - The actual byte-level MQTT topic matcher from the library — we use a
+//	    small hand-rolled matcher (see topicMatch) so this package stays
+//	    stdlib-only. Decision 11 explicitly forbids pulling path.Match for
+//	    this: MQTT '+'/'#' semantics differ from glob '*'/'**'.
+//	  - Decoder/Encoder implementations — those live in pkg/codec and are
+//	    pulled in by the host's blank-imports (or the test's blank-imports).
 //
-//   MQTT TOPIC-FILTER SEMANTICS (Decision 11):
-//     - '+' matches EXACTLY ONE level (one segment between '/').
-//     - '#' matches ZERO OR MORE remaining levels and MUST be the last segment.
-//     - Segments are delimited by '/'. No other wildcards.
-//     - This is the MQTT 3.1.1/5.0 topic-filter spec; we do NOT match against
-//       MQTT publish-message topic names that contain characters outside the
-//       allowed set, but publish-topics in this codebase are always produced
-//       by mochi-mqtt and the paho client, both of which already validate.
-
+//	DEPENDENCY RULE:
+//	  pkg/processor/mqttdecode → stdlib + pkg/codec + pkg/plugin + pkg/runtime.
+//	  No imports from pkg/source/mqtt, pkg/sink/mqtt, or any transport package:
+//	  this processor is reusable for any Family A transport that delivers
+//	  events with the "topic" carried in Envelope.Metadata (MQTT is the first
+//	  user; future WS-routed or HTTP-routed pipelines can use the same code).
+//
+//	MQTT TOPIC-FILTER SEMANTICS (Decision 11):
+//	  - '+' matches EXACTLY ONE level (one segment between '/').
+//	  - '#' matches ZERO OR MORE remaining levels and MUST be the last segment.
+//	  - Segments are delimited by '/'. No other wildcards.
+//	  - This is the MQTT 3.1.1/5.0 topic-filter spec; we do NOT match against
+//	    MQTT publish-message topic names that contain characters outside the
+//	    allowed set, but publish-topics in this codebase are always produced
+//	    by mochi-mqtt and the paho client, both of which already validate.
 package mqttdecode
 
 import (

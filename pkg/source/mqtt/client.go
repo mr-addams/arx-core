@@ -1,72 +1,72 @@
 // ========================== Module: MQTT Client Source (plugin.Source) ====================
-//   Wires the external-broker client (autopaho wrapper around
-//   eclipse/paho.golang) into the generic plugin.Source contract for mode="client".
 //
-//   WHAT IS HERE:
-//     ClientSource — implements plugin.Source for mode="client". Owns the
-//     parsed config, an atomic-initialised *Client wrapper, and atomic
-//     source-counters. Run connects to the external broker via autopaho,
-//     subscribes to the configured topics, and on every received PUBLISH
-//     emits a *plugin.Event on `out`. The reconnect / backoff machinery is
-//     delegated to autopaho (reconnects transparently on broker drop,
-//     re-subscribes via OnConnectionUp on every reconnect).
+//	Wires the external-broker client (autopaho wrapper around
+//	eclipse/paho.golang) into the generic plugin.Source contract for mode="client".
 //
-//   WHAT IS NOT HERE:
-//     Mode dispatch (broker vs client) — that lives in register.go. The
-//     factory there parses InputConfig and constructs *ClientSource only
-//     for mode=="client"; mode=="broker" returns *BrokerSource (Phase 5).
+//	WHAT IS HERE:
+//	  ClientSource — implements plugin.Source for mode="client". Owns the
+//	  parsed config, an atomic-initialised *Client wrapper, and atomic
+//	  source-counters. Run connects to the external broker via autopaho,
+//	  subscribes to the configured topics, and on every received PUBLISH
+//	  emits a *plugin.Event on `out`. The reconnect / backoff machinery is
+//	  delegated to autopaho (reconnects transparently on broker drop,
+//	  re-subscribes via OnConnectionUp on every reconnect).
 //
-//   BUILD-TAG NOTE:
-//     This file is BUILD-TAG-FREE. autopaho (the eclipse/paho.golang
-//     auto-reconnect wrapper) is a lightweight client; it does not pull
-//     in an embedded broker, so there is no reason to gate it behind
-//     `with_mqtt_broker` (Decision 5 — client-side libraries compile
-//     unconditionally). The same `with_mqtt_broker` tag that gates the
-//     mochi-mqtt dependency in broker_impl.go is the one that decides
-//     whether the broker mode works, not the client mode.
+//	WHAT IS NOT HERE:
+//	  Mode dispatch (broker vs client) — that lives in register.go. The
+//	  factory there parses InputConfig and constructs *ClientSource only
+//	  for mode=="client"; mode=="broker" returns *BrokerSource (Phase 5).
 //
-//   LAZY CLIENT CONSTRUCTION (mirror of BrokerSource's lazy *Broker):
-//     The OnPublishReceived callback is wired into paho.ClientConfig at
-//     construction time. The autopaho ConnectionManager itself captures
-//     the OnConnectionUp callback at NewConnection time, and we use that
-//     hook to issue Subscribe calls on every (re)connection. We construct
-//     the *Client inside Run so the same engine-restart idempotency that
-//     broker.go relies on (sync.Once) is preserved here. Construction is
-//     the part that needs the run-context, so Run is the right place.
+//	BUILD-TAG NOTE:
+//	  This file is BUILD-TAG-FREE. autopaho (the eclipse/paho.golang
+//	  auto-reconnect wrapper) is a lightweight client; it does not pull
+//	  in an embedded broker, so there is no reason to gate it behind
+//	  `with_mqtt_broker` (Decision 5 — client-side libraries compile
+//	  unconditionally). The same `with_mqtt_broker` tag that gates the
+//	  mochi-mqtt dependency in broker_impl.go is the one that decides
+//	  whether the broker mode works, not the client mode.
 //
-//   STATS COUNTERS:
-//     Identical pattern to broker.go (Decision 7 — block-on-full, not drop).
-//     Dropped is intentionally absent from the struct. LinesRead counts
-//     successfully delivered PUBLISH packets; ParseErrors counts malformed
-//     payloads we rejected inside the message handler (e.g. nil Packet).
+//	LAZY CLIENT CONSTRUCTION (mirror of BrokerSource's lazy *Broker):
+//	  The OnPublishReceived callback is wired into paho.ClientConfig at
+//	  construction time. The autopaho ConnectionManager itself captures
+//	  the OnConnectionUp callback at NewConnection time, and we use that
+//	  hook to issue Subscribe calls on every (re)connection. We construct
+//	  the *Client inside Run so the same engine-restart idempotency that
+//	  broker.go relies on (sync.Once) is preserved here. Construction is
+//	  the part that needs the run-context, so Run is the right place.
 //
-//   BACKPRESSURE — SCALE-WISE DIFFERENT FROM BROKER:
-//     Decision 7 / D-7 mandates block-in-hook backpressure (no `default:`
-//     arm on `out <- ev`) for the broker's per-client OnPublish hook.
-//     The mechanical select pattern is the same here, but the SEMANTIC is
-//     intentionally different and is documented at the call site:
+//	STATS COUNTERS:
+//	  Identical pattern to broker.go (Decision 7 — block-on-full, not drop).
+//	  Dropped is intentionally absent from the struct. LinesRead counts
+//	  successfully delivered PUBLISH packets; ParseErrors counts malformed
+//	  payloads we rejected inside the message handler (e.g. nil Packet).
 //
-//       - Broker mode: one *mochimqtt.Server, N concurrent per-client
-//         publisher goroutines. A full `out` blocks only the specific
-//         publisher whose OnPublish is parked; other clients keep
-//         publishing. This is per-client backpressure on a shared
-//         resource.
+//	BACKPRESSURE — SCALE-WISE DIFFERENT FROM BROKER:
+//	  Decision 7 / D-7 mandates block-in-hook backpressure (no `default:`
+//	  arm on `out <- ev`) for the broker's per-client OnPublish hook.
+//	  The mechanical select pattern is the same here, but the SEMANTIC is
+//	  intentionally different and is documented at the call site:
 //
-//       - Client mode: ONE autopaho ConnectionManager, ONE shared
-//         publish-receive goroutine (autopaho's internal delivery
-//         goroutine, which feeds our OnPublishReceived callback). A full
-//         `out` blocks that single goroutine; the broker keeps queuing
-//         incoming PUBLISH packets on its side (up to its own
-//         Receive-Maximum), and once the client catches up the queue
-//         drains. There are no "other clients" to isolate — we are one
-//         subscriber, period. The backpressure target is the upstream
-//         broker, not a fleet of local publishers.
+//	    - Broker mode: one *mochimqtt.Server, N concurrent per-client
+//	      publisher goroutines. A full `out` blocks only the specific
+//	      publisher whose OnPublish is parked; other clients keep
+//	      publishing. This is per-client backpressure on a shared
+//	      resource.
 //
-//     The two modes implement the same `select{out<- / ctx.Done()}` shape
-//     but solve different scale problems. Conflating them would mislead
-//     an operator reading the source code; the comment on emit() (below)
-//     makes the distinction explicit.
-
+//	    - Client mode: ONE autopaho ConnectionManager, ONE shared
+//	      publish-receive goroutine (autopaho's internal delivery
+//	      goroutine, which feeds our OnPublishReceived callback). A full
+//	      `out` blocks that single goroutine; the broker keeps queuing
+//	      incoming PUBLISH packets on its side (up to its own
+//	      Receive-Maximum), and once the client catches up the queue
+//	      drains. There are no "other clients" to isolate — we are one
+//	      subscriber, period. The backpressure target is the upstream
+//	      broker, not a fleet of local publishers.
+//
+//	  The two modes implement the same `select{out<- / ctx.Done()}` shape
+//	  but solve different scale problems. Conflating them would mislead
+//	  an operator reading the source code; the comment on emit() (below)
+//	  makes the distinction explicit.
 package mqtt
 
 import (
@@ -561,7 +561,7 @@ func emitClientEvent(out chan<- *plugin.Event, ctx context.Context, pk *paho.Pub
 		// Downstream decode-processor (Phase 8) is
 		// responsible for codec routing; arx-core does
 		// NOT interpret the body at the transport layer
-		// (Decision 1, Семейство A: transport is dumb,
+		// (Decision 1, Family A: transport is dumb,
 		// codec layer is separate).
 		Payload: pk.Payload,
 	}

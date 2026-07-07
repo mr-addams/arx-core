@@ -1,37 +1,37 @@
 // ========================== Module: pkg/sink/loki — Configuration ========================
-//   Parses and validates Loki sink configuration from pkgsink.SinkConfig.
 //
-//   WHAT IS HERE:
-//     parsedConfig   — validated, defaulted runtime config for the Loki HTTP push sink.
-//     parseConfig    — converts pkgsink.SinkConfig to parsedConfig; validates required
-//                      fields (URL, labels) and applies conservative defaults for batch
-//                      size and flush interval.
+//	Parses and validates Loki sink configuration from pkgsink.SinkConfig.
 //
-//   WHAT IS NOT HERE:
-//     Sink lifecycle, HTTP client wiring, batch buffer, flush loop, Write/Close.
-//     Those live in sink.go (Phase 1 / Task 9.3) and are deliberately absent here.
+//	WHAT IS HERE:
+//	  parsedConfig   — validated, defaulted runtime config for the Loki HTTP push sink.
+//	  parseConfig    — converts pkgsink.SinkConfig to parsedConfig; validates required
+//	                   fields (URL, labels) and applies conservative defaults for batch
+//	                   size and flush interval.
 //
-//   DEPENDENCY RULE:
-//     Imports only pkg/sink (for SinkConfig) and stdlib. The HTTP client construction
-//     is the job of sink.go — config is a pure data shape.
+//	WHAT IS NOT HERE:
+//	  Sink lifecycle, HTTP client wiring, batch buffer, flush loop, Write/Close.
+//	  Those live in sink.go (Phase 1 / Task 9.3) and are deliberately absent here.
 //
-//   TLS — CONTRAST WITH MQTT (TD-08 RATIONALE):
-//     Unlike the MQTT sink — where paho's custom dialer has to be taught TLS by
-//     hand, hence the "reject ssl:// schemes" stance — the Loki sink uses the
-//     Go stdlib net/http. https:// works out of the box: net/http dialer speaks
-//     TLS automatically when the URL scheme is https, with certificate validation
-//     performed by the default transport. Client-cert and CA-cert material (mTLS)
-//     reduces to plugging a tls.Config into http.Transport.TLSClientConfig, which
-//     is cheap enough to defer to sink.go without the "config knob ahead of
-//     enforcement" problem that motivates TD-08 in the MQTT case.
+//	DEPENDENCY RULE:
+//	  Imports only pkg/sink (for SinkConfig) and stdlib. The HTTP client construction
+//	  is the job of sink.go — config is a pure data shape.
 //
-//     Consequence: this file does NOT reject tls-material in the way mqtt's
-//     parseConfig rejects ssl:// schemes. It only enforces consistency — if
-//     LokiTLSCert is set, LokiTLSKey must also be set (and vice versa). LokiCACert
-//     is independent (operators may pin a private CA without using a client cert).
-//     Actual tls.Config construction is out of scope for this file and lives in
-//     sink.go (Task 9.3).
-
+//	TLS — CONTRAST WITH MQTT (TD-08 RATIONALE):
+//	  Unlike the MQTT sink — where paho's custom dialer has to be taught TLS by
+//	  hand, hence the "reject ssl:// schemes" stance — the Loki sink uses the
+//	  Go stdlib net/http. https:// works out of the box: net/http dialer speaks
+//	  TLS automatically when the URL scheme is https, with certificate validation
+//	  performed by the default transport. Client-cert and CA-cert material (mTLS)
+//	  reduces to plugging a tls.Config into http.Transport.TLSClientConfig, which
+//	  is cheap enough to defer to sink.go without the "config knob ahead of
+//	  enforcement" problem that motivates TD-08 in the MQTT case.
+//
+//	  Consequence: this file does NOT reject tls-material in the way mqtt's
+//	  parseConfig rejects ssl:// schemes. It only enforces consistency — if
+//	  LokiTLSCert is set, LokiTLSKey must also be set (and vice versa). LokiCACert
+//	  is independent (operators may pin a private CA without using a client cert).
+//	  Actual tls.Config construction is out of scope for this file and lives in
+//	  sink.go (Task 9.3).
 package loki
 
 import (

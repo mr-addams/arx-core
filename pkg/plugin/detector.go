@@ -1,22 +1,22 @@
 // ========================== pkg/plugin — Detector interface ==============================
-//   Public contract for threat detection logic.
-//   Moved from internal/core/detector so external developers can implement
-//   custom detectors without importing internal packages.
 //
-//   WHAT IS HERE:
-//     - IPView      — read-only IP state interface used by Detector implementations
-//     - DetectResult — result of a single detector invocation
-//     - Detector     — public interface for any threat detector
+//	Public contract for threat detection logic.
+//	Moved from internal/core/detector so external developers can implement
+//	custom detectors without importing internal packages.
 //
-//   WHAT IS NOT HERE:
-//     - ScoreAccess (internal/core/detector) — extends IPView with score mutation;
-//       not public because it exposes downstream scoring internals irrelevant
-//       to detector authors
-//     - Detector implementations (internal/core/detector/*.go)
+//	WHAT IS HERE:
+//	  - IPView      — read-only IP state interface used by Detector implementations
+//	  - DetectResult — result of a single detector invocation
+//	  - Detector     — public interface for any threat detector
 //
-//   DEPENDENCY RULE:
-//     pkg/plugin → stdlib only.
-
+//	WHAT IS NOT HERE:
+//	  - ScoreAccess (internal/core/detector) — extends IPView with score mutation;
+//	    not public because it exposes downstream scoring internals irrelevant
+//	    to detector authors
+//	  - Detector implementations (internal/core/detector/*.go)
+//
+//	DEPENDENCY RULE:
+//	  pkg/plugin → stdlib only.
 package plugin
 
 import "time"

@@ -1,7 +1,7 @@
 // ========================== pkg/sink/exec — registration ====================================
-//   Registers the "exec" sink type with the global sink registry.
-//   Delegates to execplugin.NewSink for actual implementation.
-
+//
+//	Registers the "exec" sink type with the global sink registry.
+//	Delegates to execplugin.NewSink for actual implementation.
 package exec
 
 import (
@@ -18,9 +18,9 @@ func init() {
 		if cfg.Exec == "" {
 			return nil, fmt.Errorf("sink type=exec requires exec field (path to plugin binary)")
 		}
-		// ctx проброшен в NewSink → NewManagedProcess — спавн subprocess'а
-		// теперь отменяется по сигналу (SIGHUP/SIGTERM), а не висит вечно
-		// при зависшем бинарнике.
+		// ctx is threaded into NewSink → NewManagedProcess — the subprocess spawn
+		// is now cancelled by a signal (SIGHUP/SIGTERM) instead of hanging forever
+		// on a stuck binary.
 		return execplugin.NewSink(ctx, cfg.Exec)
 	})
 	pkgsink.RegisterManifest("exec", (&execplugin.ExecSink{}).Manifest())

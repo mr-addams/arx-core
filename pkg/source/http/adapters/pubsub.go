@@ -1,7 +1,6 @@
 // ====== Module: GCP Pub/Sub Push Adapter ======
 // Implements Google Cloud Pub/Sub push subscription format.
 // Expects JSON with message.data (base64.RawURLEncoding) and messageId.
-
 package adapters
 
 import (

@@ -1,33 +1,33 @@
 // ========================== pkg/rule/lexer — lexer ========================================
-//   WHAT IS HERE:
-//     - Lex — full-source tokenizer. Returns the complete token slice (always terminated
-//       by a single TEOF). Lexical errors are emitted as inline TError tokens so the
-//       parser gets a complete picture; Lex never stops on the first error.
-//     - LexSingle — convenience wrapper used by tests / single-word lookups.
-//     - The unexported lexer struct — single-goroutine, one Lex call per instance.
-//       A fresh lexer is allocated on every Lex invocation, so concurrent callers
-//       never share state.
-//     - Per-Kind scan functions (scanIdent, scanNumber, scanString, scanBytes,
-//       scanTimestamp, scanIP) — each consumes its slice and returns exactly one token.
 //
-//   WHAT IS NOT HERE:
-//     - TokenKind / Token types — those live in token.go so the parser (B2) can import
-//       them without dragging the scanner implementation.
-//     - Semantic validation — the lexer does NOT parse RFC3339 timestamps, IP addresses,
-//       CIDR ranges, or duration values via time.ParseDuration. It only enforces lexical
-//       well-formedness. The parser / compiler owns validation (D14).
-//     - Error recovery policy — the lexer emits TError tokens inline but does NOT
-//       attempt sophisticated recovery (e.g. synchronization to the next statement).
-//       The downstream parser decides how to react to a TError sequence.
+//	WHAT IS HERE:
+//	  - Lex — full-source tokenizer. Returns the complete token slice (always terminated
+//	    by a single TEOF). Lexical errors are emitted as inline TError tokens so the
+//	    parser gets a complete picture; Lex never stops on the first error.
+//	  - LexSingle — convenience wrapper used by tests / single-word lookups.
+//	  - The unexported lexer struct — single-goroutine, one Lex call per instance.
+//	    A fresh lexer is allocated on every Lex invocation, so concurrent callers
+//	    never share state.
+//	  - Per-Kind scan functions (scanIdent, scanNumber, scanString, scanBytes,
+//	    scanTimestamp, scanIP) — each consumes its slice and returns exactly one token.
 //
-//   DEPENDENCY RULE:
-//     stdlib only (D2). Imported packages are limited to encoding/hex (for 0x"..."
-//     decoding) and fmt (for error message formatting). No third-party deps.
+//	WHAT IS NOT HERE:
+//	  - TokenKind / Token types — those live in token.go so the parser (B2) can import
+//	    them without dragging the scanner implementation.
+//	  - Semantic validation — the lexer does NOT parse RFC3339 timestamps, IP addresses,
+//	    CIDR ranges, or duration values via time.ParseDuration. It only enforces lexical
+//	    well-formedness. The parser / compiler owns validation (D14).
+//	  - Error recovery policy — the lexer emits TError tokens inline but does NOT
+//	    attempt sophisticated recovery (e.g. synchronization to the next statement).
+//	    The downstream parser decides how to react to a TError sequence.
 //
-//   CONCURRENCY:
-//     A fresh lexer is allocated on every Lex() call, so concurrent callers
-//     never share state. Lex and LexSingle are safe for concurrent use.
-
+//	DEPENDENCY RULE:
+//	  stdlib only (D2). Imported packages are limited to encoding/hex (for 0x"..."
+//	  decoding) and fmt (for error message formatting). No third-party deps.
+//
+//	CONCURRENCY:
+//	  A fresh lexer is allocated on every Lex() call, so concurrent callers
+//	  never share state. Lex and LexSingle are safe for concurrent use.
 package lexer
 
 import (

@@ -1,20 +1,20 @@
 // ========================== Module pkg/codec/json ======================================
-//   JSON codec — generic JSON decoder/encoder built on encoding/json.
 //
-//   Decode returns map[string]any for objects, []any for arrays, and the
-//   underlying scalar for primitives (string, float64, bool, nil). This
-//   matches the behaviour of encoding/json's Unmarshal into an any.
+//	JSON codec — generic JSON decoder/encoder built on encoding/json.
 //
-//   Encode accepts any value that encoding/json can marshal. Unsupported
-//   dynamic types (channels, functions, complex numbers) bubble up as
-//   *json.UnsupportedTypeError, which the caller (e.g. an encode-sink)
-//   can detect and wrap.
+//	Decode returns map[string]any for objects, []any for arrays, and the
+//	underlying scalar for primitives (string, float64, bool, nil). This
+//	matches the behaviour of encoding/json's Unmarshal into an any.
 //
-//   Self-registration: this file's init() calls codec.Register("json", JSON{}).
-//   Hosts that want JSON must import this package with a blank import
-//   (or import the parent pkg/codec and rely on a re-export package) to
-//   trigger init() — see pkg/codec/README.md for the wiring recipe.
-
+//	Encode accepts any value that encoding/json can marshal. Unsupported
+//	dynamic types (channels, functions, complex numbers) bubble up as
+//	*json.UnsupportedTypeError, which the caller (e.g. an encode-sink)
+//	can detect and wrap.
+//
+//	Self-registration: this file's init() calls codec.Register("json", JSON{}).
+//	Hosts that want JSON must import this package with a blank import
+//	(or import the parent pkg/codec and rely on a re-export package) to
+//	trigger init() — see pkg/codec/README.md for the wiring recipe.
 package codec
 
 import "encoding/json"

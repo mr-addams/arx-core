@@ -1,30 +1,30 @@
 // ========================== pkg/ncs — Named Channel Switch =============================
-//   In-process singleton that connects named Sink queues with Executor sources.
-//   A pipeline sink calls AttachWriter(name, bufferSize) and receives a Queue for Push.
-//   An executor calls AttachReader(name) and receives a Queue, then calls Pop(ctx).
-//   On shutdown the pipeline calls DetachWriter(name); the Queue is closed and removed from the map.
 //
-//   WHAT IS HERE:
-//     NamedChannelSwitch — global singleton behind package-level functions
-//     AttachWriter         — create a named MemoryQueue and return it for Push
-//     AttachWriterWithQueue — register an externally-built Queue (for bbolt/redis)
-//     RegisterSinkFromConfig — create a Queue from a QueueConfig (bbolt/redis/memory) and register it
-//     AttachReader         — return a Queue for Pop
-//     DetachWriter         — close the Queue and remove it from the map
+//	In-process singleton that connects named Sink queues with Executor sources.
+//	A pipeline sink calls AttachWriter(name, bufferSize) and receives a Queue for Push.
+//	An executor calls AttachReader(name) and receives a Queue, then calls Pop(ctx).
+//	On shutdown the pipeline calls DetachWriter(name); the Queue is closed and removed from the map.
 //
-//   WHAT IS NOT HERE:
-//     Executor lifecycle — lives in main.go (AttachReader + Run())
-//     Pipeline lifecycle — lives in the pipeline package (AttachWriter + Write)
+//	WHAT IS HERE:
+//	  NamedChannelSwitch — global singleton behind package-level functions
+//	  AttachWriter         — create a named MemoryQueue and return it for Push
+//	  AttachWriterWithQueue — register an externally-built Queue (for bbolt/redis)
+//	  RegisterSinkFromConfig — create a Queue from a QueueConfig (bbolt/redis/memory) and register it
+//	  AttachReader         — return a Queue for Pop
+//	  DetachWriter         — close the Queue and remove it from the map
 //
-//   WHY A SINGLETON:
-//     No DI framework, no middleware, no config wiring.
-//     Two call sites (pipeline and executor) that never import each other.
-//     A singleton is the simplest correct bridge.
+//	WHAT IS NOT HERE:
+//	  Executor lifecycle — lives in main.go (AttachReader + Run())
+//	  Pipeline lifecycle — lives in the pipeline package (AttachWriter + Write)
 //
-//   THREAD SAFETY:
-//     RWMutex — AttachWriter / AttachWriterWithQueue / DetachWriter take the write lock,
-//     AttachReader takes the read lock.
-
+//	WHY A SINGLETON:
+//	  No DI framework, no middleware, no config wiring.
+//	  Two call sites (pipeline and executor) that never import each other.
+//	  A singleton is the simplest correct bridge.
+//
+//	THREAD SAFETY:
+//	  RWMutex — AttachWriter / AttachWriterWithQueue / DetachWriter take the write lock,
+//	  AttachReader takes the read lock.
 package ncs
 
 import (

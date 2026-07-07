@@ -1,21 +1,21 @@
 // ========================== pkg/plugin — Processor interface =============================
-//   Processor enriches or filters a pipeline event. Every plugin in the
-//   pipeline (Source, Detector, Sink) implements this interface so the
-//   framework can call them uniformly.
 //
-//   Semantics:
-//     - Process returns a (potentially modified) Event on success.
-//     - Process returns (nil, nil) to signal "drop this entry" (gate/filter).
-//     - Process returns an error ONLY on actual processing failure, never for
-//       filter logic (that is (nil, nil)).
+//	Processor enriches or filters a pipeline event. Every plugin in the
+//	pipeline (Source, Detector, Sink) implements this interface so the
+//	framework can call them uniformly.
 //
-//   WHAT IS HERE:
-//     - Processor interface
+//	Semantics:
+//	  - Process returns a (potentially modified) Event on success.
+//	  - Process returns (nil, nil) to signal "drop this entry" (gate/filter).
+//	  - Process returns an error ONLY on actual processing failure, never for
+//	    filter logic (that is (nil, nil)).
 //
-//   WHAT IS NOT HERE:
-//     - Source / Sink / Detector interfaces with extra lifecycle methods
-//       (source.go, sink.go, detector.go)
-
+//	WHAT IS HERE:
+//	  - Processor interface
+//
+//	WHAT IS NOT HERE:
+//	  - Source / Sink / Detector interfaces with extra lifecycle methods
+//	    (source.go, sink.go, detector.go)
 package plugin
 
 import "context"

@@ -1,7 +1,6 @@
 // ====== Module: HTTP Envelope Utilities ======
 // Shared utilities for HTTP log processing: timestamp normalization, decompression,
 // body reading with limits, NDJSON parsing, and JSON field extraction.
-
 package http
 
 import (
@@ -71,7 +70,7 @@ func maybeGunzip(body []byte, contentEncoding string, maxBytes int64) ([]byte, e
 			return nil, fmt.Errorf("gunzip: %w", err)
 		}
 		defer r.Close()
-		// читаем на 1 байт больше maxBytes, чтобы детектировать превышение лимита
+		// read 1 byte more than maxBytes to detect the limit being exceeded
 		limited := io.LimitReader(r, maxBytes+1)
 		data, err := io.ReadAll(limited)
 		if err != nil {

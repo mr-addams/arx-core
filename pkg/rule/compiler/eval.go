@@ -1,59 +1,59 @@
 // ========================== pkg/rule/compiler — evaluator (Task C2) =========================
-//   The evaluator walks a compiled Plan against a FieldResolver and a *plugin.Event,
-//   returning a bool predicate verdict. It is the engine's hot path (DECISION D4):
-//   after the first few calls ("warmup"), scalar-only plans must allocate ZERO bytes
-//   per call. Bench verification lives in eval_test.go (BenchmarkEval_ScalarPlan).
 //
-//   LOCATION — note for reviewers:
-//     This file lives in the same subpackage as the compiler (compiler/eval.go, not
-//     pkg/rule/eval.go) for the same reason compiler.go does — the evaluator must read
-//     the unexported op types (opLitString, opField, opCmp, ...). Hoisting eval.go to
-//     pkg/rule would require exporting every op type, breaking the C1 contract.
+//	The evaluator walks a compiled Plan against a FieldResolver and a *plugin.Event,
+//	returning a bool predicate verdict. It is the engine's hot path (DECISION D4):
+//	after the first few calls ("warmup"), scalar-only plans must allocate ZERO bytes
+//	per call. Bench verification lives in eval_test.go (BenchmarkEval_ScalarPlan).
 //
-//   WHAT IS HERE:
-//     - (*Plan).Eval — the public entry point. The contract is documented on the
-//       method itself; the short version is: walks the Plan, returns bool, never
-//       panics, safe for concurrent use.
-//     - eval / evalOp — the internal dispatch. Type-switch on concrete op type is
-//       deliberate: interface dispatch would allocate (boxing) on every call.
+//	LOCATION — note for reviewers:
+//	  This file lives in the same subpackage as the compiler (compiler/eval.go, not
+//	  pkg/rule/eval.go) for the same reason compiler.go does — the evaluator must read
+//	  the unexported op types (opLitString, opField, opCmp, ...). Hoisting eval.go to
+//	  pkg/rule would require exporting every op type, breaking the C1 contract.
 //
-//   WHAT IS NOT HERE:
-//     - Compilation / type-checking — lives in compiler.go (Task C1).
-//     - Field resolvers — EnvelopeResolver lives in pkg/rule, plugin resolvers in
-//       their respective plugins (DECISION D3).
-//     - Function-table execution — the v0.3.0 function table (DECISION D16) is
-//       closed and populated. compileFuncCall rejects unknown names / wrong arity
-//       / per-argument Kind mismatches at compile time; the evaluator dispatches
-//       via the spec's Eval entry point and surfaces a defensive false if any
-//       argument fails to resolve.
+//	WHAT IS HERE:
+//	  - (*Plan).Eval — the public entry point. The contract is documented on the
+//	    method itself; the short version is: walks the Plan, returns bool, never
+//	    panics, safe for concurrent use.
+//	  - eval / evalOp — the internal dispatch. Type-switch on concrete op type is
+//	    deliberate: interface dispatch would allocate (boxing) on every call.
 //
-//   DEPENDENCY RULE:
-//     stdlib only (D2): net, regexp, strings. Plus sibling pkg/rule
-//     (FieldResolver / Value / Kind / FieldType) and pkg/plugin (Event).
+//	WHAT IS NOT HERE:
+//	  - Compilation / type-checking — lives in compiler.go (Task C1).
+//	  - Field resolvers — EnvelopeResolver lives in pkg/rule, plugin resolvers in
+//	    their respective plugins (DECISION D3).
+//	  - Function-table execution — the v0.3.0 function table (DECISION D16) is
+//	    closed and populated. compileFuncCall rejects unknown names / wrong arity
+//	    / per-argument Kind mismatches at compile time; the evaluator dispatches
+//	    via the spec's Eval entry point and surfaces a defensive false if any
+//	    argument fails to resolve.
 //
-//   HOT PATH PERFORMANCE (D4):
-//     After warmup (a few initial calls), a scalar-only Plan achieves
-//     0 allocs/op. See BenchmarkEval_ScalarPlan for live measurement; the number
-//     pinned below was captured on 2026-06-29 against the initial implementation
-//     of this file.
+//	DEPENDENCY RULE:
+//	  stdlib only (D2): net, regexp, strings. Plus sibling pkg/rule
+//	  (FieldResolver / Value / Kind / FieldType) and pkg/plugin (Event).
 //
-//     Measured: 0 allocs/op on BenchmarkEval_ScalarPlan (http.status eq 200,
-//     KindInt cmp), BenchmarkEval_ScalarPlan_String (KindString cmp), and
-//     BenchmarkEval_ComplexPlan (range + contains). All three plans run at
-//     0 B/op on go 1.26 / linux-amd64, satisfying D4.
-//     The only allocations left on the hot path are:
-//       - The first Eval of a Plan containing a wildcard op (lazy regexp compile
-//         via sync.Once on opWildcard, then amortised across all subsequent calls).
-//       - opIn over Map/Array ops (those are heap-backed by design — D5).
-//       - Field resolution via a custom resolver that allocates (EnvelopeResolver
-//         for core.* fields is alloc-free for non-IP scalars; this is a property
-//         of the resolver, not the evaluator).
+//	HOT PATH PERFORMANCE (D4):
+//	  After warmup (a few initial calls), a scalar-only Plan achieves
+//	  0 allocs/op. See BenchmarkEval_ScalarPlan for live measurement; the number
+//	  pinned below was captured on 2026-06-29 against the initial implementation
+//	  of this file.
 //
-//   CONCURRENCY:
-//     A *Plan is immutable after Compile. Eval is safe to call from many goroutines
-//     on the same Plan concurrently. The lazy-compiled regexp inside opWildcard
-//     is guarded by a per-op sync.Once so the first writer wins, all others reuse.
-
+//	  Measured: 0 allocs/op on BenchmarkEval_ScalarPlan (http.status eq 200,
+//	  KindInt cmp), BenchmarkEval_ScalarPlan_String (KindString cmp), and
+//	  BenchmarkEval_ComplexPlan (range + contains). All three plans run at
+//	  0 B/op on go 1.26 / linux-amd64, satisfying D4.
+//	  The only allocations left on the hot path are:
+//	    - The first Eval of a Plan containing a wildcard op (lazy regexp compile
+//	      via sync.Once on opWildcard, then amortised across all subsequent calls).
+//	    - opIn over Map/Array ops (those are heap-backed by design — D5).
+//	    - Field resolution via a custom resolver that allocates (EnvelopeResolver
+//	      for core.* fields is alloc-free for non-IP scalars; this is a property
+//	      of the resolver, not the evaluator).
+//
+//	CONCURRENCY:
+//	  A *Plan is immutable after Compile. Eval is safe to call from many goroutines
+//	  on the same Plan concurrently. The lazy-compiled regexp inside opWildcard
+//	  is guarded by a per-op sync.Once so the first writer wins, all others reuse.
 package compiler
 
 import (

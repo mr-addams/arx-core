@@ -1,6 +1,5 @@
 // ====== Module: Adapter Helpers ======
 // Shared utilities for adapters: timestamp normalization and map copying.
-
 package adapters
 
 import (

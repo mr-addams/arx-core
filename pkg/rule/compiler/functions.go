@@ -1,36 +1,36 @@
 // ========================== pkg/rule/compiler — function registry ============================
-//   The function registry (DECISION D16) is a closed, package-level map from function
-//   name to FuncSpec. Compile-time signature checking and eval-time dispatch both go
-//   through this map; the registry is the single place where a new function is added
-//   in a future flow.
 //
-//   WHAT IS HERE:
-//     - FuncSpec — the per-function declaration: parameter Kinds, return Kind, an
-//       "allocating" flag, and a small eval entry point that takes already-resolved
-//       Value arguments and produces a Value result.
-//     - The package-level closed registry, populated at init() from the registered
-//       function list.
-//     - Lookup / Names accessors used by the compiler and by tests.
+//	The function registry (DECISION D16) is a closed, package-level map from function
+//	name to FuncSpec. Compile-time signature checking and eval-time dispatch both go
+//	through this map; the registry is the single place where a new function is added
+//	in a future flow.
 //
-//   WHAT IS NOT HERE:
-//     - The compileFuncCall rewrite — lives in compiler.go (Group B).
-//     - The evalFuncCall dispatch — lives in eval.go (Group C).
-//     - Functions themselves are declared in adjacent files (strings.go, etc.) per
-//       family; this file is only the registry skeleton + the data shape.
+//	WHAT IS HERE:
+//	  - FuncSpec — the per-function declaration: parameter Kinds, return Kind, an
+//	    "allocating" flag, and a small eval entry point that takes already-resolved
+//	    Value arguments and produces a Value result.
+//	  - The package-level closed registry, populated at init() from the registered
+//	    function list.
+//	  - Lookup / Names accessors used by the compiler and by tests.
 //
-//   DEPENDENCY RULE:
-//     stdlib only (D2): strings, strconv, encoding/json, net/url, html, regexp, net.
-//     Plus sibling pkg/rule (Value / Kind).
+//	WHAT IS NOT HERE:
+//	  - The compileFuncCall rewrite — lives in compiler.go (Group B).
+//	  - The evalFuncCall dispatch — lives in eval.go (Group C).
+//	  - Functions themselves are declared in adjacent files (strings.go, etc.) per
+//	    family; this file is only the registry skeleton + the data shape.
 //
-//   CONCURRENCY:
-//     The registry is built at package init and never mutated afterwards. It is
-//     safe for concurrent reads from any number of goroutines — Eval walks it
-//     from many goroutines, Compile walks it from any goroutine.
+//	DEPENDENCY RULE:
+//	  stdlib only (D2): strings, strconv, encoding/json, net/url, html, regexp, net.
+//	  Plus sibling pkg/rule (Value / Kind).
 //
-//   CLOSED SET (D16 §5):
-//     The v0.3.0 set is closed. Adding a function requires a new flow / version
-//     bump — there is intentionally no public Register function.
-
+//	CONCURRENCY:
+//	  The registry is built at package init and never mutated afterwards. It is
+//	  safe for concurrent reads from any number of goroutines — Eval walks it
+//	  from many goroutines, Compile walks it from any goroutine.
+//
+//	CLOSED SET (D16 §5):
+//	  The v0.3.0 set is closed. Adding a function requires a new flow / version
+//	  bump — there is intentionally no public Register function.
 package compiler
 
 import (

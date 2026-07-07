@@ -1,12 +1,12 @@
 // ========================== Module: pkg/sink/splunk — Registration =======================
-//   Self-registering sink plugin entry point.
-//   Called from: main.go → plugin registration during init().
 //
-//   No build-tag: the sink is a plain HTTP client (stdlib net/http), so it is
-//   always compiled in — same as pkg/sink/loki and pkg/sink/mqtt (Decision 5
-//   there gates only the embedded-broker source side, not the client-egress
-//   sink side).
-
+//	Self-registering sink plugin entry point.
+//	Called from: main.go → plugin registration during init().
+//
+//	No build-tag: the sink is a plain HTTP client (stdlib net/http), so it is
+//	always compiled in — same as pkg/sink/loki and pkg/sink/mqtt (Decision 5
+//	there gates only the embedded-broker source side, not the client-egress
+//	sink side).
 package splunk
 
 import (

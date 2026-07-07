@@ -1,7 +1,6 @@
 // ====== Module: AWS Kinesis Firehose Adapter ======
 // Implements AWS Kinesis Firehose HTTP Endpoint Delivery format.
 // Expects JSON array with base64-encoded records.
-
 package adapters
 
 import (
