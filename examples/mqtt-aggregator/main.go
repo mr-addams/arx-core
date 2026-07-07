@@ -13,11 +13,22 @@
 //      ↓ 4 × *pkgsinkmqtt.Sink
 //   4 × out/<type> topics on the same broker
 //
-// Order on startup: HA Discovery (discovery.go, one-shot paho client)
-// → runtime.Run (the pipeline above). Discovery MUST publish
-// first; otherwise HA auto-creates entities on the first
-// data event but without a retained config message, and
-// configuration drifts.
+// Startup order (staged — see the "Staged startup" block in main for the
+// full rationale): the embedded broker's listener only comes up inside
+// runtime.Run (Merge → BrokerSource.Run → Broker.Serve); it is not
+// listening at construction time. HA Discovery and the 4 typed sinks are
+// internal CLIENTS of that same broker (they dial "localhost:<port>" from
+// inside this same process) and MUST NOT be attempted before the listener
+// is confirmed up — dialing too early fails with connection-refused, and
+// for the sinks (built eagerly via pkg/sink/mqtt.NewSink) that failure is
+// fatal. runtime.Run is therefore launched in a background goroutine
+// FIRST, behind a placeholder TypedSink (see typed_sink.go's SetRoutes
+// doc-comment for why the router itself must exist before runtime.Run
+// starts even though the sinks it will route to do not exist yet); once a
+// TCP-level readiness poll confirms the broker accepts connections,
+// Discovery publishes its retained config messages (still before any
+// sensor data flows, so HA's entities are configured from message one),
+// then the 4 real sinks are built and wired into the router.
 //
 //go:build with_mqtt_broker
 
@@ -27,6 +38,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -86,34 +98,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	// ── 1. HA Discovery — published BEFORE runtime.Run so HA
-	//    auto-creates the 4 entities on its first MQTT connect.
-	//    The publisher is a one-shot paho client; it does not
-	//    interfere with the pipeline that follows.
-	if !*skipDiscovery {
-		// CA reuse for loopback clients: in this single-node demo
-		// the broker's self-signed leaf cert IS the trust anchor —
-		// clients connecting to localhost just need to trust the
-		// exact cert the broker is presenting, so we pass the
-		// server cert path itself as the CA. This is a demo
-		// shortcut, NOT the right pattern for a real multi-host
-		// deployment where the CA and the leaf cert are normally
-		// different files (the operator would pass the CA bundle
-		// path here instead).
-		dp := NewDiscoveryPublisher(brokerScheme+"://localhost:"+extractPort(*listen), "arx-core-discovery", *tlsCert)
-		if err := dp.Publish(ctx); err != nil {
-			// Graceful degradation — log and continue. The
-			// data-pipeline still works; HA simply will not
-			// auto-create the entities.
-			logFn("MQTT-AGG", fmt.Sprintf("HA Discovery failed (continuing without it): %v", err), "warn")
-		} else {
-			logFn("MQTT-AGG", "HA Discovery: published 4 retained config messages", "info")
-		}
-	} else {
-		logFn("MQTT-AGG", "HA Discovery skipped (--skip-discovery)", "info")
-	}
-
-	// ── 2. Source — embedded broker on *listen. The codecDefault
+	// ── 1. Source — embedded broker on *listen. The codecDefault
 	//    is "json" (the simulator publishes JSON); the per-topic
 	//    map covers all 8 simulator topics with explicit json
 	//    assignments (Decision 11: explicit map beats default
@@ -121,8 +106,14 @@ func main() {
 	topicCodecMap := map[string]string{
 		"sensors/+/temp":     "json",
 		"sensors/+/humidity": "json",
-		"sensors/co+":        "json",
-		"sensors/lux+":       "json",
+		// "sensors/co-1"/"sensors/co-2"/"sensors/lux-1"/"sensors/lux-2" are
+		// single-level topics (see sensors/sensors-co.json,
+		// sensors/sensors-lux.json) — "+" must occupy a whole level per the
+		// MQTT topic-filter grammar, so "sensors/co+"/"sensors/lux+" (no
+		// separating "/") were invalid filters that crashed mqttdecode.New
+		// at startup. One "sensors/+" filter covers both sensor families,
+		// since they share the same codec.
+		"sensors/+": "json",
 	}
 
 	src, err := pkgsource.Build("mqtt", pkgsource.InputConfig{
@@ -142,7 +133,7 @@ func main() {
 	}
 	defer src.Close()
 
-	// ── 3. Processor — Chain of (mqttdecode → SourceClassifier).
+	// ── 2. Processor — Chain of (mqttdecode → SourceClassifier).
 	//    Order matters: decode must run before classification so
 	//    the classifier sees a map[string]any, not raw bytes.
 	//
@@ -180,13 +171,80 @@ func main() {
 	// once, used forever).
 	processor := &processWrapper{chain: chain}
 
-	// ── 4. Sink — 4 × *pkgsinkmqtt.Sink, one per Type, plus
-	//    TypedSink as the router. The downstream broker is the
-	//    embedded one on *listen (single-node, Decision 20).
-	//    brokerScheme picks tcp:// vs ssl:// from the TLS flags
-	//    (see top of main). MQTTCACert reuses the server cert
-	//    as its own trust anchor — see the Discovery block above
-	//    for the self-signed-reuse rationale.
+	// ── 3. Staged startup — launch runtime.Run FIRST, behind a
+	//    placeholder TypedSink with no routes yet (see typed_sink.go's
+	//    SetRoutes doc-comment for why the router must exist before
+	//    runtime.Run starts even though its underlying sinks do not).
+	//    This is what actually brings the broker's listener up
+	//    (Merge → BrokerSource.Run → Broker.Serve, run in Merge's own
+	//    goroutine) — nothing before this point has started listening.
+	typedSink := NewTypedSink(nil)
+	defer typedSink.Close()
+
+	spec := runtime.StreamSpec{
+		Name:          "mqtt-aggregator",
+		BufferSize:    1000,
+		StatsInterval: 30 * time.Second,
+		Pipelines: []runtime.PipelineSpec{
+			{
+				Name:    "main",
+				Idx:     0,
+				Sources: []plugin.Source{src},
+				Sinks:   []plugin.Sink{typedSink},
+			},
+		},
+	}
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- runtime.Run(ctx, spec, processor, runtime.SharedResources{}, nil, logFn)
+	}()
+
+	// ── 4. Wait for the broker to actually accept connections before
+	//    any internal client (Discovery, the 4 sinks) dials it.
+	//    mochi-mqtt's Server.Serve() returns almost immediately after
+	//    AddListener succeeds (it just spawns goroutines), so this
+	//    poll typically succeeds on its first or second attempt — but
+	//    "almost immediately" is not a guarantee, hence the poll
+	//    instead of a fixed sleep.
+	if !waitForBrokerListening("localhost:"+extractPort(*listen), 10*time.Second) {
+		fmt.Fprintln(os.Stderr, "broker did not start listening within 10s")
+		os.Exit(1)
+	}
+
+	// ── 5. HA Discovery — now safe: the broker is confirmed listening.
+	//    Published before any sensor data flows so HA's entities are
+	//    configured from message one, not created bare on first data
+	//    and backfilled later.
+	if !*skipDiscovery {
+		// CA reuse for loopback clients: in this single-node demo
+		// the broker's self-signed leaf cert IS the trust anchor —
+		// clients connecting to localhost just need to trust the
+		// exact cert the broker is presenting, so we pass the
+		// server cert path itself as the CA. This is a demo
+		// shortcut, NOT the right pattern for a real multi-host
+		// deployment where the CA and the leaf cert are normally
+		// different files (the operator would pass the CA bundle
+		// path here instead).
+		dp := NewDiscoveryPublisher(brokerScheme+"://localhost:"+extractPort(*listen), "arx-core-discovery", *tlsCert)
+		if err := dp.Publish(ctx); err != nil {
+			// Graceful degradation — log and continue. The
+			// data-pipeline still works; HA simply will not
+			// auto-create the entities.
+			logFn("MQTT-AGG", fmt.Sprintf("HA Discovery failed (continuing without it): %v", err), "warn")
+		} else {
+			logFn("MQTT-AGG", "HA Discovery: published 4 retained config messages", "info")
+		}
+	} else {
+		logFn("MQTT-AGG", "HA Discovery skipped (--skip-discovery)", "info")
+	}
+
+	// ── 6. Sinks — 4 × *pkgsinkmqtt.Sink, one per Type. Now safe to
+	//    dial eagerly (pkg/sink/mqtt.NewSink connects at construction
+	//    time): the broker has been confirmed listening since step 4.
+	//    brokerScheme picks tcp:// vs ssl:// from the TLS flags (top of
+	//    main). MQTTCACert reuses the server cert as its own trust
+	//    anchor — see the Discovery block above for the rationale.
 	brokerURL := brokerScheme + "://localhost:" + extractPort(*listen)
 	formatter := &JSONFormatter{}
 
@@ -213,31 +271,45 @@ func main() {
 			sink: s,
 		})
 	}
-	typedSink := NewTypedSink(routes)
-	defer typedSink.Close()
+	typedSink.SetRoutes(routes)
 
-	// ── 5. runtime.Run — the engine drives source → chain → sink.
-	//    factory is the Chain itself (engine does a type-assert
-	//    on the factory; Chain implements both LineProcessor and
-	//    LineProcessorFactory in one type).
-	spec := runtime.StreamSpec{
-		Name:          "mqtt-aggregator",
-		BufferSize:    1000,
-		StatsInterval: 30 * time.Second,
-		Pipelines: []runtime.PipelineSpec{
-			{
-				Name:    "main",
-				Idx:     0,
-				Sources: []plugin.Source{src},
-				Sinks:   []plugin.Sink{typedSink},
-			},
-		},
-	}
-
-	if err := runtime.Run(ctx, spec, processor, runtime.SharedResources{}, nil, logFn); err != nil {
+	// ── 7. Block until runtime.Run finishes (ctx cancellation on
+	//    SIGINT/SIGTERM, or a pipeline error). The deferred Close
+	//    calls above then run in LIFO order: typedSink first, src
+	//    second — same shutdown order as before this staged-startup
+	//    change, just reached via a channel receive instead of a
+	//    direct blocking call.
+	if err := <-runErrCh; err != nil {
 		fmt.Fprintln(os.Stderr, "runtime:", err)
 		os.Exit(1)
 	}
+}
+
+// waitForBrokerListening probes addr with a raw TCP dial every 20ms
+// until it accepts a connection or timeout elapses. addr must be a
+// dialable host:port (e.g. "localhost:1883") — *listen itself is
+// typically "0.0.0.0:1883", a valid bind address but not a reliably
+// dialable destination across platforms, so callers pass the same
+// "localhost:<port>" form the internal clients (Discovery, the 4
+// sinks) actually connect to. Used to confirm the embedded broker's
+// listener (started asynchronously inside runtime.Run, see the
+// staged-startup block above) is actually up before any internal
+// client dials it. Mirrors the identically-named pattern in the
+// integration tests (waitForTCPListener,
+// pkg/source/mqtt/broker_integration_test.go) — duplicated rather
+// than shared because that helper lives in a _test.go file in a
+// different package.
+func waitForBrokerListening(addr string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return false
 }
 
 // extractPort splits "host:port" and returns the port substring.

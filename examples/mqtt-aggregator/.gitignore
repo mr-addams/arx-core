@@ -9,3 +9,8 @@
 # won't overwrite an already-trusted certificate.
 certs/*.crt
 certs/*.key
+
+# ── Runtime bind-mount output (docker-compose consumer-*/homeassistant) ─────
+# Created by `docker compose up` — mosquitto_sub logs and the Home
+# Assistant config directory. Not part of the example's source.
+data/

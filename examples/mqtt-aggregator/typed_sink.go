@@ -67,6 +67,13 @@ type routeMapping struct {
 type TypedSink struct {
 	name   string
 	routes []routeMapping
+
+	// ready is closed once routes are populated. Write blocks on it
+	// (see the staged-startup rationale below) instead of racing a
+	// mutex-guarded read against SetRoutes — Go's memory model gives a
+	// happens-before edge for "write before close(ready)" / "read
+	// after <-ready", so routes needs no separate lock.
+	ready chan struct{}
 }
 
 // Compile-time interface check — runtime/engine dispatches on this.
@@ -81,13 +88,44 @@ var _ plugin.Sink = (*TypedSink)(nil)
 // happens inside NewSink (or the test's mockSink constructor), which
 // the caller invoked before passing the plugin.Sink in. The TypedSink
 // only owns the close lifecycle (Close) and the dispatch path.
+//
+// Passing routes here (as every existing test does) marks the router
+// ready immediately — Write never blocks. Passing nil/empty defers
+// readiness to a later SetRoutes call — see SetRoutes for why main.go
+// needs this staged-construction path.
 func NewTypedSink(routes []routeMapping) *TypedSink {
-	cp := make([]routeMapping, len(routes))
-	copy(cp, routes)
-	return &TypedSink{
-		name:   "mqtt-aggregator:typed",
-		routes: cp,
+	t := &TypedSink{
+		name:  "mqtt-aggregator:typed",
+		ready: make(chan struct{}),
 	}
+	if len(routes) > 0 {
+		t.routes = append([]routeMapping(nil), routes...)
+		close(t.ready)
+	}
+	return t
+}
+
+// SetRoutes populates the router's routes after construction and
+// unblocks any Write call waiting on them. At most one call is
+// expected (a second call panics on close-of-closed-channel — misuse,
+// not a runtime condition worth handling gracefully).
+//
+// WHY THIS EXISTS (staged startup — main.go):
+// The embedded broker's listener only starts inside runtime.Run (via
+// coreinput.Merge → BrokerSource.Run → Broker.Serve); it is not up at
+// construction time. But pkg/sink/mqtt.NewSink dials its broker
+// EAGERLY, so the 4 real sinks this router routes to cannot be built
+// until the broker is already listening — a circular constraint,
+// since runtime.Run also needs its Sinks (this router, among them)
+// fully built BEFORE it can start. main.go breaks the cycle by
+// constructing this router empty (NewTypedSink(nil)), starting
+// runtime.Run in the background (which brings the listener up),
+// waiting for it to accept connections, and only THEN building the 4
+// real sinks and calling SetRoutes. Any event that reaches Write
+// before that point blocks (does not drop) until routes exist.
+func (t *TypedSink) SetRoutes(routes []routeMapping) {
+	t.routes = append([]routeMapping(nil), routes...)
+	close(t.ready)
 }
 
 // Name returns the sink identifier for logs and metrics.
@@ -110,6 +148,11 @@ func (t *TypedSink) Name() string { return t.name }
 // to the engine and let the engine's metrics pick it up. See
 // UNKNOWN-TYPE POLICY in the package doc.)
 func (t *TypedSink) Write(ctx context.Context, event *plugin.Event) error {
+	select {
+	case <-t.ready:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	if event == nil {
 		return fmt.Errorf("typed sink: nil event")
 	}
