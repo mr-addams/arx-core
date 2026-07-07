@@ -59,7 +59,25 @@ func main() {
 	codecDefault := flag.String("codec-default", "json", "default codec for topics not in the routing map")
 	qos := flag.Int("qos", 1, "publish QoS for the 4 typed sinks (0, 1, or 2)")
 	skipDiscovery := flag.Bool("skip-discovery", false, "skip HA Discovery (useful for local debugging without HA)")
+	// TLS wiring (Task 9.10.5a, Decision 12): when EITHER flag is
+	// non-empty, the embedded broker starts in TLS mode (server side —
+	// it presents its cert, no client cert required) AND every internal
+	// client (HA Discovery publisher + 4 typed sinks) connects with
+	// ssl:// + a CA bundle pointing at the server's own self-signed
+	// cert. There is no separate -tls-ca flag for the server side —
+	// the broker only proves its own identity, never verifies clients.
+	tlsCert := flag.String("tls-cert", "", "path to server TLS certificate (PEM); empty = plain TCP")
+	tlsKey := flag.String("tls-key", "", "path to server TLS private key (PEM); empty = plain TCP")
 	flag.Parse()
+
+	// brokerScheme is derived from the TLS flags and reused by every
+	// internal client (Discovery + 4 sinks) to pick tcp:// vs ssl://
+	// without re-deriving the boolean in three places.
+	tlsEnabled := *tlsCert != "" || *tlsKey != ""
+	brokerScheme := "tcp"
+	if tlsEnabled {
+		brokerScheme = "ssl"
+	}
 
 	logFn := func(tag, msg, level string) {
 		fmt.Fprintf(os.Stderr, "[%s] %s %s %s\n", tag, level, time.Now().Format(time.RFC3339), msg)
@@ -73,7 +91,16 @@ func main() {
 	//    The publisher is a one-shot paho client; it does not
 	//    interfere with the pipeline that follows.
 	if !*skipDiscovery {
-		dp := NewDiscoveryPublisher("tcp://localhost:"+extractPort(*listen), "arx-core-discovery")
+		// CA reuse for loopback clients: in this single-node demo
+		// the broker's self-signed leaf cert IS the trust anchor —
+		// clients connecting to localhost just need to trust the
+		// exact cert the broker is presenting, so we pass the
+		// server cert path itself as the CA. This is a demo
+		// shortcut, NOT the right pattern for a real multi-host
+		// deployment where the CA and the leaf cert are normally
+		// different files (the operator would pass the CA bundle
+		// path here instead).
+		dp := NewDiscoveryPublisher(brokerScheme+"://localhost:"+extractPort(*listen), "arx-core-discovery", *tlsCert)
 		if err := dp.Publish(ctx); err != nil {
 			// Graceful degradation — log and continue. The
 			// data-pipeline still works; HA simply will not
@@ -104,6 +131,8 @@ func main() {
 		MQTTListenAddr:    *listen,
 		MQTTCodecDefault:  *codecDefault,
 		MQTTTopicCodecMap: topicCodecMap,
+		TLSCert:           *tlsCert,
+		TLSKey:            *tlsKey,
 	}, pkgsource.BuildOptions{
 		LogFn: logFn,
 	})
@@ -154,7 +183,11 @@ func main() {
 	// ── 4. Sink — 4 × *pkgsinkmqtt.Sink, one per Type, plus
 	//    TypedSink as the router. The downstream broker is the
 	//    embedded one on *listen (single-node, Decision 20).
-	brokerURL := "tcp://localhost:" + extractPort(*listen)
+	//    brokerScheme picks tcp:// vs ssl:// from the TLS flags
+	//    (see top of main). MQTTCACert reuses the server cert
+	//    as its own trust anchor — see the Discovery block above
+	//    for the self-signed-reuse rationale.
+	brokerURL := brokerScheme + "://localhost:" + extractPort(*listen)
 	formatter := &JSONFormatter{}
 
 	routes := make([]routeMapping, 0, len(discoveryObjects))
@@ -168,6 +201,7 @@ func main() {
 			MQTTBrokerURL: brokerURL,
 			MQTTTopic:     topic,
 			MQTTQoS:       *qos,
+			MQTTCACert:    *tlsCert,
 			Formatter:     formatter,
 		}, formatter)
 		if err != nil {

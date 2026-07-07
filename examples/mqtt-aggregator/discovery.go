@@ -185,14 +185,30 @@ type DiscoveryPublisher struct {
 	// means broker-assigned. The example uses a stable name so
 	// the broker's session list is easy to grep when debugging.
 	clientID string
+
+	// caCert is the path to a PEM CA bundle the publisher uses
+	// to verify the broker's TLS certificate when brokerURL is
+	// an ssl:// / tls:// / mqtts:// scheme. Empty means the
+	// system trust store is used (works only for public CAs).
+	// The demo's self-signed loopback certs require the operator
+	// to pass the cert path; main.go passes the server cert
+	// itself as the CA — see the comment in main.go for the
+	// self-signed-reuse rationale.
+	caCert string
 }
 
 // NewDiscoveryPublisher returns a publisher configured to talk to
 // brokerURL. The actual connection happens inside Publish.
-func NewDiscoveryPublisher(brokerURL, clientID string) *DiscoveryPublisher {
+//
+// caCert is the path to a PEM CA bundle used to verify the
+// broker's TLS certificate when brokerURL uses an ssl:// / tls://
+// / mqtts:// scheme. Pass "" to fall back to the system trust
+// store (only valid for public CAs).
+func NewDiscoveryPublisher(brokerURL, clientID, caCert string) *DiscoveryPublisher {
 	return &DiscoveryPublisher{
 		brokerURL: brokerURL,
 		clientID:  clientID,
+		caCert:    caCert,
 	}
 }
 
@@ -216,7 +232,7 @@ func (d *DiscoveryPublisher) Publish(ctx context.Context) error {
 	// Open a TCP connection to the broker. The paho ClientConfig
 	// requires a live net.Conn at construction time (the same
 	// pattern as pkg/sink/mqtt uses for its long-lived sinks).
-	conn, host, err := dialDiscoveryBroker(d.brokerURL)
+	conn, host, err := dialDiscoveryBroker(d.brokerURL, d.caCert)
 	if err != nil {
 		return fmt.Errorf("discovery: dial %q: %w", d.brokerURL, err)
 	}
