@@ -153,6 +153,39 @@ type SinkConfig struct {
 	SplunkTLSCert       string // path to client TLS certificate (PEM). Optional; mTLS-style wiring.
 	SplunkTLSKey        string // path to client TLS private key (PEM). Optional.
 	SplunkCACert        string // path to CA certificate (PEM) used to verify Splunk (HEC is commonly deployed with a self-signed cert). Optional.
+
+	// Datadog Logs API v2 sink fields (Flow 010, Task 10.8: SinkConfig
+	// extension). Populated by host-side YAML for type="datadog" sinks.
+	// Used only by pkg/sink/datadog; ignored by other sinks.
+	//
+	// Flow 010 / Decision 8: Logs API v2 (POST {url}/api/v2/logs,
+	// JSON-array framing) is the only transport; v1 is out of scope.
+	// Flow 010 / Decision 9: auth is the custom "DD-API-KEY: <key>"
+	// header — distinct from Splunk's "Authorization: Splunk <token>"
+	// and Loki's Basic Auth.
+	// Flow 010 / Decision 10: DatadogBatchSize > 1000 (Datadog's hard
+	// external limit on logs per request) is rejected at parseConfig
+	// (clamp, not a silent multi-POST split) — see
+	// pkg/sink/datadog/config.go.
+	// Flow 010 / Decision 11: gzip is operator opt-in (default false),
+	// matching Loki/Splunk's pattern, even though Datadog recommends it.
+	// Flow 010 / Decision 13: DatadogURL carries the FULL base URL
+	// including region (e.g. "https://http-intake.logs.datadoghq.com"
+	// for US, ".eu" for EU, etc.) — this type does not hardcode a
+	// region; picking the wrong one silently sends logs to a region the
+	// operator cannot query from (see pkg/sink/datadog/README.md).
+	DatadogURL           string // full base URL of the Datadog Logs intake endpoint, including region, e.g. "https://http-intake.logs.datadoghq.com". Required for type="datadog".
+	DatadogAPIKey        string // Datadog API key, sent as "DD-API-KEY: <key>" header. Required for type="datadog".
+	DatadogSource        string // optional static ddsource value applied to every log.
+	DatadogTags          string // optional static ddtags value applied to every log; single comma-separated string (e.g. "env:prod,team:sre"), not a map — Datadog's own wire format.
+	DatadogHostname      string // optional static hostname value applied to every log.
+	DatadogService       string // optional static service value applied to every log.
+	DatadogBatchSize     int    // max number of logs per push request; must be <= 1000 (Datadog's hard limit — pkg/sink/datadog/config.go rejects values above it). No default here; pkg/sink/datadog applies its own default if zero.
+	DatadogFlushInterval string // max time between flushes (e.g. "5s"); parsed via time.ParseDuration in pkg/sink/datadog/config.go. No default here.
+	DatadogGzip          bool   // optional; if true, request body is gzipped and Content-Encoding: gzip is set. Datadog recommends this for production; default is operator opt-in (false).
+	DatadogTLSCert       string // path to client TLS certificate (PEM). Optional; mTLS-style wiring — uncommon for Datadog's public endpoints.
+	DatadogTLSKey        string // path to client TLS private key (PEM). Optional.
+	DatadogCACert        string // path to CA certificate (PEM) used to verify Datadog. Optional — Datadog's public endpoints use publicly-trusted certs; this is for corporate TLS-inspecting proxies.
 }
 
 // Factory — constructor function for a named sink.
