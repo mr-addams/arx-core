@@ -28,13 +28,11 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
-	"io"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -460,11 +458,6 @@ func contains(haystack, needle string) bool {
 	}
 	return false
 }
-
-// Silence the "imported and not used" warning for the io package — kept
-// for symmetry with future tests that may need to drain a Conn.
-var _ = io.Discard
-var _ atomic.Int64
 
 // TestDialBroker_TLS_SelfSignedCert proves dialBroker performs a real TLS
 // handshake for ssl:// schemes. It generates a self-signed CA + server
