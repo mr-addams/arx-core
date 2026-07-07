@@ -50,9 +50,19 @@ package mqtt
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -111,6 +121,9 @@ func startBrokerSource(t *testing.T, ctx context.Context, listenAddr string, opt
 		MQTTMaxPacketSize:    opts.maxPacketSize,
 		MaxInflightPerClient: opts.maxInflight,
 		ConnRateLimit:        opts.connRateLimit,
+
+		TLSCert: opts.tlsCert,
+		TLSKey:  opts.tlsKey,
 	}
 	pc, err := parseConfig(cfg)
 	if err != nil {
@@ -192,6 +205,8 @@ type brokerTestOptions struct {
 	maxPacketSize  int
 	maxInflight    int
 	connRateLimit  int
+	tlsCert        string // path to server cert PEM; empty = plain TCP
+	tlsKey         string // path to server key PEM; empty = plain TCP
 }
 
 // pahoConnectAndPublish opens a TCP connection to the broker, performs
@@ -617,3 +632,133 @@ var _ = packets.SUBACK
 // (e.g. for T10.2 stress scenarios) will use it. The single
 // declaration here costs nothing and keeps the import stable.
 var _ = sync.WaitGroup{}
+
+// TestMQTTBroker_TLS_SelfSignedCert proves the embedded broker's TLS
+// listener (Task 9.10.1, buildTLSConfig wired into Serve) accepts a real
+// TLS client connection. Generates a self-signed server cert at test
+// runtime, starts a BrokerSource with tlsCert/tlsKey set, dials it via
+// tls.Dial with the same cert loaded into the client's trust pool
+// (mirrors the client-verifies-server model used by pkg/sink/mqtt's
+// equivalent test, TestDialBroker_TLS_SelfSignedCert, Task 9.9), performs
+// the MQTT CONNECT handshake over the tls.Conn, and publishes one
+// message — asserting it arrives on the BrokerSource's out channel with
+// the expected Envelope, exactly like the plain-TCP path in
+// TestMQTTBroker_PublishProducesEvent.
+func TestMQTTBroker_TLS_SelfSignedCert(t *testing.T) {
+	const testTimeout = 15 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	certPEM, keyPEM := generateBrokerTestCert(t)
+	certFile := filepath.Join(t.TempDir(), "server.crt")
+	keyFile := filepath.Join(t.TempDir(), "server.key")
+	if err := os.WriteFile(certFile, certPEM, 0o600); err != nil {
+		t.Fatalf("write cert file: %v", err)
+	}
+	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil {
+		t.Fatalf("write key file: %v", err)
+	}
+
+	port := freeTCPPort(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	_, out, shutdown := startBrokerSource(t, ctx, addr, brokerTestOptions{
+		tlsCert: certFile,
+		tlsKey:  keyFile,
+	})
+	defer shutdown()
+
+	// Client-side trust pool: exactly the one self-signed cert we generated.
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(certPEM) {
+		t.Fatal("failed to load generated cert into client trust pool")
+	}
+
+	conn, err := tls.Dial("tcp", addr, &tls.Config{RootCAs: pool})
+	if err != nil {
+		t.Fatalf("tls.Dial: %v", err)
+	}
+	defer conn.Close()
+
+	clientID := "t9-10-2-tls-client"
+	client := pahoclient.NewClient(pahoclient.ClientConfig{
+		Conn:     conn,
+		ClientID: clientID,
+	})
+	ca, err := client.Connect(ctx, &pahoclient.Connect{
+		ClientID:   clientID,
+		CleanStart: true,
+		KeepAlive:  30,
+	})
+	if err != nil {
+		t.Fatalf("client.Connect over TLS: %v", err)
+	}
+	if ca.ReasonCode != 0 {
+		t.Fatalf("CONNACK reason code = %d, want 0 (success)", ca.ReasonCode)
+	}
+	defer func() { _ = client.Disconnect(&pahoclient.Disconnect{ReasonCode: 0}) }()
+
+	topic := "test/integration/9.10.2/tls"
+	payload := []byte("tls-broker-marker")
+	if _, err := client.Publish(ctx, &pahoclient.Publish{
+		Topic:   topic,
+		QoS:     0,
+		Payload: payload,
+	}); err != nil {
+		t.Fatalf("client.Publish over TLS: %v", err)
+	}
+
+	select {
+	case ev := <-out:
+		if ev.Envelope.Metadata["mqtt.topic"] != topic {
+			t.Errorf("mqtt.topic = %q, want %q", ev.Envelope.Metadata["mqtt.topic"], topic)
+		}
+		payloadBytes, ok := ev.Payload.([]byte)
+		if !ok {
+			t.Fatalf("Payload type = %T, want []byte", ev.Payload)
+		}
+		if string(payloadBytes) != string(payload) {
+			t.Errorf("payload = %q, want %q", payloadBytes, payload)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not receive event on out channel within 5s of TLS publish")
+	}
+}
+
+// generateBrokerTestCert creates an ephemeral ECDSA P-256 self-signed
+// certificate valid for "127.0.0.1", returned as PEM-encoded cert+key
+// bytes. Mirrors pkg/sink/mqtt/sink_test.go's generateSelfSignedCertForTest
+// (Task 9.9) — duplicated rather than shared because pkg/source/mqtt and
+// pkg/sink/mqtt are different packages.
+func generateBrokerTestCert(t *testing.T) (certPEM, keyPEM []byte) {
+	t.Helper()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
+	if err != nil {
+		t.Fatalf("generate serial: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "arx-core mqtt broker TLS test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:         true,
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	derBytes, err := x509.CreateCertificate(rand.Reader, template, template, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal ec private key: %v", err)
+	}
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM
+}
