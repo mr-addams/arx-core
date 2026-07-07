@@ -57,6 +57,7 @@ Top-level packages:
   - `exec` — fan events out to a child process via stdin.
   - `file` — append lines to a file (with rotation hooks).
   - `format` — render events through a pluggable text/JSON encoder before downstream dispatch.
+  - `loki` — batched HTTP push egress to Grafana Loki (`POST /loki/api/v1/push`), stdlib `net/http` only, with optional TLS/mTLS, gzip, tenant ID, and Basic Auth.
   - `mqtt` — client-publish egress via `eclipse/paho.golang` (Publish events to an MQTT broker).
   - `sentinel` — emit to an internal sentinel channel for in-process fan-out.
   - `stdout` — write to standard output.

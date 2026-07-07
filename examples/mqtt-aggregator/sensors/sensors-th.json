@@ -1,6 +1,7 @@
 {
     "BROKER_URL": "arx-core-app",
     "BROKER_PORT": 1883,
+    "TLS_CA_PATH": "/certs/server.crt",
     "QOS": 1,
     "TIME_INTERVAL": 5,
     "TOPICS": [

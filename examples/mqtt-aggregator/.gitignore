@@ -1,0 +1,16 @@
+# ── Generated TLS demo artifacts (Task 9.10.5b) ─────────────────────────────
+# The certs/gen-certs.sh script generates a self-signed server cert and key,
+# which arx-core-app uses for the embedded MQTT broker. These files
+# must not end up in the repository:
+#   - they are tied to the operator's specific machine (CN/extension are not universal),
+#   - the 10-year validity makes rotation pointless within git history,
+#   - regeneration is done locally via ./certs/gen-certs.sh.
+# The script's idempotency guarantees that a repeated `docker compose up`
+# won't overwrite an already-trusted certificate.
+certs/*.crt
+certs/*.key
+
+# ── Runtime bind-mount output (docker-compose consumer-*/homeassistant) ─────
+# Created by `docker compose up` — mosquitto_sub logs and the Home
+# Assistant config directory. Not part of the example's source.
+data/

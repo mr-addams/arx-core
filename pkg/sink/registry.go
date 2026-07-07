@@ -51,12 +51,12 @@ import (
 // product to pick a Formatter. Sinks depend only on the Formatter
 // interface (pkg/sink/format), not on any concrete product type.
 //
-// Flow 008 / Phase 6: MQTT-поля (MQTT*) added for type="mqtt" sinks
-// (client-publish egress). brokerURL и topic обязательны для MQTT-режима;
-// остальные поля опциональны с разумными дефолтами в pkg/sink/mqtt.
-// TLS-параметры (TLSCert/TLSKey/CACert) присутствуют в конфиге как
-// TD-08 surface; verify-mode и min-TLS-version enforce отложены
-// (см. README pkg/sink/mqtt).
+// Flow 008 / Phase 6: MQTT fields (MQTT*) added for type="mqtt" sinks
+// (client-publish egress). brokerURL and topic are required for MQTT mode;
+// the remaining fields are optional with sensible defaults in pkg/sink/mqtt.
+// TLS parameters (TLSCert/TLSKey/CACert) are present in the config as a
+// TD-08 surface; verify-mode and min-TLS-version enforcement are deferred
+// (see README pkg/sink/mqtt).
 //
 // This type is independent of internal/config to avoid import cycles.
 type SinkConfig struct {
@@ -85,6 +85,32 @@ type SinkConfig struct {
 	MQTTCACert    string // path to CA certificate (PEM) used to verify the broker. Optional. TD-08.
 	MQTTUsername  string // optional credentials; paho sends as MQTT CONNECT username.
 	MQTTPassword  string // optional credentials; paho sends as MQTT CONNECT password.
+
+	// Loki-sink fields (Flow 009, Phase 1: SinkConfig extension).
+	// Populated by host-side YAML for type="loki" sinks. Used only by
+	// pkg/sink/loki; ignored by other sinks.
+	//
+	// Flow 009 / Decision 1: Loki Push API (JSON) is the only transport.
+	// Flow 009 / Decision 4: stream labels are a single static set on the
+	// sink (no per-event dynamic labels).
+	// Flow 009 / Decision 9: defaults (batch_size, flush_interval) live
+	// inside pkg/sink/loki, NOT in SinkConfig — same pattern as MQTT QoS
+	// default handled in mqtt package.
+	//
+	// Duration fields (LokiFlushInterval) are kept as strings here and
+	// parsed via time.ParseDuration inside pkg/sink/loki/config.go; mirrors
+	// the primitive-only style of the MQTT-sink fields above.
+	LokiURL           string            // base URL of Loki push endpoint, e.g. "https://loki.example.com:3100". Required for type="loki".
+	LokiLabels        map[string]string // static set of stream labels, e.g. {"job":"arxsentinel"}. Required (non-empty) for type="loki" — Loki rejects streams without at least one label.
+	LokiBatchSize     int               // max number of log lines per push request. No default here; pkg/sink/loki applies its own default if zero.
+	LokiFlushInterval string            // max time between flushes (e.g. "5s"); parsed via time.ParseDuration in pkg/sink/loki/config.go. No default here; pkg/sink/loki applies its own default if empty.
+	LokiTenantID      string            // optional value for the X-Scope-OrgID header (multi-tenant Loki).
+	LokiUsername      string            // optional HTTP Basic Auth username (Grafana Cloud convention: instance ID). LokiPassword must also be set.
+	LokiPassword      string            // optional HTTP Basic Auth password (Grafana Cloud convention: API key). LokiUsername must also be set.
+	LokiGzip          bool              // optional; if true, request body is gzipped and Content-Encoding: gzip is set.
+	LokiTLSCert       string            // path to client TLS certificate (PEM). Optional; mTLS-style wiring. TD-08.
+	LokiTLSKey        string            // path to client TLS private key (PEM). Optional. TD-08.
+	LokiCACert        string            // path to CA certificate (PEM) used to verify Loki. Optional. TD-08.
 }
 
 // Factory — constructor function for a named sink.

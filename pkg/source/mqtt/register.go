@@ -35,12 +35,13 @@ import (
 
 // factory is the source factory registered under the "mqtt" name. It is
 // identical in shape to every other source factory in the project
-// (see pkg/source/http/source.go for the reference). The BuildOptions
-// are accepted but not consumed in the broker path yet — auth / acl
-// are policy concerns owned by the host, not arx-core (Decision 4),
-// and the host would pass them through a future option pattern. For
-// now broker is the neutral default (DefaultIngestOnlyACL + nil
-// authenticator, see hooks.go and Decision 3).
+// (see pkg/source/http/source.go for the reference). Auth / ACL are
+// policy concerns owned by the host, not arx-core (Decision 4); a host
+// that needs a custom Authenticator/ACLChecker passes a *BrokerHooks via
+// opts.Extra (see hooks.go's BrokerHooks doc-comment). When opts.Extra is
+// nil, not a *BrokerHooks, or a *BrokerHooks field is left nil, the
+// neutral default applies (DefaultIngestOnlyACL + nil authenticator, see
+// hooks.go and Decision 3).
 //
 // Behaviour by parsed config mode:
 //
@@ -60,8 +61,6 @@ import (
 //     path here is defensive (a future refactor that bypasses
 //     parseConfig would otherwise reach this branch).
 func factory(cfg pkgsource.InputConfig, opts pkgsource.BuildOptions) (plugin.Source, error) {
-	_ = opts // reserved for future BuildOptions-driven wiring (e.g. log fn).
-
 	parsed, err := parseConfig(cfg)
 	if err != nil {
 		return nil, err
@@ -69,12 +68,19 @@ func factory(cfg pkgsource.InputConfig, opts pkgsource.BuildOptions) (plugin.Sou
 
 	switch parsed.mode {
 	case "broker":
-		// Auth/ACL are policy concerns; in this build the host has
-		// not yet been given a way to inject them via BuildOptions,
-		// so the source uses the neutral defaults (nil auth,
-		// DefaultIngestOnlyACL wired inside NewBroker when acl is
-		// nil — see hooks.go and broker_impl.go).
-		return newBrokerSource(parsed, nil, nil), nil
+		// opts.Extra, if a *BrokerHooks, carries the host's custom
+		// Authenticator/ACLChecker (see hooks.go). Any other value
+		// (nil, or a type mismatch from a differently-typed Extra
+		// meant for another source) falls back to the neutral
+		// default: nil auth, DefaultIngestOnlyACL wired inside
+		// NewBroker when acl is nil (hooks.go, Decision 3).
+		var auth Authenticator
+		var acl ACLChecker
+		if hooks, ok := opts.Extra.(*BrokerHooks); ok && hooks != nil {
+			auth = hooks.Auth
+			acl = hooks.ACL
+		}
+		return newBrokerSource(parsed, auth, acl), nil
 	case "client":
 		// Phase 7 deliverable. The *Client is built lazily inside
 		// Run so the autopaho OnPublishReceived closure can be

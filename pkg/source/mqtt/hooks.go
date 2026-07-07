@@ -75,6 +75,22 @@ type ACLChecker interface {
 	CheckSubscribe(clientID, topic string) bool
 }
 
+// BrokerHooks is the concrete type broker-mode hosts pass via
+// pkgsource.BuildOptions.Extra to inject a custom Authenticator and/or
+// ACLChecker. The factory in register.go type-asserts opts.Extra to
+// *BrokerHooks; either field left nil falls back to the neutral default
+// (nil Authenticator = no credential check, nil ACLChecker =
+// DefaultIngestOnlyACL) — same defaults as when Extra itself is nil or
+// absent. This is the "future BuildOptions-driven wiring" the factory's
+// doc-comment used to describe as not yet implemented (Decision 4): the
+// generic pkg/source.BuildOptions cannot hold a concrete mqtt type
+// directly (dependency rule), so Extra any is the escape hatch, and this
+// struct is the mqtt-owned shape on the other side of that type assertion.
+type BrokerHooks struct {
+	Auth Authenticator
+	ACL  ACLChecker
+}
+
 // DefaultIngestOnlyACL is the arx-core-shipped ACLChecker that realizes
 // the ingest-only posture (Decision 3): SUBSCRIBE is rejected for every
 // client and every topic filter, PUBLISH is allowed for every client and
