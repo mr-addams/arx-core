@@ -51,12 +51,12 @@ import (
 // product to pick a Formatter. Sinks depend only on the Formatter
 // interface (pkg/sink/format), not on any concrete product type.
 //
-// Flow 008 / Phase 6: MQTT-поля (MQTT*) added for type="mqtt" sinks
-// (client-publish egress). brokerURL и topic обязательны для MQTT-режима;
-// остальные поля опциональны с разумными дефолтами в pkg/sink/mqtt.
-// TLS-параметры (TLSCert/TLSKey/CACert) присутствуют в конфиге как
-// TD-08 surface; verify-mode и min-TLS-version enforce отложены
-// (см. README pkg/sink/mqtt).
+// Flow 008 / Phase 6: MQTT fields (MQTT*) added for type="mqtt" sinks
+// (client-publish egress). brokerURL and topic are required for MQTT mode;
+// the remaining fields are optional with sensible defaults in pkg/sink/mqtt.
+// TLS parameters (TLSCert/TLSKey/CACert) are present in the config as a
+// TD-08 surface; verify-mode and min-TLS-version enforcement are deferred
+// (see README pkg/sink/mqtt).
 //
 // This type is independent of internal/config to avoid import cycles.
 type SinkConfig struct {
