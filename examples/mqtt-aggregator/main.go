@@ -41,6 +41,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -51,13 +52,17 @@ import (
 	pkgsink "github.com/mr-addams/arx-core/pkg/sink"
 	pkgsinkmqtt "github.com/mr-addams/arx-core/pkg/sink/mqtt"
 	pkgsource "github.com/mr-addams/arx-core/pkg/source"
+	pkgsourcemqtt "github.com/mr-addams/arx-core/pkg/source/mqtt"
 
-	// Blank-imports wire the source/sink plugin factories via
-	// their package init() hooks. Without these, source.Build("mqtt", ...)
-	// and sink.Build(ctx, {Type: "mqtt", ...}) return "unknown" errors.
+	// Blank-import wires the sink plugin factory via its package init()
+	// hook. Without it, sink.Build(ctx, {Type: "mqtt", ...}) returns an
+	// "unknown" error. pkg/source/mqtt is imported by name above (not
+	// blank) because main also references pkgsourcemqtt.BrokerHooks for
+	// the custom ACL below — the import itself still runs the package's
+	// init() registration, a named import is not "quieter" than a blank
+	// one for that purpose.
 	// The codecs (json, plain) register themselves on their own init().
 	_ "github.com/mr-addams/arx-core/pkg/sink/mqtt"
-	_ "github.com/mr-addams/arx-core/pkg/source/mqtt"
 
 	// Codecs — json for the simulator payloads, plain kept available
 	// for the broker-mode default. mqttdecode.Processor looks up
@@ -65,6 +70,32 @@ import (
 	// is empty.
 	_ "github.com/mr-addams/arx-core/pkg/codec"
 )
+
+// egressSubscribeACL is the example-owned pkg/source/mqtt.ACLChecker that
+// opens exactly the two topic namespaces this demo's real external
+// consumers (mosquitto_sub × 4, Home Assistant) need to SUBSCRIBE to:
+//
+//   - "out/" — the 4 republished, typed channels (out/temperature, ...).
+//     The whole point of TypedSink (Decision 26) is that something
+//     downstream reads these; a subscribe-denied broker would make the
+//     example's own consumer-* containers useless.
+//   - "homeassistant/" — the MQTT Discovery config namespace
+//     (discovery.go publishes retained config messages there); Home
+//     Assistant's own MQTT integration subscribes back to it as part of
+//     its normal Discovery protocol, independent of the out/* topics.
+//
+// Every other topic (crucially the raw sensors/* ingest path) stays
+// subscribe-denied, same as pkg/source/mqtt.DefaultIngestOnlyACL — this
+// type only WIDENS the default, it does not replace its posture.
+// CheckPublish is unrestricted, mirroring DefaultIngestOnlyACL's own
+// "publish policy is the operator's choice" stance (hooks.go).
+type egressSubscribeACL struct{}
+
+func (egressSubscribeACL) CheckPublish(clientID, topic string) bool { return true }
+
+func (egressSubscribeACL) CheckSubscribe(clientID, topic string) bool {
+	return strings.HasPrefix(topic, "out/") || strings.HasPrefix(topic, "homeassistant/")
+}
 
 func main() {
 	listen := flag.String("listen", "0.0.0.0:1883", "MQTT broker listen address (host:port)")
@@ -126,6 +157,14 @@ func main() {
 		TLSKey:            *tlsKey,
 	}, pkgsource.BuildOptions{
 		LogFn: logFn,
+		// The library default (DefaultIngestOnlyACL) rejects every
+		// SUBSCRIBE — correct for a pure ingest path, but this demo's
+		// whole point is real external consumers (mosquitto_sub, Home
+		// Assistant) subscribing to the 4 out/* republish topics and to
+		// HA's own discovery/status namespace. egressSubscribeACL below
+		// opens exactly those two prefixes; everything else (including
+		// the raw sensors/* ingest topics) stays subscribe-denied.
+		Extra: &pkgsourcemqtt.BrokerHooks{ACL: egressSubscribeACL{}},
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "source build:", err)
