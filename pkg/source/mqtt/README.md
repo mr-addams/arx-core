@@ -178,18 +178,34 @@ own `Disconnect` (well-tested by the library itself).
 
 ## TLS
 
+> **TD closed (Flow 009, Task 9.10 / Decision 12).** This section
+> previously said the broker refuses to start with TLS configured
+> ("Phase 5.12 not implemented") — that is no longer true.
+
 TLS is configured via the shared `TLSCert` / `TLSKey` fields (same as
-the http source). In the current build the broker refuses to start
-when TLS is configured and surfaces the error:
+the http source). When set, `Serve` (`broker_impl.go`) builds a
+`*tls.Config` via `buildTLSConfig(tlsCert, tlsKey)`
+(`tls.LoadX509KeyPair` under the hood) and installs it on
+`listeners.Config.TLSConfig`. There is no separate TLS listener type
+to learn: mochi-mqtt's own `listeners.NewTCP` picks `tls.Listen` over
+`net.Listen` internally based on whether `TLSConfig` is nil
+(`mochi-mqtt/server/v2@v2.7.9` `listeners/tcp.go`) — arx-core's side
+just supplies the config, the same `listeners.NewTCP(cfg)` call
+handles both cases.
 
-```
-mqtt: TLS listener support is not yet implemented in this build (Phase 5.12)
-```
+The broker only proves its own identity to connecting clients (server
+cert+key); it does **not** require a client certificate — there is no
+CA/mTLS-in parameter here, unlike the sink-side and Loki-sink
+`buildTLSConfig` helpers, which accept an optional CA to verify the
+*remote* peer. This is a scope choice, not an oversight: the broker
+is the server in this handshake, and requiring client certificates
+from every connecting MQTT client is a materially different security
+posture that was not asked for. Track it separately if ever needed.
 
-This is intentional honesty: a silently-plain-TCP listener would
-violate the operator's expectation. The follow-up adds
-`listeners.NewTCP` + `listeners.NewTLSConfig` wiring in
-`broker_impl.go`.
+What is **not** exposed: minimum TLS version enforcement (whatever
+`crypto/tls` negotiates by default) and `InsecureSkipVerify` (not
+exposed — deliberately, same posture as `pkg/sink/loki` and
+`pkg/sink/mqtt`).
 
 ## File layout
 
