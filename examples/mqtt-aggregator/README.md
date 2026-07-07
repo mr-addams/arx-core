@@ -156,7 +156,7 @@ this is a one-time manual step after first boot:
 | `typed_sink_test.go`    | Unit tests for the router                                        |
 | `discovery.go`          | `DiscoveryPublisher` — one-shot HA Discovery `paho` client        |
 | `discovery_test.go`     | Unit tests for the Discovery JSON payload shape                   |
-| `dial.go`               | Tiny `tcp://` dialer shared by the discovery publisher            |
+| `dial.go`               | Dialer shared by the discovery publisher (`tcp://` and TLS)       |
 | `json_formatter.go`     | `format.Formatter` rendering `*SensorReading` to JSON             |
 | `main.go`               | Host wiring, `//go:build with_mqtt_broker`, `runtime.Run`         |
 | `main_stub.go`          | `//go:build !with_mqtt_broker` placeholder entry point            |
