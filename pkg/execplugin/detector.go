@@ -1,14 +1,14 @@
 // ========================== pkg/execplugin — ExecDetector ===============================
-//   Detector that delegates detection logic to an external plugin process.
 //
-//   WHAT IS HERE:
-//     - ExecDetector — implements plugin.Detector using subprocess communication
-//     - Serialization of DetectRequest and deserialization of DetectResponse
+//	Detector that delegates detection logic to an external plugin process.
 //
-//   WHAT IS NOT HERE:
-//     - ManagedProcess lifecycle (process.go)
-//     - Protocol message types (protocol.go)
-
+//	WHAT IS HERE:
+//	  - ExecDetector — implements plugin.Detector using subprocess communication
+//	  - Serialization of DetectRequest and deserialization of DetectResponse
+//
+//	WHAT IS NOT HERE:
+//	  - ManagedProcess lifecycle (process.go)
+//	  - Protocol message types (protocol.go)
 package execplugin
 
 import (

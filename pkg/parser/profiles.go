@@ -1,25 +1,25 @@
 // ========================== Module parser/profiles ======================================
-//   Built-in server profiles: preconfigured parsers for common HTTP servers.
-//   Each profile wraps an existing parser (RegexParser) with server-specific settings.
 //
-//   WHAT IS HERE:
-//     - Profiles map: profile name → factory function
-//     - AvailableProfiles(): sorted list for error messages
-//     - Five profiles: apache, caddy, traefik, haproxy-http, litespeed
+//	Built-in server profiles: preconfigured parsers for common HTTP servers.
+//	Each profile wraps an existing parser (RegexParser) with server-specific settings.
 //
-//   Design note (Decision 2 deviation):
-//     DECISIONS.md planned caddy and traefik as JSONParser profiles.
-//     In practice, Caddy v2 JSON uses nested objects and Traefik JSON splits
-//     the request into method/path/proto — neither maps cleanly to JSONParser's
-//     single-field "request" contract.
-//     All five profiles use RegexParser instead.
-//     Deploy examples (deploy/examples/<server>/) show the server-side config
-//     that produces logs matching the profile's pattern.
+//	WHAT IS HERE:
+//	  - Profiles map: profile name → factory function
+//	  - AvailableProfiles(): sorted list for error messages
+//	  - Five profiles: apache, caddy, traefik, haproxy-http, litespeed
 //
-//   WHAT IS NOT HERE:
-//     - Parser interface (parser.go)
-//     - buildParser dispatch (main.go)
-
+//	Design note (Decision 2 deviation):
+//	  DECISIONS.md planned caddy and traefik as JSONParser profiles.
+//	  In practice, Caddy v2 JSON uses nested objects and Traefik JSON splits
+//	  the request into method/path/proto — neither maps cleanly to JSONParser's
+//	  single-field "request" contract.
+//	  All five profiles use RegexParser instead.
+//	  Deploy examples (deploy/examples/<server>/) show the server-side config
+//	  that produces logs matching the profile's pattern.
+//
+//	WHAT IS NOT HERE:
+//	  - Parser interface (parser.go)
+//	  - buildParser dispatch (main.go)
 package parser
 
 import (

@@ -1,19 +1,19 @@
 // ========================== pkg/execplugin — ExecSource ===============================
-//   Source that streams log entries from an external plugin process.
 //
-//   WHAT IS HERE:
-//     - ExecSource — implements plugin.Source using subprocess communication
-//     - Start/stop control signals, line-by-line SourceEntry reading
+//	Source that streams log entries from an external plugin process.
 //
-//   WHAT IS NOT HERE:
-//     - ManagedProcess lifecycle (process.go)
-//     - Protocol message types (protocol.go)
+//	WHAT IS HERE:
+//	  - ExecSource — implements plugin.Source using subprocess communication
+//	  - Start/stop control signals, line-by-line SourceEntry reading
 //
-//   DESIGN NOTE:
-//     ExecSource does NOT own a persistent ManagedProcess. Instead, it creates
-//     one each time Run() is called. This allows the source to be stopped and
-//     restarted cleanly. ManagedProcess lifetime = Run() lifetime.
-
+//	WHAT IS NOT HERE:
+//	  - ManagedProcess lifecycle (process.go)
+//	  - Protocol message types (protocol.go)
+//
+//	DESIGN NOTE:
+//	  ExecSource does NOT own a persistent ManagedProcess. Instead, it creates
+//	  one each time Run() is called. This allows the source to be stopped and
+//	  restarted cleanly. ManagedProcess lifetime = Run() lifetime.
 package execplugin
 
 import (
@@ -90,9 +90,9 @@ func (s *ExecSource) Run(ctx context.Context, out chan<- *plugin.Event) error {
 	}
 	defer proc.Close()
 
-	// Устанавливаем таймаут на чтение строк из stdout плагина (H2, L1).
-	// Если плагин завис и не отправляет данные дольше 30s, Recv() вернёт
-	// timeout error, что приведёт к пересозданию процесса при следующем Run().
+	// Set a read timeout for lines from the plugin stdout (H2, L1).
+	// If the plugin hangs and stops sending data for more than 30s, Recv() returns
+	// a timeout error, which causes the process to be recreated on the next Run().
 	proc.SetReadTimeout(30 * time.Second)
 
 	// Send start signal

@@ -1,35 +1,38 @@
 // ========================== Module: pkg/sink/mqtt — MQTT Sink ============================
-//   Publishes pipeline events to an external MQTT broker via the
-//   eclipse/paho.golang v0.23.0 client library. Serialization is delegated to
-//   an injected Formatter (pkg/sink/format.Formatter); the sink owns only the
-//   paho-client lifecycle (Connect / Publish / Disconnect) and the statistics
-//   counters.
 //
-//   GATE B / Flow 083: the sink calls s.formatter.Format(event) directly on
-//   the generic *plugin.Event; the injected Formatter owns any payload
-//   type-assertion. The core sink has no knowledge of the payload type.
+//	Publishes pipeline events to an external MQTT broker via the
+//	eclipse/paho.golang v0.23.0 client library. Serialization is delegated to
+//	an injected Formatter (pkg/sink/format.Formatter); the sink owns only the
+//	paho-client lifecycle (Connect / Publish / Disconnect) and the statistics
+//	counters.
 //
-//   PACKAGE-LEVEL CHOICE (Phase 6 / T6.4 brief — "decide in place"):
-//   The paho Client is constructed and Connect() is called eagerly inside
-//   NewSink. Rationale:
-//     - paho.ClientConfig.Conn must be a live net.Conn at construction time;
-//       constructing a client without a working Conn and reconnecting later
-//       would require duplicating the dial logic in two places.
-//     - Eager connect surfaces broker-side configuration errors at sink
-//       startup, before the pipeline has begun producing events. A
-//       "configured but not yet connected" sink would defer the first
-//       failure to the first Write, where it is harder to recover.
-//   The cost is that NewSink may block briefly on TCP + MQTT-CONNECT; this
-//   is acceptable for a sink (lifespan = entire pipeline runtime) and
-//   matches the eager pattern used by pkg/sink/file.NewFileSink.
-
+//	GATE B / Flow 083: the sink calls s.formatter.Format(event) directly on
+//	the generic *plugin.Event; the injected Formatter owns any payload
+//	type-assertion. The core sink has no knowledge of the payload type.
+//
+//	PACKAGE-LEVEL CHOICE (Phase 6 / T6.4 brief — "decide in place"):
+//	The paho Client is constructed and Connect() is called eagerly inside
+//	NewSink. Rationale:
+//	  - paho.ClientConfig.Conn must be a live net.Conn at construction time;
+//	    constructing a client without a working Conn and reconnecting later
+//	    would require duplicating the dial logic in two places.
+//	  - Eager connect surfaces broker-side configuration errors at sink
+//	    startup, before the pipeline has begun producing events. A
+//	    "configured but not yet connected" sink would defer the first
+//	    failure to the first Write, where it is harder to recover.
+//	The cost is that NewSink may block briefly on TCP + MQTT-CONNECT; this
+//	is acceptable for a sink (lifespan = entire pipeline runtime) and
+//	matches the eager pattern used by pkg/sink/file.NewFileSink.
 package mqtt
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -98,9 +101,11 @@ type Sink struct {
 //
 // Construction steps:
 //  1. parseConfig — validates required fields (brokerURL, topic) and QoS range.
-//  2. dial brokerURL — net.Dial on the URL's host:port. "tcp://" / "ssl://"
-//     scheme is stripped; TLS termination is out of scope for Phase 6
-//     (TD-08 deferred — see README "TLS — TD-08 status").
+//  2. dial brokerURL — net.Dial for tcp:// / mqtt:// / ws:// / wss:// schemes;
+//     tls.Dial (with a *tls.Config built from MQTTTLSCert / MQTTTLSKey /
+//     MQTTCACert via buildTLSConfig) for ssl:// / tls:// / mqtts:// schemes.
+//     The resulting tls.Conn is handed to paho.NewClient — paho.golang is
+//     TLS-agnostic and treats it the same as a plain net.Conn.
 //  3. construct paho.Client and call Connect() — establishes the MQTT
 //     session (CONNACK handshake). A non-zero ReasonCode in the CONNACK
 //     is treated as a construction error.
@@ -119,7 +124,7 @@ func NewSink(cfg pkgsink.SinkConfig, formatter format.Formatter) (*Sink, error) 
 		return nil, err
 	}
 
-	conn, host, err := dialBroker(parsed.brokerURL)
+	conn, host, err := dialBroker(parsed)
 	if err != nil {
 		return nil, fmt.Errorf("mqtt sink %s: dial: %w", parsed.brokerURL, err)
 	}
@@ -285,24 +290,30 @@ func (s *Sink) Write(ctx context.Context, event *plugin.Event) error {
 	return nil
 }
 
-// dialBroker extracts host:port from a broker URL and dials the broker over
-// TCP. "tcp://" / "ws://" / etc. — only the host:port is used; the scheme is
-// stripped. TLS termination is out of scope for Phase 6 (TD-08 deferred).
+// dialBroker extracts host:port from parsed.brokerURL and dials the broker.
+// For plain schemes (tcp://, mqtt://, ws://, wss://) it uses net.Dial —
+// behaviour unchanged from before TLS was wired. For TLS schemes (ssl://,
+// tls://, mqtts://) it builds a *tls.Config from parsed.tlsCert / tlsKey /
+// caCert via buildTLSConfig and dials with tls.Dial — the resulting tls.Conn
+// is returned (it satisfies net.Conn, so paho.NewClient accepts it without
+// changes).
 //
-// Default ports follow the MQTT spec: 1883 for tcp://, 8883 for ssl://. The
-// returned host string reflects the resolved port (used for naming/logging).
+// Default ports follow the MQTT spec: 1883 for tcp:// / mqtt://, 8883 for
+// ssl:// / tls:// / mqtts://. The returned host string reflects the resolved
+// port (used for naming/logging).
 //
 // Returns the live net.Conn, the resolved host:port, and any dial error.
-func dialBroker(brokerURL string) (net.Conn, string, error) {
-	u, err := url.Parse(brokerURL)
+func dialBroker(parsed *parsedConfig) (net.Conn, string, error) {
+	u, err := url.Parse(parsed.brokerURL)
 	if err != nil {
-		return nil, "", fmt.Errorf("parse broker url %q: %w", brokerURL, err)
+		return nil, "", fmt.Errorf("parse broker url %q: %w", parsed.brokerURL, err)
 	}
 	if u.Host == "" {
-		return nil, "", fmt.Errorf("broker url %q has no host", brokerURL)
+		return nil, "", fmt.Errorf("broker url %q has no host", parsed.brokerURL)
 	}
-	// Default to port 1883 for tcp:// scheme (standard MQTT); honour
-	// explicit ports when set.
+	// Default to standard MQTT ports when the operator did not pin one:
+	// 1883 for plain schemes, 8883 for TLS schemes. Honour explicit ports
+	// when set.
 	if u.Port() == "" {
 		switch u.Scheme {
 		case "tcp", "mqtt":
@@ -311,11 +322,57 @@ func dialBroker(brokerURL string) (net.Conn, string, error) {
 			u.Host = u.Host + ":8883"
 		}
 	}
-	conn, err := net.Dial("tcp", u.Host)
-	if err != nil {
-		return nil, "", fmt.Errorf("dial %q: %w", u.Host, err)
+	switch u.Scheme {
+	case "ssl", "tls", "mqtts":
+		tlsConfig, err := buildTLSConfig(parsed)
+		if err != nil {
+			return nil, "", fmt.Errorf("tls config: %w", err)
+		}
+		conn, err := tls.Dial("tcp", u.Host, tlsConfig)
+		if err != nil {
+			return nil, "", fmt.Errorf("tls dial %q: %w", u.Host, err)
+		}
+		return conn, u.Host, nil
+	default:
+		conn, err := net.Dial("tcp", u.Host)
+		if err != nil {
+			return nil, "", fmt.Errorf("dial %q: %w", u.Host, err)
+		}
+		return conn, u.Host, nil
 	}
-	return conn, u.Host, nil
+}
+
+// buildTLSConfig constructs a *tls.Config from parsed.tlsCert / tlsKey /
+// caCert. Mirrors pkg/sink/loki/sink.go's buildHTTPClient TLS wiring,
+// adapted to return *tls.Config instead of a configured *http.Client. When
+// none of the three fields are set, returns an empty *tls.Config (no client
+// cert, system trust pool, no verify-mode overrides) — tls.Dial then uses
+// the system trust store to verify the broker's certificate, the same as
+// net/http's default transport does for https:// URLs.
+//
+// Returns an error if the client cert/key pair cannot be loaded, the CA file
+// cannot be read, or the CA file contains no valid PEM certificates.
+func buildTLSConfig(parsed *parsedConfig) (*tls.Config, error) {
+	tlsConfig := &tls.Config{}
+	if parsed.tlsCert != "" {
+		cert, err := tls.LoadX509KeyPair(parsed.tlsCert, parsed.tlsKey)
+		if err != nil {
+			return nil, fmt.Errorf("load client cert/key: %w", err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{cert}
+	}
+	if parsed.caCert != "" {
+		caPEM, err := os.ReadFile(parsed.caCert)
+		if err != nil {
+			return nil, fmt.Errorf("read ca cert: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("ca cert %s: no valid certificates found", parsed.caCert)
+		}
+		tlsConfig.RootCAs = pool
+	}
+	return tlsConfig, nil
 }
 
 // newSinkWithClient is the test-only constructor. It builds a *Sink

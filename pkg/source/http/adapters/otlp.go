@@ -1,7 +1,6 @@
 // ====== Module: OpenTelemetry Protocol (OTLP) Adapter ======
 // Implements OTLP HTTP JSON log format (protobuf not supported).
 // Parses ResourceLogs → ScopeLogs → LogRecords hierarchy.
-
 package adapters
 
 import (

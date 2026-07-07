@@ -1,49 +1,49 @@
 // ========================== pkg/rule/parser — recursive-descent parser ====================
-//   WHAT IS HERE:
-//     - Parse(src) — the public entry point. Tokenises src via the B1 lexer and runs
-//       the recursive-descent parser to produce a root AST Node.
-//     - NewParser(src) / (*Parser).Parse() — alternate construction useful for tests
-//       that want to assert on intermediate parser state without going through the
-//       full Lex+Parse pipeline.
-//     - The recursive-descent grammar itself, structured exactly as in DECISION D14
-//       and TASKS.md B2:
-//         expression    := or_expr
-//         or_expr       := and_expr ("or" and_expr)*
-//         and_expr      := unary_and ("and" unary_and)*
-//         unary_and     := "not" unary_and | comparison
-//         comparison    := in_expr strict_modifier?
-//         in_expr       := primary "in" array_literal | cmp_or_string_op | primary
-//         cmp_or_string_op := primary ("eq"|"ne"|"lt"|"le"|"gt"|"ge") primary
-//                           | primary ("contains"|"starts_with"|"ends_with"|"matches"|"wildcard") primary
-//         array_literal := "[" [expression ("," expression)*] "]"
-//         primary       := literal | field_ref | bracket_access | func_call | "(" expression ")"
-//         literal       := TString | TInt | TFloat | TDuration | TTimestamp | TIP | TBytes | TBool
-//         field_ref     := TIdent
-//         func_call     := TIdent "(" [expression ("," expression)*] ")"
-//         bracket_access := primary "[" expression "]"
-//         strict_modifier := "strict"
-//       See the "strict placement" note below for the exact syntactic positions
-//       where `strict` is accepted.
 //
-//   WHAT IS NOT HERE:
-//     - Type-checking against the Scheme — that is the compiler's job (C1). The
-//       parser only validates LEXICAL shape of literals (time.ParseDuration,
-//       net.ParseIP, ...); semantic validation (does this field exist in the
-//       Scheme? is this FuncCall name in the function table? are the operand types
-//       compatible?) lives in C1.
-//     - Source round-tripping — there is no formatter that re-emits the AST as
-//       source text. Each node's String() is a stable diagnostic form, NOT a
-//       parser input.
+//	WHAT IS HERE:
+//	  - Parse(src) — the public entry point. Tokenises src via the B1 lexer and runs
+//	    the recursive-descent parser to produce a root AST Node.
+//	  - NewParser(src) / (*Parser).Parse() — alternate construction useful for tests
+//	    that want to assert on intermediate parser state without going through the
+//	    full Lex+Parse pipeline.
+//	  - The recursive-descent grammar itself, structured exactly as in DECISION D14
+//	    and TASKS.md B2:
+//	      expression    := or_expr
+//	      or_expr       := and_expr ("or" and_expr)*
+//	      and_expr      := unary_and ("and" unary_and)*
+//	      unary_and     := "not" unary_and | comparison
+//	      comparison    := in_expr strict_modifier?
+//	      in_expr       := primary "in" array_literal | cmp_or_string_op | primary
+//	      cmp_or_string_op := primary ("eq"|"ne"|"lt"|"le"|"gt"|"ge") primary
+//	                        | primary ("contains"|"starts_with"|"ends_with"|"matches"|"wildcard") primary
+//	      array_literal := "[" [expression ("," expression)*] "]"
+//	      primary       := literal | field_ref | bracket_access | func_call | "(" expression ")"
+//	      literal       := TString | TInt | TFloat | TDuration | TTimestamp | TIP | TBytes | TBool
+//	      field_ref     := TIdent
+//	      func_call     := TIdent "(" [expression ("," expression)*] ")"
+//	      bracket_access := primary "[" expression "]"
+//	      strict_modifier := "strict"
+//	    See the "strict placement" note below for the exact syntactic positions
+//	    where `strict` is accepted.
 //
-//   DEPENDENCY RULE:
-//     stdlib + sibling pkg/rule (for the Value constructors) + sibling pkg/rule/lexer
-//     (for the Token stream). No third-party packages — DECISION D2.
+//	WHAT IS NOT HERE:
+//	  - Type-checking against the Scheme — that is the compiler's job (C1). The
+//	    parser only validates LEXICAL shape of literals (time.ParseDuration,
+//	    net.ParseIP, ...); semantic validation (does this field exist in the
+//	    Scheme? is this FuncCall name in the function table? are the operand types
+//	    compatible?) lives in C1.
+//	  - Source round-tripping — there is no formatter that re-emits the AST as
+//	    source text. Each node's String() is a stable diagnostic form, NOT a
+//	    parser input.
 //
-//   CONCURRENCY:
-//     A Parser instance is single-goroutine. NewParser + Parse are independent of
-//     each other and safe for concurrent use across instances; the Parser's internal
-//     state (the token slice + the cursor) is never shared.
-
+//	DEPENDENCY RULE:
+//	  stdlib + sibling pkg/rule (for the Value constructors) + sibling pkg/rule/lexer
+//	  (for the Token stream). No third-party packages — DECISION D2.
+//
+//	CONCURRENCY:
+//	  A Parser instance is single-goroutine. NewParser + Parse are independent of
+//	  each other and safe for concurrent use across instances; the Parser's internal
+//	  state (the token slice + the cursor) is never shared.
 package parser
 
 import (

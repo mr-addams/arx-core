@@ -1,12 +1,12 @@
 // ====== Module: pkg/sink/stdout — Stdout Sink ======
-//   Writes pipeline events to stdout. Serialization is delegated to an
-//   injected Formatter (pkg/sink/format.Formatter); the sink owns only the
-//   I/O loop and lifecycle.
 //
-//   Gate B (Flow 083 / Task 3.3 / RESOLVED-D): the Gate A type-assert on
-//   Event.Payload was removed. The injected Formatter (product-side impl
-//   from cmd/arxsentinel/internal/threat/format) owns the type-assertion.
-
+//	Writes pipeline events to stdout. Serialization is delegated to an
+//	injected Formatter (pkg/sink/format.Formatter); the sink owns only the
+//	I/O loop and lifecycle.
+//
+//	Gate B (Flow 083 / Task 3.3 / RESOLVED-D): the Gate A type-assert on
+//	Event.Payload was removed. The injected Formatter (product-side impl
+//	from cmd/arxsentinel/internal/threat/format) owns the type-assertion.
 package stdout
 
 import (

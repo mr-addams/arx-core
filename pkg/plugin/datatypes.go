@@ -1,8 +1,8 @@
 // ========================== pkg/plugin — DataType constants ================================
-//   DataType identifies the kind of data flowing between pipeline plugins.
-//   Used in Manifest to declare input/output expectations; the pipeline validator
-//   checks compatibility at startup (fail-fast on mismatch).
-
+//
+//	DataType identifies the kind of data flowing between pipeline plugins.
+//	Used in Manifest to declare input/output expectations; the pipeline validator
+//	checks compatibility at startup (fail-fast on mismatch).
 package plugin
 
 // DataType identifies the kind of data flowing between pipeline plugins.

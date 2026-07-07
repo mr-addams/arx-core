@@ -40,15 +40,15 @@ pkg/sink/mqtt/
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `mqtt_broker_url` | string | yes | Full URL with scheme, e.g. `"tcp://broker:1883"`, `"ws://broker:8080/mqtt"`. Scheme is required. `ssl://`/`tls://`/`mqtts://` are rejected — see "TLS — TD-08 status" below. |
+| `mqtt_broker_url` | string | yes | Full URL with scheme, e.g. `"tcp://broker:1883"`, `"ssl://broker:8883"`, `"ws://broker:8080/mqtt"`. Scheme is required. `ssl://`/`tls://`/`mqtts://` dial over TLS — see "TLS status" below. |
 | `mqtt_topic` | string | yes | Target topic for published events. Static string for Phase 6 (no template substitution — see "Future work" below). |
 | `mqtt_qos` | int | no | Publish QoS: 0, 1, or 2. Default 0 (at most once). |
 | `mqtt_client_id` | string | no | Client identifier; empty = broker-assigned per MQTT 3.1.1 §3.1.3.7. |
 | `mqtt_username` | string | no | Optional credentials for MQTT CONNECT. |
 | `mqtt_password` | string | no | Optional credentials for MQTT CONNECT. |
-| `mqtt_tls_cert` | string | no | Path to client TLS certificate (PEM). **See "TLS — TD-08 status" below.** |
-| `mqtt_tls_key` | string | no | Path to client TLS private key (PEM). **See "TLS — TD-08 status" below.** |
-| `mqtt_ca_cert` | string | no | Path to CA certificate (PEM) used to verify the broker. **See "TLS — TD-08 status" below.** |
+| `mqtt_tls_cert` | string | no | Path to client TLS certificate (PEM) for mTLS; used together with `mqtt_tls_key`. **See "TLS status" below.** |
+| `mqtt_tls_key` | string | no | Path to client TLS private key (PEM) for mTLS. `parseConfig` does not validate the pair — an unpaired `mqtt_tls_key` is silently ignored (see "TLS status" below); a `mqtt_tls_cert` without a valid key fails loudly in `buildTLSConfig` (`tls.LoadX509KeyPair`). |
+| `mqtt_ca_cert` | string | no | Path to CA certificate (PEM) used to verify the broker. Independent of the client-cert pair. **See "TLS status" below.** |
 
 Validation:
 
@@ -64,7 +64,9 @@ Validation:
 ## Behaviour
 
 - **Startup.** `NewSink(cfg, formatter)` runs `parseConfig`, dials
-  `brokerURL` over TCP, constructs a `*paho.Client`, and calls
+  `brokerURL` (plain TCP for `tcp://`/`mqtt://`/`ws://`/`wss://`, TLS via
+  `dialBroker`/`buildTLSConfig` for `ssl://`/`tls://`/`mqtts://` — see
+  "TLS status" below), constructs a `*paho.Client`, and calls
   `Connect()` to perform the MQTT-CONNACK handshake. A refused
   CONNACK (ReasonCode ≥ 0x80) is a construction error — the pipeline
   fails to start with a clear, actionable error rather than buffering
@@ -90,43 +92,50 @@ Validation:
   mutually exclusive, at a cost that is negligible for the workload
   profile of a sink.
 
-## TLS — TD-08 status
+## TLS status
 
-> **This is the truthful status. It is intentionally more conservative
-> than the broker-side README because the TLS wiring is in fact NOT
-> done here yet.**
+> **TD-08 closed (Flow 009, Task 9.9 / Decision 11).** TLS is wired at the
+> `dialBroker` level: `ssl://`/`tls://`/`mqtts://` broker URLs now dial a
+> real `*tls.Config` instead of being rejected. This section previously
+> read "NOT implemented" — that is no longer true.
 
-The MQTT client-sink exposes the TD-08 configuration knobs in
-`SinkConfig` (`MQTTTLSCert`, `MQTTTLSKey`, `MQTTCACert`,
-`MQTTUsername`, `MQTTPassword`) and accepts them in `parseConfig`.
-**However, the TLS wiring at the paho-Client level is NOT implemented
-in Phase 6:**
+`dialBroker` branches on the broker URL scheme:
 
-- **`ssl://` / `tls://` / `mqtts://` schemes are REJECTED by `parseConfig`**
-  (fail-fast guard added on review, `TestParseConfig_RejectsUnwiredTLSScheme`):
-  since `dialBroker` only ever dials plain TCP, silently accepting one of
-  these schemes would downgrade an operator's intended encrypted connection
-  to plaintext without any signal. `parseConfig` returns an error naming the
-  scheme instead of letting the gap surface later as a hang or a
-  broker-side TLS-handshake failure.
-- Client-certificate authentication (mTLS via `tlsCert`/`tlsKey`) is
-  not wired; the values are still accepted by `parseConfig` (for `tcp://`
-  URLs) and stored on `parsedConfig`, but discarded — no code path reads
-  them yet.
-- CA-trust-list management (`caCert`) is not wired; likewise accepted and
-  discarded.
-- Verify-mode strictness (e.g. require-and-verify hostname) and
-  minimum-TLS-version enforcement are out of scope.
+- **Plain schemes (`tcp://`, `mqtt://`, `ws://`, `wss://`)** — unchanged:
+  `net.Dial("tcp", host)`.
+- **TLS schemes (`ssl://`, `tls://`, `mqtts://`)** — `buildTLSConfig`
+  constructs a `*tls.Config` from `MQTTTLSCert`/`MQTTTLSKey`/`MQTTCACert`,
+  and `tls.Dial("tcp", host, tlsConfig)` performs the handshake. The
+  resulting `*tls.Conn` is handed to `paho.NewClient` exactly like a plain
+  `net.Conn` — `paho.golang` is TLS-agnostic, it only needs something that
+  satisfies `net.Conn`.
+- **No TLS material configured, TLS scheme used.** An empty `*tls.Config`
+  is passed to `tls.Dial`: no client certificate, system trust store used
+  to verify the broker's certificate — the same default behaviour Go's
+  `net/http` gives `https://` URLs (see `pkg/sink/loki`'s "TLS status" for
+  the same contrast, mirrored here).
+- **Client-certificate authentication (mTLS via `mqtt_tls_cert` /
+  `mqtt_tls_key`).** `tls.LoadX509KeyPair` reads the PEM cert + key pair;
+  the resulting `tls.Certificate` is installed in `tlsConfig.Certificates`.
+- **Custom CA (`mqtt_ca_cert`).** Read via `os.ReadFile`, loaded into an
+  `x509.NewCertPool` via `AppendCertsFromPEM`, installed in
+  `tlsConfig.RootCAs`. Independent of the client-cert pair — an operator
+  can pin a private CA without presenting a client certificate.
 
-Operators who need TLS in the current build should:
+What is **not** exposed (same posture as `pkg/sink/loki`, intentionally
+out of scope for this sink):
 
-1. Use a sidecar / load-balancer that terminates TLS in front of the
-   sink (e.g. stunnel, Envoy, nginx stream) and have the sink connect
-   via plain `tcp://` to the local sidecar. `ssl://`/`tls://`/`mqtts://`
-   are rejected outright by `parseConfig` — they are not a working
-   placeholder, they are refused.
-2. Track Phase 7 / 8 / 9 follow-up tasks in the Flow 008 plan for
-   the actual `tls.Config` wiring.
+- Minimum TLS version enforcement (whatever `crypto/tls` negotiates by
+  default).
+- Custom verify-mode strictness knobs beyond what `tls.Config.ServerName`
+  already does implicitly via the dialed host.
+- `InsecureSkipVerify` — deliberately not exposed.
+
+**Coupling note.** Unlike `pkg/sink/loki`'s `parseConfig`, this sink's
+`parseConfig` does **not** enforce that `mqtt_tls_cert`/`mqtt_tls_key` are
+set together — see the Configuration table above for the exact failure
+mode of an unpaired value. This asymmetry is a known gap, not parity with
+loki; a future task may add the same coupled-field validation here.
 
 ## Formatter injection
 

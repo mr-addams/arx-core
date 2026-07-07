@@ -1,7 +1,6 @@
 // ====== Module: Grafana Loki Adapter ======
 // Implements Grafana Loki push API format.
 // Expects JSON with streams array, each containing labels and values.
-
 package adapters
 
 import (

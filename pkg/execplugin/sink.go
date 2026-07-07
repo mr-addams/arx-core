@@ -1,14 +1,14 @@
 // ========================== pkg/execplugin — ExecSink ================================
-//   Sink that delegates threat event delivery to an external plugin process.
 //
-//   WHAT IS HERE:
-//     - ExecSink — implements plugin.Sink using subprocess communication
-//     - Fire-and-forget Write (ack optional, not validated)
+//	Sink that delegates threat event delivery to an external plugin process.
 //
-//   WHAT IS NOT HERE:
-//     - ManagedProcess lifecycle (process.go)
-//     - Protocol message types (protocol.go)
-
+//	WHAT IS HERE:
+//	  - ExecSink — implements plugin.Sink using subprocess communication
+//	  - Fire-and-forget Write (ack optional, not validated)
+//
+//	WHAT IS NOT HERE:
+//	  - ManagedProcess lifecycle (process.go)
+//	  - Protocol message types (protocol.go)
 package execplugin
 
 import (
@@ -40,10 +40,10 @@ type ExecSink struct {
 // NewSink spawns the plugin binary at execPath and returns an ExecSink.
 // The subprocess is started immediately and kept alive for all Write() calls.
 //
-// ctx is passed to NewManagedProcess — если ctx отменён (SIGHUP/SIGTERM) ДО
-// того, как subprocess стартовал, спавн прерывается. Это устраняет класс
-// багов, когда exec-бинарник висит в init-фазе и блокирует весь pipeline
-// на старте, пока daemon не убьёт его по таймауту.
+// ctx is passed to NewManagedProcess — if ctx is cancelled (SIGHUP/SIGTERM) BEFORE
+// the subprocess has started, the spawn is aborted. This eliminates a class of
+// bugs where an exec binary hangs during its init phase and blocks the entire
+// pipeline at startup until the daemon kills it on timeout.
 //
 // execPath is the path to the plugin binary.
 // Returns an error if the binary is not executable or cannot be started.

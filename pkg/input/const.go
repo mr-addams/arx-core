@@ -1,13 +1,14 @@
 // ========================== arx-core/pkg/input/const.go =========================================
-//   Package-level constants for the input subsystem.
 //
-//   What is here:
-//     - defaultLinesBufSize: default capacity for line buffering.
+//	Package-level constants for the input subsystem.
 //
-//   What is NOT here:
-//     - Config-driven parameters (see Config struct in input.go).
+//	What is here:
+//	  - defaultLinesBufSize: default capacity for line buffering.
+//
+//	What is NOT here:
+//	  - Config-driven parameters (see Config struct in input.go).
+//
 // ==================================================================================================
-
 package input
 
 // defaultLinesBufSize — default buffer capacity for line-based input sources.

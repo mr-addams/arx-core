@@ -1,29 +1,29 @@
 // ========================== Module pkg/codec/plain =====================================
-//   Plain codec — passthrough opaque-bytes codec. Decode returns the input
-//   verbatim, Encode returns its argument (typed as []byte) verbatim.
 //
-//   Why have an explicit "no transformation" codec?
-//     - The default codec in per-topic routing (Decision 11) is "plain":
-//       a topic that has no explicit codec mapping and no codecDefault
-//       configured gets its raw bytes propagated unchanged. Using a named
-//       codec instead of a nil/identity check keeps the routing code
-//       uniform: every topic resolves to a registered codec.
-//     - Operators can write per-topic rules like:
-//         sensors/+: json
-//         logs/+/raw: plain
-//       and the decode-processor never has to branch on "is this
-//       topic's codec a special identity case?".
+//	Plain codec — passthrough opaque-bytes codec. Decode returns the input
+//	verbatim, Encode returns its argument (typed as []byte) verbatim.
 //
-//   Decode(nil) is allowed: the returned value aliases the input and
-//   may be nil. Callers that need a non-nil zero-length slice must
-//   construct it themselves; Plain does not allocate one. A nil slice
-//   and a zero-length []byte are equivalent for length checks but not
-//   for pointer identity — downstream code that does a type assertion
-//   like `b := v.([]byte); b[0]` on a nil input will panic, so callers
-//   that retain the value across events must guard explicitly.
+//	Why have an explicit "no transformation" codec?
+//	  - The default codec in per-topic routing (Decision 11) is "plain":
+//	    a topic that has no explicit codec mapping and no codecDefault
+//	    configured gets its raw bytes propagated unchanged. Using a named
+//	    codec instead of a nil/identity check keeps the routing code
+//	    uniform: every topic resolves to a registered codec.
+//	  - Operators can write per-topic rules like:
+//	      sensors/+: json
+//	      logs/+/raw: plain
+//	    and the decode-processor never has to branch on "is this
+//	    topic's codec a special identity case?".
 //
-//   Self-registration: this file's init() calls codec.Register("plain", Plain{}).
-
+//	Decode(nil) is allowed: the returned value aliases the input and
+//	may be nil. Callers that need a non-nil zero-length slice must
+//	construct it themselves; Plain does not allocate one. A nil slice
+//	and a zero-length []byte are equivalent for length checks but not
+//	for pointer identity — downstream code that does a type assertion
+//	like `b := v.([]byte); b[0]` on a nil input will panic, so callers
+//	that retain the value across events must guard explicitly.
+//
+//	Self-registration: this file's init() calls codec.Register("plain", Plain{}).
 package codec
 
 // Plain is a Codec implementation that does not transform bytes. Useful

@@ -1,23 +1,24 @@
 // ========================== Module: queue/bbolt =================================
-//   bbolt-backed persistent queue for bare-metal and Docker-on-host deployments.
-//   Events survive process restarts. One .db file per executor instance.
 //
-//   WHAT IS HERE:
-//     BboltQueue — implements Queue via bbolt embedded database
-//     NewBboltQueue — open or create .db file, initialize bucket
+//	bbolt-backed persistent queue for bare-metal and Docker-on-host deployments.
+//	Events survive process restarts. One .db file per executor instance.
 //
-//   CONCURRENCY:
-//     Single-writer pattern: all bbolt transactions (Push, claim) are serialised
-//     through one background goroutine. Pop sends opPopAndAdvance to writes;
-//     writeLoop performs read+delete+advance in one db.Update, guaranteeing
-//     that every event is delivered to exactly one Poper.
-//     Push uses the same channel (opPush) for writes.
+//	WHAT IS HERE:
+//	  BboltQueue — implements Queue via bbolt embedded database
+//	  NewBboltQueue — open or create .db file, initialize bucket
 //
-//   Phase 2.2: payload is opaque []byte (serialized event). JSON wire form is
-//   used by product formatters; bbolt stores the bytes verbatim without any
-//   decoding on the queue side.
+//	CONCURRENCY:
+//	  Single-writer pattern: all bbolt transactions (Push, claim) are serialised
+//	  through one background goroutine. Pop sends opPopAndAdvance to writes;
+//	  writeLoop performs read+delete+advance in one db.Update, guaranteeing
+//	  that every event is delivered to exactly one Poper.
+//	  Push uses the same channel (opPush) for writes.
+//
+//	Phase 2.2: payload is opaque []byte (serialized event). JSON wire form is
+//	used by product formatters; bbolt stores the bytes verbatim without any
+//	decoding on the queue side.
+//
 // ================================================================================
-
 package queue
 
 import (

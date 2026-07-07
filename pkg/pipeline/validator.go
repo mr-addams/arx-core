@@ -1,11 +1,11 @@
 // ========================== pkg/pipeline — Pipeline validator ===============================
-//   Validates data type compatibility between adjacent plugins in a pipeline chain.
-//   Each pair (i, i+1) is checked: chain[i].OutputType must match chain[i+1].InputType.
-//   TypeAny is universally compatible — it bridges any type on either side.
-//   Also provides topology-aware validation: ValidateSpine checks the producing chain
-//   (Source → Processors → Detectors, producing chain from config), and ValidateTerminals
-//   checks each sink independently against the spine's produced type.
-
+//
+//	Validates data type compatibility between adjacent plugins in a pipeline chain.
+//	Each pair (i, i+1) is checked: chain[i].OutputType must match chain[i+1].InputType.
+//	TypeAny is universally compatible — it bridges any type on either side.
+//	Also provides topology-aware validation: ValidateSpine checks the producing chain
+//	(Source → Processors → Detectors, producing chain from config), and ValidateTerminals
+//	checks each sink independently against the spine's produced type.
 package pipeline
 
 import (
@@ -195,8 +195,8 @@ func ValidatePipelines(pipes []PipelineContext) []PipelineResult {
 //
 // Non-blocking.
 func ValidateExecutorWiring(bindings []ExecutorBinding, channelTypes map[string]plugin.DataType) []SemanticError {
-	// Сначала собираем множество имён каналов, к которым подключён хотя бы один
-	// executor. Используется в шаге 3 для обнаружения "писатель без читателя".
+	// First collect the set of channel names that at least one executor is
+	// connected to. Used in step 3 to detect "writer without reader".
 	readChannels := make(map[string]struct{}, len(bindings))
 	for _, b := range bindings {
 		for _, srcName := range b.SourceNames {
@@ -204,18 +204,18 @@ func ValidateExecutorWiring(bindings []ExecutorBinding, channelTypes map[string]
 		}
 	}
 
-	// Шаг 3 (writer-without-reader): для каждого зарегистрированного writer'а
-	// проверяем, что нашёлся хотя бы один reader. Проходим по детерминированному
-	// списку ключей — map сама по себе в Go итерируется в случайном порядке,
-	// что давало бы нестабильные сообщения об ошибках между запусками.
+	// Step 3 (writer-without-reader): for every registered writer we check
+	// that at least one reader was found. We iterate over a deterministic
+	// list of keys — a map on its own iterates in random order in Go,
+	// which would produce unstable error messages between runs.
 	writtenNames := make([]string, 0, len(channelTypes))
 	for name := range channelTypes {
 		writtenNames = append(writtenNames, name)
 	}
-	// sort.Slice (а не sort.Strings) не аллоцирует на каждом вызове:
-	// sort.Strings использует sort.Sort + StringSlice, который каждый раз
-	// аллоцирует лямбду. Валидация запускается один раз на старте, но
-	// вынос константы поведения в sort.Slice делает код явно декларативным.
+	// sort.Slice (not sort.Strings) doesn't allocate on every call:
+	// sort.Strings uses sort.Sort + StringSlice, which allocates a
+	// closure every time. Validation runs once at startup, but factoring
+	// the ordering out into sort.Slice keeps the code explicitly declarative.
 	sort.Slice(writtenNames, func(i, j int) bool { return writtenNames[i] < writtenNames[j] })
 
 	var errs []SemanticError
@@ -230,7 +230,7 @@ func ValidateExecutorWiring(bindings []ExecutorBinding, channelTypes map[string]
 		})
 	}
 
-	// Шаги 1, 2 и проверка совместимости типов для каждой привязки.
+	// Steps 1, 2, and the type-compatibility check for every binding.
 	for _, b := range bindings {
 		if len(b.SourceNames) == 0 {
 			errs = append(errs, SemanticError{
@@ -243,8 +243,8 @@ func ValidateExecutorWiring(bindings []ExecutorBinding, channelTypes map[string]
 		for _, srcName := range b.SourceNames {
 			producedType, ok := channelTypes[srcName]
 			if !ok {
-				// reader-without-writer: канал, на который ссылается executor,
-				// не зарегистрирован ни одним sentinel-threat sink'ом.
+				// reader-without-writer: the channel the executor references
+				// is not registered by any sentinel-threat sink.
 				errs = append(errs, SemanticError{
 					Got:          plugin.TypeNone,
 					Want:         b.InputType,

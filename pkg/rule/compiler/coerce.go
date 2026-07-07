@@ -1,54 +1,54 @@
 // ========================== pkg/rule/compiler — coercion functions ===========================
-//   Coercion family for the v0.3.0 function registry (DECISION D16, Group E — Task E3).
 //
-//   This file registers the scalar coercion functions:
+//	Coercion family for the v0.3.0 function registry (DECISION D16, Group E — Task E3).
 //
-//     to_int(v:any)     -> int    (alloc-free)
-//     to_float(v:any)   -> float  (alloc-free)
+//	This file registers the scalar coercion functions:
 //
-//   ParamKinds declares KindInvalid for the argument, which is the engine's convention
-//   for "any Kind". The compiler therefore accepts any argument Kind; the per-Kind
-//   semantics are implemented at eval time by switching on the runtime Value kind.
+//	  to_int(v:any)     -> int    (alloc-free)
+//	  to_float(v:any)   -> float  (alloc-free)
 //
-//   to_int SEMANTICS:
-//     - KindInt     : identity.
-//     - KindFloat   : truncate toward zero for finite values via Go's int64(f). For
-//                     NaN / -Inf the result is math.MinInt64; for +Inf it is
-//                     math.MaxInt64 (normalised, because Go's raw int64(f) for
-//                     non-finite values is implementation-dependent across
-//                     architectures).
-//     - KindString  : strconv.ParseInt(s, 10, 64); parse failure returns 0.
-//     - KindBool    : true -> 1, false -> 0.
-//     - KindIP      : low 64 bits as int64, exactly like ip_to_int.
-//     - KindTimestamp : t.Unix() seconds, exactly like unix_time.
-//     - KindDuration  : int64(d) nanoseconds.
-//     - KindBytes / KindArray / KindMap / KindInvalid : 0 (unsupported).
+//	ParamKinds declares KindInvalid for the argument, which is the engine's convention
+//	for "any Kind". The compiler therefore accepts any argument Kind; the per-Kind
+//	semantics are implemented at eval time by switching on the runtime Value kind.
 //
-//   to_float SEMANTICS:
-//     - KindInt     : float64(i).
-//     - KindFloat   : identity.
-//     - KindString  : strconv.ParseFloat(s, 64); parse failure returns 0.
-//     - KindBool    : true -> 1.0, false -> 0.0.
-//     - KindIP      : float64 of the low 64 bits as a uint64.
-//     - KindDuration / KindTimestamp / KindBytes / KindArray / KindMap / KindInvalid : 0.
+//	to_int SEMANTICS:
+//	  - KindInt     : identity.
+//	  - KindFloat   : truncate toward zero for finite values via Go's int64(f). For
+//	                  NaN / -Inf the result is math.MinInt64; for +Inf it is
+//	                  math.MaxInt64 (normalised, because Go's raw int64(f) for
+//	                  non-finite values is implementation-dependent across
+//	                  architectures).
+//	  - KindString  : strconv.ParseInt(s, 10, 64); parse failure returns 0.
+//	  - KindBool    : true -> 1, false -> 0.
+//	  - KindIP      : low 64 bits as int64, exactly like ip_to_int.
+//	  - KindTimestamp : t.Unix() seconds, exactly like unix_time.
+//	  - KindDuration  : int64(d) nanoseconds.
+//	  - KindBytes / KindArray / KindMap / KindInvalid : 0 (unsupported).
 //
-//   The exact rationale and fallback policy for these rules is recorded in the flow
-//   DECISIONS.md addendum "D19 — Group E coercion semantics".
+//	to_float SEMANTICS:
+//	  - KindInt     : float64(i).
+//	  - KindFloat   : identity.
+//	  - KindString  : strconv.ParseFloat(s, 64); parse failure returns 0.
+//	  - KindBool    : true -> 1.0, false -> 0.0.
+//	  - KindIP      : float64 of the low 64 bits as a uint64.
+//	  - KindDuration / KindTimestamp / KindBytes / KindArray / KindMap / KindInvalid : 0.
 //
-//   WHAT IS NOT HERE:
-//     - IP / timestamp / string functions — they live in adjacent files.
-//     - The function registry itself — functions.go.
+//	The exact rationale and fallback policy for these rules is recorded in the flow
+//	DECISIONS.md addendum "D19 — Group E coercion semantics".
 //
-//   DEPENDENCY RULE:
-//     stdlib only (D2): math, strconv. Plus sibling pkg/rule (Value / Kind) and
-//     sibling ip.go (ipToInt64 / ipLowUint64 helpers).
+//	WHAT IS NOT HERE:
+//	  - IP / timestamp / string functions — they live in adjacent files.
+//	  - The function registry itself — functions.go.
 //
-//   ALLOCATION CONTRACT (D16 §4):
-//     Both functions are marked Allocating=false. The result is a value-typed
-//     Value; no new string, slice, or map is allocated on the hot path. The input
-//     accessors (AsInt, AsFloat, etc.) are header reads or defensive copies that
-//     already belong to the Value type.
-
+//	DEPENDENCY RULE:
+//	  stdlib only (D2): math, strconv. Plus sibling pkg/rule (Value / Kind) and
+//	  sibling ip.go (ipToInt64 / ipLowUint64 helpers).
+//
+//	ALLOCATION CONTRACT (D16 §4):
+//	  Both functions are marked Allocating=false. The result is a value-typed
+//	  Value; no new string, slice, or map is allocated on the hot path. The input
+//	  accessors (AsInt, AsFloat, etc.) are header reads or defensive copies that
+//	  already belong to the Value type.
 package compiler
 
 import (

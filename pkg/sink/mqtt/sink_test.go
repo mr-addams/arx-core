@@ -20,10 +20,19 @@ package mqtt
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
-	"io"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -358,11 +367,9 @@ func TestParseConfig_Defaults(t *testing.T) {
 
 func TestParseConfig_TLSFields(t *testing.T) {
 	// Uses tcp:// deliberately: this test verifies that TLS *fields* pass
-	// through parseConfig into parsedConfig, not that ssl:// is accepted.
-	// ssl://-class schemes are rejected by parseConfig (see
-	// TestParseConfig_RejectsUnwiredTLSScheme) because dialBroker does not
-	// actually wire TLS yet (TD-08) — accepting them here would contradict
-	// that guard.
+	// through parseConfig into parsedConfig regardless of scheme.
+	// TestParseConfig_AcceptsTLSScheme (above) separately covers that
+	// ssl:///tls:///mqtts:// schemes are accepted by parseConfig.
 	cfg := pkgsink.SinkConfig{
 		MQTTBrokerURL: "tcp://broker:1883",
 		MQTTTopic:     "x",
@@ -385,20 +392,24 @@ func TestParseConfig_TLSFields(t *testing.T) {
 	}
 }
 
-// TestParseConfig_RejectsUnwiredTLSScheme asserts the fail-fast guard added
-// during review: dialBroker only ever dials plain TCP (TLS is not wired,
-// TD-08), so accepting an ssl://-class scheme would silently downgrade an
-// operator's encrypted connection to plaintext. parseConfig must reject it
-// instead of letting the gap surface later as a hang or a broker-side
-// TLS-handshake failure.
-func TestParseConfig_RejectsUnwiredTLSScheme(t *testing.T) {
+// TestParseConfig_AcceptsTLSScheme asserts that ssl://, tls://, and mqtts://
+// broker URLs are now accepted by parseConfig — the TD-08 reject-guard was
+// removed once dialBroker actually wired TLS (Task 9.9, Decision 11). The
+// scheme itself carries no extra validation at parseConfig time; dialBroker
+// is what branches on it (net.Dial vs tls.Dial).
+func TestParseConfig_AcceptsTLSScheme(t *testing.T) {
 	for _, scheme := range []string{"ssl", "tls", "mqtts"} {
 		cfg := pkgsink.SinkConfig{
 			MQTTBrokerURL: scheme + "://broker:8883",
 			MQTTTopic:     "x",
 		}
-		if _, err := parseConfig(cfg); err == nil {
-			t.Errorf("scheme %q: expected parseConfig to reject an unwired TLS scheme, got nil error", scheme)
+		pc, err := parseConfig(cfg)
+		if err != nil {
+			t.Errorf("scheme %q: expected parseConfig to accept it, got error: %v", scheme, err)
+			continue
+		}
+		if pc.brokerURL != scheme+"://broker:8883" {
+			t.Errorf("scheme %q: brokerURL = %q, want %q", scheme, pc.brokerURL, scheme+"://broker:8883")
 		}
 	}
 }
@@ -411,7 +422,7 @@ func TestDialBroker_Defaults(t *testing.T) {
 	// (not the URL-parse step) and gets back a network error. This proves
 	// URL parsing and default-port logic work without depending on the
 	// host's network state.
-	_, _, err := dialBroker("tcp://127.0.0.1:1")
+	_, _, err := dialBroker(&parsedConfig{brokerURL: "tcp://127.0.0.1:1"})
 	if err == nil {
 		t.Fatal("expected dial error for 127.0.0.1:1, got nil")
 	}
@@ -425,14 +436,14 @@ func TestDialBroker_Defaults(t *testing.T) {
 }
 
 func TestDialBroker_BadURL(t *testing.T) {
-	_, _, err := dialBroker("://noscheme")
+	_, _, err := dialBroker(&parsedConfig{brokerURL: "://noscheme"})
 	if err == nil {
 		t.Fatal("expected error for malformed URL")
 	}
 }
 
 func TestDialBroker_NoHost(t *testing.T) {
-	_, _, err := dialBroker("tcp://")
+	_, _, err := dialBroker(&parsedConfig{brokerURL: "tcp://"})
 	if err == nil {
 		t.Fatal("expected error for URL without host")
 	}
@@ -448,7 +459,124 @@ func contains(haystack, needle string) bool {
 	return false
 }
 
-// Silence the "imported and not used" warning for the io package — kept
-// for symmetry with future tests that may need to drain a Conn.
-var _ = io.Discard
-var _ atomic.Int64
+// TestDialBroker_TLS_SelfSignedCert proves dialBroker performs a real TLS
+// handshake for ssl:// schemes. It generates a self-signed CA + server
+// certificate at runtime (crypto/x509, ECDSA P-256 — fast to generate, no
+// external tooling), writes the CA cert to a temp file, starts a
+// tls.Listen-based fake broker on 127.0.0.1 that accepts exactly one
+// connection, and dials it via dialBroker with an ssl:// URL and
+// MQTTCACert pointing at the temp CA file. Success means the handshake
+// completed and dialBroker returned a live net.Conn wrapping *tls.Conn.
+//
+// This does not exercise the MQTT CONNACK protocol — that is already
+// covered by TestMQTTSink_ExternalBroker_WriteReachesSubscriber (plain TCP)
+// in sink_integration_test.go. This test isolates the TLS-dial step alone,
+// which is the part Task 9.9 actually changed.
+func TestDialBroker_TLS_SelfSignedCert(t *testing.T) {
+	serverCert, caPEM := generateSelfSignedCertForTest(t)
+
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, caPEM, 0o600); err != nil {
+		t.Fatalf("write ca file: %v", err)
+	}
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	acceptErrCh := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			acceptErrCh <- err
+			return
+		}
+		defer conn.Close()
+		// Force the handshake to complete server-side too, so a failure
+		// on either end is visible.
+		if tlsConn, ok := conn.(*tls.Conn); ok {
+			acceptErrCh <- tlsConn.Handshake()
+			return
+		}
+		acceptErrCh <- nil
+	}()
+
+	parsed := &parsedConfig{
+		brokerURL: "ssl://" + ln.Addr().String(),
+		caCert:    caFile,
+	}
+	clientConn, host, err := dialBroker(parsed)
+	if err != nil {
+		t.Fatalf("dialBroker: %v", err)
+	}
+	defer clientConn.Close()
+
+	if host != ln.Addr().String() {
+		t.Errorf("host: got %q, want %q", host, ln.Addr().String())
+	}
+	if _, ok := clientConn.(*tls.Conn); !ok {
+		t.Fatalf("dialBroker returned %T, want *tls.Conn (TLS handshake did not happen)", clientConn)
+	}
+
+	select {
+	case err := <-acceptErrCh:
+		if err != nil {
+			t.Fatalf("server-side handshake: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("server never accepted/handshook the connection within 3s")
+	}
+}
+
+// generateSelfSignedCertForTest creates an ephemeral ECDSA P-256 self-signed
+// certificate valid for "127.0.0.1" and returns it as a tls.Certificate
+// (for the test's TLS listener) plus its PEM encoding (for dialBroker's
+// caCert, so the client trusts exactly this one cert). P-256 is used
+// because it is fast to generate and universally supported — this
+// certificate exists only for the lifetime of one test run.
+func generateSelfSignedCertForTest(t *testing.T) (tls.Certificate, []byte) {
+	t.Helper()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+
+	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
+	if err != nil {
+		t.Fatalf("generate serial: %v", err)
+	}
+
+	template := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "arx-core mqtt TLS test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:         true,
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+
+	derBytes, err := x509.CreateCertificate(rand.Reader, template, template, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal ec private key: %v", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("build tls.Certificate: %v", err)
+	}
+	return cert, certPEM
+}

@@ -1,22 +1,22 @@
 // ========================== pkg/plugin — Envelope transport metadata ======================
-//   Envelope carries the transport-level metadata that the runtime engine is
-//   allowed to inspect for routing, observability and metrics (per Flow 083
-//   principle P1: "engine owns only what it processes"). It deliberately does
-//   NOT carry plugin-owned data (scoring output, parser output, etc.) — those
-//   live in the plugin-owned opaque Payload, never on Envelope.
 //
-//   WHAT IS HERE:
-//     - Envelope — value struct of transport metadata (Timestamp/Stream/Source/
-//       SourceType/Level/Metadata)
-//     - NewEnvelope — constructor that timestamps the envelope at creation
+//	Envelope carries the transport-level metadata that the runtime engine is
+//	allowed to inspect for routing, observability and metrics (per Flow 083
+//	principle P1: "engine owns only what it processes"). It deliberately does
+//	NOT carry plugin-owned data (scoring output, parser output, etc.) — those
+//	live in the plugin-owned opaque Payload, never on Envelope.
 //
-//   WHAT IS NOT HERE:
-//     - Event {Envelope; Payload any} — lives in event.go
-//     - Product-specific event fields (score, modules, reason) — out of scope
+//	WHAT IS HERE:
+//	  - Envelope — value struct of transport metadata (Timestamp/Stream/Source/
+//	    SourceType/Level/Metadata)
+//	  - NewEnvelope — constructor that timestamps the envelope at creation
 //
-//   DEPENDENCY RULE:
-//     pkg/plugin → stdlib only.
-
+//	WHAT IS NOT HERE:
+//	  - Event {Envelope; Payload any} — lives in event.go
+//	  - Product-specific event fields (score, modules, reason) — out of scope
+//
+//	DEPENDENCY RULE:
+//	  pkg/plugin → stdlib only.
 package plugin
 
 import "time"

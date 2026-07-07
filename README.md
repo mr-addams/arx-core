@@ -54,11 +54,14 @@ Top-level packages:
 - **processor** — registry of processor plugin factories; processors transform events between source and detector stages. The package also hosts `Chain`, a compositional helper for intra-pipeline composition of several `LineProcessor` steps in a single `Process()` call (Flow 008 / Decision 8).
 - **runtime** — generic line-streaming engine: `Run`, `LineProcessor` dispatch, SIGHUP reload; orchestrates per-pipeline goroutines (Merge → Process → Sinks).
 - **sink** — registry of sink plugin factories. Subpackages:
+  - `datadog` — batched HTTP push egress to the Datadog Logs API v2 (`POST /api/v2/logs`, JSON-array framing), stdlib `net/http` only, with optional TLS/mTLS, gzip, and regional endpoint support.
   - `exec` — fan events out to a child process via stdin.
   - `file` — append lines to a file (with rotation hooks).
   - `format` — render events through a pluggable text/JSON encoder before downstream dispatch.
+  - `loki` — batched HTTP push egress to Grafana Loki (`POST /loki/api/v1/push`), stdlib `net/http` only, with optional TLS/mTLS, gzip, tenant ID, and Basic Auth.
   - `mqtt` — client-publish egress via `eclipse/paho.golang` (Publish events to an MQTT broker).
   - `sentinel` — emit to an internal sentinel channel for in-process fan-out.
+  - `splunk` — batched HTTP push egress to Splunk HEC (`POST /services/collector/event`, JSON event-stream framing), stdlib `net/http` only, with optional TLS/mTLS and gzip.
   - `stdout` — write to standard output.
 - **source** — registry of source plugin factories. Subpackages:
   - `exec` — collect lines from a child process's stdout.

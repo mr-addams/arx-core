@@ -1,12 +1,12 @@
 // ========================== pkg/source/syslog — syslog network source =====================
-//   Implements a Source that listens for syslog messages over UDP, TCP, Unix domain
-//   stream sockets, and Unix domain datagram sockets. The parseMessage() function
-//   from parser.go strips RFC 3164 / RFC 5424 envelopes before forwarding the
-//   embedded log line to the configured LineParser.
 //
-//   Phase 2.2 (Flow 083 / RESOLVED-Q9): emits *plugin.Event with parser-owned
-//   LogEntry as Payload (built via WrapLogEntry).
-
+//	Implements a Source that listens for syslog messages over UDP, TCP, Unix domain
+//	stream sockets, and Unix domain datagram sockets. The parseMessage() function
+//	from parser.go strips RFC 3164 / RFC 5424 envelopes before forwarding the
+//	embedded log line to the configured LineParser.
+//
+//	Phase 2.2 (Flow 083 / RESOLVED-Q9): emits *plugin.Event with parser-owned
+//	LogEntry as Payload (built via WrapLogEntry).
 package syslog
 
 import (

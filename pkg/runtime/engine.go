@@ -1,33 +1,33 @@
 // ========================== pkg/runtime — generic Run engine =============================
-//   Engine — обобщённый оркестратор стримов. Не знает ни про какие security-домены,
-//   scoring, детекторы, цепочки прокси. Знает ТОЛЬКО контракт runtime:
-//   - StreamSpec / PipelineSpec — структура стрима;
-//   - LineProcessorFactory      — строитель per-pipeline state;
-//   - LineProcessor             — обработчик одной строки;
-//   - SharedResources / MetricsCallbacks / LogFn — runtime-примитивы.
 //
-//   БОУНДАРИ-ИНВАРИАНТ:
-//     pkg/runtime НЕ импортирует ничего из arxsentinel/... (host-приложения).
-//     Запрещены доменные security-слова в коде и комментариях — см. DECISIONS.md текущего flow.
+//	Engine — a generic stream orchestrator. It knows nothing about any security domains,
+//	scoring, detectors, or proxy chains. It knows ONLY the runtime contract:
+//	- StreamSpec / PipelineSpec — stream structure;
+//	- LineProcessorFactory      — per-pipeline state builder;
+//	- LineProcessor             — single-line handler;
+//	- SharedResources / MetricsCallbacks / LogFn — runtime primitives.
 //
-//   ЧТО ЗДЕСЬ:
-//     - Run                       — top-level: на каждый pipeline стрима стартует
-//                                  runPipeline() в отдельной горутине;
-//     - runPipeline               — isolated processing unit: Merge → Process → Sinks;
-//     - dispatchEntry             — обработка одной строки через processor + fan-out в sinks.
-//     - logTag / sourceMetadata   — мелкие утилиты форматирования лог-префиксов.
+//	BOUNDARY INVARIANT:
+//	  pkg/runtime does NOT import anything from arxsentinel/... (host applications).
+//	  Domain security words are forbidden in code and comments — see DECISIONS.md of the current flow.
 //
-//   ЧЕГО ЗДЕСЬ НЕТ:
-//     - Tracker-GC (запускает Product внутри factory.Build — runtime не знает о трекерах);
-//     - проверки цепочек прокси, scoring, ранних выходов, блокировок — всё это
-//       Product-build внутри factory;
-//     - HTTP-сервера метрик — это Product-сайд.
+//	WHAT IS HERE:
+//	  - Run                       — top-level: starts runPipeline() in its own goroutine
+//	                               for every pipeline in the stream;
+//	  - runPipeline               — isolated processing unit: Merge → Process → Sinks;
+//	  - dispatchEntry             — processes one line through processor + fan-out to sinks.
+//	  - logTag / sourceMetadata   — small log-prefix formatting utilities.
 //
-//   КОНТРАКТ (для Product Phase 3):
-//     factory ОБЯЗАН также реализовать LineProcessor (engine.Run делает type-assert).
-//     Это намеренное разделение: factory = state-builder + reload-хук, processor = обработчик
-//     одной строки. Один тип может реализовать оба интерфейса — тогда type-assert успешен.
-
+//	WHAT IS NOT HERE:
+//	  - Tracker-GC (started by Product inside factory.Build — runtime doesn't know about trackers);
+//	  - proxy-chain checks, scoring, early exits, blocking — all of that is
+//	    Product-build inside factory;
+//	  - the metrics HTTP server — that's the Product side.
+//
+//	CONTRACT (for Product Phase 3):
+//	  factory MUST also implement LineProcessor (engine.Run does a type-assert).
+//	  This is an intentional separation: factory = state-builder + reload hook, processor = single-line
+//	  handler. One type can implement both interfaces — then the type-assert succeeds.
 package runtime
 
 import (
@@ -44,28 +44,28 @@ import (
 
 // ++++++++++++++++++++++++++ Public top-level entry point +++++++++++++++++++++++++++++++++
 
-// Run — точка входа в обобщённый runtime. Запускает один стрим: для каждого
-// pipeline в streamSpec.Pipelines стартует runPipeline() в отдельной горутине.
+// Run — entry point into the generic runtime. Starts one stream: for every
+// pipeline in streamSpec.Pipelines it starts runPipeline() in its own goroutine.
 //
-// Контракт (важно для Product):
-//   - factory ДОЛЖЕН реализовывать LineProcessor ПОВЕРХ LineProcessorFactory.
-//     engine.Run делает type-assert в начале и возвращает ошибку, если factory
-//     не реализует LineProcessor — это намеренная fail-fast защита.
-//   - shared.MetricsCallbacks может быть nil — engine корректно игнорирует
-//     каждый отдельный callback (nil-safe контракт).
-//   - reloadCh: если не nil, каждое получение значения = SIGHUP-equivalent reload.
-//   - logFn: если nil, используется no-op (engine не падает на nil-логгере).
+// Contract (important for Product):
+//   - factory MUST implement LineProcessor ON TOP OF LineProcessorFactory.
+//     engine.Run does a type-assert at the start and returns an error if factory
+//     does not implement LineProcessor — this is an intentional fail-fast guard.
+//   - shared.MetricsCallbacks may be nil — the engine correctly ignores
+//     each individual callback (nil-safe contract).
+//   - reloadCh: if not nil, every value received = a SIGHUP-equivalent reload.
+//   - logFn: if nil, a no-op is used (the engine does not panic on a nil logger).
 //
-// Поведение при завершении:
-//   - ctx.Done() → drain оставшихся entries, потом возврат;
-//   - все pipeline-горутины завершились → Run возвращает nil;
-//   - panic в pipeline-горутине → recover в defer, ошибка уходит в logFn,
-//     Run продолжает ждать оставшиеся pipeline'ы.
+// Behavior on shutdown:
+//   - ctx.Done() → drain the remaining entries, then return;
+//   - all pipeline goroutines finished → Run returns nil;
+//   - panic in a pipeline goroutine → recovered in a defer, the error goes to logFn,
+//     Run keeps waiting for the remaining pipelines.
 //
-// Возврат:
-//   - nil при штатном завершении всех pipelines;
-//   - error если factory не реализует LineProcessor;
-//   - ctx.Err() если ctx отменён и все pipeline'ы дренировали буферы.
+// Return value:
+//   - nil on normal completion of all pipelines;
+//   - error if factory does not implement LineProcessor;
+//   - ctx.Err() if ctx was cancelled and all pipelines drained their buffers.
 func Run(
 	ctx context.Context,
 	streamSpec StreamSpec,
@@ -78,15 +78,15 @@ func Run(
 		logFn = noopLogFn
 	}
 
-	// Тип-ассерт: factory ДОЛЖЕН быть одновременно LineProcessor.
-	// Разделение интерфейсов осознанное (factory = state-builder, processor = row handler),
-	// но в Phase 3 Product-factory реализует оба — здесь мы это явно проверяем.
+	// Type-assert: factory MUST also be a LineProcessor.
+	// The interface split is deliberate (factory = state-builder, processor = row handler),
+	// but in Phase 3 the Product-factory implements both — here we check that explicitly.
 	processor, ok := factory.(LineProcessor)
 	if !ok {
 		return fmt.Errorf("runtime.Run: factory %T must also implement LineProcessor", factory)
 	}
 
-	// Per-stream panic recovery: одна упавшая горутина стрима не должна уронить siblings.
+	// Per-stream panic recovery: one crashed stream goroutine must not take down its siblings.
 	defer func() {
 		if r := recover(); r != nil {
 			logFn("RUNTIME", fmt.Sprintf("stream %q: panic recovered: %v", streamSpec.Name, r), "error")
@@ -97,7 +97,7 @@ func Run(
 
 	var wg sync.WaitGroup
 	for i := range streamSpec.Pipelines {
-		i := i // capture loop var (для go 1.21- на всякий случай)
+		i := i // capture loop var (just in case, for go 1.21-)
 		pipe := streamSpec.Pipelines[i]
 		wg.Add(1)
 		go func() {
@@ -113,22 +113,22 @@ func Run(
 
 // ++++++++++++++++++++++++++ runPipeline — single isolated pipeline +++++++++++++++++++++++
 
-// runPipeline запускает один изолированный pipeline внутри стрима.
-// Неблокирующий (вызывается из Run в горутине).
+// runPipeline starts one isolated pipeline inside a stream.
+// Non-blocking (called from Run in a goroutine).
 //
-// Шаги:
-//  1. factory.Build → ProcessorState (на ошибку — лог + выход);
-//  2. строит evctx из имён stream/pipeline/source (см. sourceMetadata);
-//  3. fan-in sources через coreinput.Merge;
-//  4. select-loop: ctx.Done() | reloadCh | entry → dispatch через processor;
+// Steps:
+//  1. factory.Build → ProcessorState (on error — log + exit);
+//  2. builds evctx from the stream/pipeline/source names (see sourceMetadata);
+//  3. fan-in sources via coreinput.Merge;
+//  4. select-loop: ctx.Done() | reloadCh | entry → dispatch via processor;
 //
-// Per-pipeline счётчики processedCount / eventCount — атомики, потому что
-// stats-горутина их читает параллельно с диспетчером.
+// Per-pipeline counters processedCount / eventCount are atomics, because
+// the stats goroutine reads them concurrently with the dispatcher.
 //
-// SIGHUP-reload контракт:
-//   - factory.Reload(old, ctx) → новый state, engine атомарно подменяет;
-//   - на каждый sink, реализующий Reloader, вызывается Reload() (например,
-//     FileSink для ротации лог-файлов на месте).
+// SIGHUP-reload contract:
+//   - factory.Reload(old, ctx) → new state, the engine atomically swaps it in;
+//   - Reload() is called on every sink that implements Reloader (e.g.
+//     FileSink for in-place log-file rotation).
 func runPipeline(
 	ctx context.Context,
 	streamSpec StreamSpec,
@@ -139,7 +139,7 @@ func runPipeline(
 	reloadCh <-chan struct{},
 	logFn LogFn,
 ) {
-	// Per-pipeline panic recovery: паника в pipeline-горутине не должна уронить весь стрим.
+	// Per-pipeline panic recovery: a panic in a pipeline goroutine must not take down the whole stream.
 	defer func() {
 		if r := recover(); r != nil {
 			logFn("RUNTIME", fmt.Sprintf("%s: panic recovered: %v", logTag(streamSpec.Name, pipe.Name), r), "error")
@@ -148,7 +148,7 @@ func runPipeline(
 
 	tag := logTag(streamSpec.Name, pipe.Name)
 
-	// 1. Строим per-pipeline state через factory.Build.
+	// 1. Build the per-pipeline state via factory.Build.
 	ps, err := factory.Build(streamSpec.Name, pipe.Name, pipe.Idx, shared)
 	if err != nil {
 		logFn("RUNTIME", fmt.Sprintf("%s: factory.Build error: %v", tag, err), "error")
@@ -159,7 +159,7 @@ func runPipeline(
 	var processedCount atomic.Int64
 	var eventCount atomic.Int64
 
-	// 3. EventContext — статические поля для каждого вызова Process.
+	// 3. EventContext — static fields for every Process call.
 	evctx := EventContext{
 		StreamName:   streamSpec.Name,
 		PipelineName: pipe.Name,
@@ -169,33 +169,33 @@ func runPipeline(
 		evctx.SourceName, evctx.SourceType = sourceMetadata(pipe.Sources)
 	}
 
-	// 4. Buffer size: per-stream override → 0 → дефолт.
+	// 4. Buffer size: per-stream override → 0 → default.
 	bufSize := streamSpec.BufferSize
 	if bufSize == 0 {
 		bufSize = defaultBufferSize
 	}
 
-	// 5. Fan-in: каждый Source стартует в своей горутине, Merge возвращает общий канал.
-	//    input.LogFn и runtime.LogFn — разные именованные типы, поэтому явная конвертация.
+	// 5. Fan-in: each Source starts in its own goroutine, Merge returns a shared channel.
+	//    input.LogFn and runtime.LogFn are different named types, hence the explicit conversion.
 	entries := coreinput.Merge(ctx, pipe.Sources, bufSize, coreinput.LogFn(logFn))
 
 	logFn("RUNTIME", fmt.Sprintf("%s: pipeline started (sources=%d sinks=%d)", tag, len(pipe.Sources), len(pipe.Sinks)), "info")
 
-	// 6. Stats-горутина: периодический structured log + UpdateGauges callback (если есть).
+	// 6. Stats goroutine: periodic structured log + UpdateGauges callback (if present).
 	statsInterval := streamSpec.StatsInterval
 	if statsInterval == 0 {
 		statsInterval = defaultStatsInterval
 	}
 	go runStats(ctx, tag, &processedCount, &eventCount, shared, streamSpec, pipe, statsInterval, logFn)
 
-	// 7. Главный select-цикл: ctx | reload | entry.
+	// 7. Main select loop: ctx | reload | entry.
 	for {
 		select {
 		case <-ctx.Done():
-			// Sources останавливаются на ctx.Done(), Merge закрывает entries, когда
-			// все sources вышли. Дренируем оставшиеся entries в processLine.
-			// Используем context.Background() (а не ctx): ctx уже отменён, иначе любой
-			// downstream ctx.WithTimeout(ctx, ...) был бы сразу отменён.
+			// Sources stop on ctx.Done(), Merge closes entries once
+			// all sources have exited. Drain the remaining entries into processLine.
+			// We use context.Background() (not ctx): ctx is already cancelled, otherwise any
+			// downstream ctx.WithTimeout(ctx, ...) would be cancelled immediately.
 			logFn("RUNTIME", fmt.Sprintf("%s: shutdown signal, draining buffer...", tag), "info")
 			for entry := range entries {
 				dispatchEntry(context.Background(), entry, processor, ps, evctx, pipe.Sinks, shared, &processedCount, &eventCount, logFn)
@@ -211,7 +211,7 @@ func runPipeline(
 				continue
 			}
 			ps = newPs
-			// Reload каждого sink, реализующего Reloader (например, FileSink для log-rotation).
+			// Reload every sink that implements Reloader (e.g. FileSink for log rotation).
 			for _, sink := range pipe.Sinks {
 				if r, ok := sink.(Reloader); ok {
 					if err := r.Reload(); err != nil {
@@ -223,7 +223,7 @@ func runPipeline(
 
 		case entry, ok := <-entries:
 			if !ok {
-				// Канал закрыт — все sources вышли без panic (или после shutdown).
+				// Channel closed — all sources exited without a panic (or after shutdown).
 				logFn("RUNTIME", fmt.Sprintf("%s: channel closed, exiting", tag), "info")
 				return
 			}
@@ -234,26 +234,26 @@ func runPipeline(
 
 // ++++++++++++++++++++++++++ dispatchEntry — one-row processing ++++++++++++++++++++++++++++
 
-// dispatchEntry прогоняет одну строку через processor и fan-out результата в sinks.
+// dispatchEntry runs one line through processor and fans out the result to sinks.
 //
-// Контракт (важно для Product):
-//   - action.Skip=true  → строка отбрасывается (filter-семантика);
-//   - action.Payload != nil → пишем событие в КАЖДЫЙ sink (fan-out, порядок не важен);
-//   - nil payload после non-Skip → строка прошла штатно, событий нет.
+// Contract (important for Product):
+//   - action.Skip=true  → the line is dropped (filter semantics);
+//   - action.Payload != nil → we write the event to EVERY sink (fan-out, order doesn't matter);
+//   - nil payload after non-Skip → the line passed through normally, no events.
 //
 // Phase 2.2 (Flow 083 / RESOLVED-Q9): action carries *plugin.Event (envelope
 // + opaque payload). The engine reads envelope.Level for metrics (P1) and
 // forwards the whole event to each sink. The engine never inspects the
 // payload — that is the owning plugin's responsibility.
 //
-// Метрики:
-//   - RecordLine: на КАЖДОЙ обработанной строке (включая Skip=true — это «line received»);
-//   - RecordThreat: только при Payload != nil (событийная метрика);
-//   - RecordOutputEvent: на каждом успешном sink.Write;
-//   - processedCount / eventCount — атомики, читаются stats-горутиной.
+// Metrics:
+//   - RecordLine: on EVERY processed line (including Skip=true — this is "line received");
+//   - RecordThreat: only when Payload != nil (event-based metric);
+//   - RecordOutputEvent: on every successful sink.Write;
+//   - processedCount / eventCount — atomics, read by the stats goroutine.
 //
-// Ошибки sink.Write НЕ останавливают pipeline — логируются, цикл продолжается.
-// Это намеренное решение: один упавший sink не должен отключать весь pipeline.
+// sink.Write errors do NOT stop the pipeline — they are logged, the loop continues.
+// This is an intentional decision: one failing sink must not disable the whole pipeline.
 func dispatchEntry(
 	ctx context.Context,
 	entry *plugin.Event,
@@ -267,7 +267,7 @@ func dispatchEntry(
 ) {
 	processedCount.Add(1)
 
-	// Метрика "line received" — на каждой строке, ДО Process (даже если Skip).
+	// "line received" metric — on every line, BEFORE Process (even if Skip).
 	if cb := shared.MetricsCallbacks; cb != nil && cb.RecordLine != nil {
 		cb.RecordLine(evctx.StreamName, evctx.PipelineName, evctx.SourceName, evctx.SourceType)
 	}
@@ -282,8 +282,8 @@ func dispatchEntry(
 		return
 	}
 
-	// Событие: пишем в каждый sink, считаем eventCount только на THREAT-уровне.
-	// Engine читает envelope.Level — envelope is the only field the engine
+	// Event: write to every sink, count eventCount only at THREAT level.
+	// Engine reads envelope.Level — envelope is the only field the engine
 	// is allowed to interpret (P1); payload is opaque.
 	level := action.Payload.Level
 	if level == "THREAT" {
@@ -306,12 +306,12 @@ func dispatchEntry(
 
 // ++++++++++++++++++++++++++ runStats — periodic stats ++++++++++++++++++++++++++++++++++++
 
-// runStats — периодический structured-лог counters + UpdateGauges callback (nil-safe).
-// Завершается при ctx.Done(). Tick интервал берётся из StreamSpec.StatsInterval
+// runStats — periodic structured-log of counters + UpdateGauges callback (nil-safe).
+// Terminates on ctx.Done(). The tick interval comes from StreamSpec.StatsInterval
 // (0 → defaultStatsInterval).
 //
-// Контракт UpdateGauges: если Product регистрирует callback, ему передаются
-// processedCount и eventCount (current snapshots). Если нет — пропускаем.
+// UpdateGauges contract: if Product registers a callback, it is passed
+// processedCount and eventCount (current snapshots). If not — skip it.
 func runStats(
 	ctx context.Context,
 	tag string,
@@ -342,14 +342,14 @@ func runStats(
 
 // ++++++++++++++++++++++++++ Helpers (private) +++++++++++++++++++++++++++++++++++++++++++++
 
-// logTag формирует human-readable лог-префикс для пары (stream, pipeline).
-// Совпадает по формату с product-side pipelineLogTag (helpers.go) —
-// чтобы логи из core-runtime и из product-сайда выглядели одинаково.
+// logTag builds a human-readable log prefix for a (stream, pipeline) pair.
+// Matches the format of the product-side pipelineLogTag (helpers.go) —
+// so logs from core-runtime and from the product side look consistent.
 //
-// Формат:
-//   - оба пустые → "(default)";
-//   - pipelineName пустой → "stream %q";
-//   - оба заданы → "stream %q pipeline %q".
+// Format:
+//   - both empty → "(default)";
+//   - pipelineName empty → "stream %q";
+//   - both set → "stream %q pipeline %q".
 func logTag(streamName, pipelineName string) string {
 	if streamName == "" && pipelineName == "" {
 		return "(default)"
@@ -360,14 +360,14 @@ func logTag(streamName, pipelineName string) string {
 	return fmt.Sprintf("stream %q pipeline %q", streamName, pipelineName)
 }
 
-// sourceMetadata извлекает (name, type) из первого source в списке.
+// sourceMetadata extracts (name, type) from the first source in the list.
 //
-// Type определяется префиксом имени source.Name(): "file:" → "file", иначе → "stdin".
-// Это контракт-нейтральное правило, известное arx-core/pkg/source (имя с "file:" —
-// стандартное именование file-source-plugin), поэтому engine может его применить,
-// не залезая в security/domain-домен.
+// Type is determined by the prefix of source.Name(): "file:" → "file", otherwise → "stdin".
+// This is a contract-neutral rule, known to arx-core/pkg/source (a name with "file:" is the
+// standard naming convention for the file-source-plugin), so the engine can apply it
+// without reaching into the security/domain space.
 //
-// Длина списка > 0 уже проверена вызывающим кодом.
+// List length > 0 has already been checked by the caller.
 func sourceMetadata(sources []plugin.Source) (name, sourceType string) {
 	if len(sources) == 0 {
 		return "", ""
@@ -381,17 +381,17 @@ func sourceMetadata(sources []plugin.Source) (name, sourceType string) {
 
 // ++++++++++++++++++++++++++ Defaults & no-op fallback +++++++++++++++++++++++++++++++++++++
 
-// defaultBufferSize — fallback-размер канала Merge, если StreamSpec.BufferSize == 0.
-// Hardcoded внутри engine, не экспортируется: это деталь реализации engine,
-// а не runtime-контракт (Product всегда может задать StreamSpec.BufferSize явно).
+// defaultBufferSize — fallback size for the Merge channel, if StreamSpec.BufferSize == 0.
+// Hardcoded inside the engine, not exported: this is an engine implementation detail,
+// not a runtime contract (Product can always set StreamSpec.BufferSize explicitly).
 const defaultBufferSize = 1000
 
-// defaultStatsInterval — fallback-период stats-лога, если StreamSpec.StatsInterval == 0.
-// 30s выбрано как разумный баланс между свежестью и шумом в логе.
+// defaultStatsInterval — fallback period for the stats log, if StreamSpec.StatsInterval == 0.
+// 30s was chosen as a reasonable balance between freshness and log noise.
 const defaultStatsInterval = 30 * time.Second
 
-// noopLogFn — запасной LogFn на случай, если Product передал nil.
-// Все runtime-вызовы logFn корректны с noop (тип LogFn = func(...)).
+// noopLogFn — fallback LogFn in case Product passed nil.
+// All runtime calls to logFn are safe with a noop (LogFn type = func(...)).
 func noopLogFn(_, _, _ string) {
 	// deliberately empty
 }

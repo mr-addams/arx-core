@@ -1,36 +1,36 @@
 // ========================== pkg/rule/compiler — string functions =============================
-//   String family for the v0.3.0 function registry (DECISION D16, Group D — Task D1).
 //
-//   This file registers the scalar/cheap string functions:
-//     lower(s)            -> string   (alloc-free where the stdlib allows)
-//     upper(s)            -> string   (alloc-free where the stdlib allows)
-//     len(s)              -> int      (alloc-free)
-//     to_string(v)        -> string   (alloc-free for scalar formatters)
+//	String family for the v0.3.0 function registry (DECISION D16, Group D — Task D1).
 //
-//   NOTE — starts_with / ends_with:
-//     The D1 brief lists starts_with(s, prefix) and ends_with(s, suffix) as
-//     functions. In Flow 001 these names were already reserved as keyword
-//     string operators (lexer/parser, DECISION D14) — `field starts_with "x"`.
-//     Registering them as functions would create a tokenisation conflict: the
-//     lexer would keyword-tokenise the name before the parser could see it as
-//     a function identifier. Resolving this is an architectural decision
-//     (rename the functions, deprecate the operators, or remove the operator
-//     form and keep only the function form) — escalated to /architect. The
-//     operator form is the only one that compiles today.
+//	This file registers the scalar/cheap string functions:
+//	  lower(s)            -> string   (alloc-free where the stdlib allows)
+//	  upper(s)            -> string   (alloc-free where the stdlib allows)
+//	  len(s)              -> int      (alloc-free)
+//	  to_string(v)        -> string   (alloc-free for scalar formatters)
 //
-//   WHAT IS NOT HERE:
-//     - The allocating string functions (substring / concat / url_* / html_* /
-//       remove_bytes / regex_replace / lookup_json_string) — they land in D2 / D3.
-//     - IP / timestamp / coercion functions — Group E.
-//     - The function registry itself — functions.go.
+//	NOTE — starts_with / ends_with:
+//	  The D1 brief lists starts_with(s, prefix) and ends_with(s, suffix) as
+//	  functions. In Flow 001 these names were already reserved as keyword
+//	  string operators (lexer/parser, DECISION D14) — `field starts_with "x"`.
+//	  Registering them as functions would create a tokenisation conflict: the
+//	  lexer would keyword-tokenise the name before the parser could see it as
+//	  a function identifier. Resolving this is an architectural decision
+//	  (rename the functions, deprecate the operators, or remove the operator
+//	  form and keep only the function form) — escalated to /architect. The
+//	  operator form is the only one that compiles today.
 //
-//   ALLOCATION CONTRACT (D16 §4):
-//     Allocating flag is set per-function. The entry points in this file do
-//     not allocate beyond what the stdlib impl inherently needs for the
-//     declared Allocating value. The hot path for these four functions stays
-//     within D4's "no per-eval allocations beyond what the function inherently
-//     needs" guarantee.
-
+//	WHAT IS NOT HERE:
+//	  - The allocating string functions (substring / concat / url_* / html_* /
+//	    remove_bytes / regex_replace / lookup_json_string) — they land in D2 / D3.
+//	  - IP / timestamp / coercion functions — Group E.
+//	  - The function registry itself — functions.go.
+//
+//	ALLOCATION CONTRACT (D16 §4):
+//	  Allocating flag is set per-function. The entry points in this file do
+//	  not allocate beyond what the stdlib impl inherently needs for the
+//	  declared Allocating value. The hot path for these four functions stays
+//	  within D4's "no per-eval allocations beyond what the function inherently
+//	  needs" guarantee.
 package compiler
 
 import (

@@ -1,7 +1,6 @@
 // ====== Module: GCP Pub/Sub JWT Authentication ======
 // Validates OIDC JWT tokens from GCP Pub/Sub push subscriptions.
 // Fetches JWKS from Google, validates RS256 signatures, and checks claims.
-
 package adapters
 
 import (

@@ -1,23 +1,23 @@
 // ========================== pkg/plugin — Source interface ================================
-//   Public contract for log line input sources.
 //
-//   WHAT IS HERE:
-//     - Source — interface any input implementation must satisfy
+//	Public contract for log line input sources.
 //
-//   WHAT IS NOT HERE:
-//     - FileSource, StdinSource (arx-core/pkg/source/)
-//     - Merge fan-in (arx-core/pkg/input/merge.go)
+//	WHAT IS HERE:
+//	  - Source — interface any input implementation must satisfy
 //
-//   DEPENDENCY RULE:
-//     pkg/plugin → stdlib only.
+//	WHAT IS NOT HERE:
+//	  - FileSource, StdinSource (arx-core/pkg/source/)
+//	  - Merge fan-in (arx-core/pkg/input/merge.go)
 //
-//   Phase 2.2 (Flow 083 / RESOLVED-Q9):
-//     Sources emit the generic *plugin.Event on their output channel. The
-//     parser-owned LogEntry lives inside Event.Payload; the source fills
-//     Envelope (Source/SourceType/Stream/Timestamp) at construction time.
-//     Level is left empty — the downstream scoring step assigns it later.
-//     See pkg/parser.WrapLogEntry for the canonical conversion.
-
+//	DEPENDENCY RULE:
+//	  pkg/plugin → stdlib only.
+//
+//	Phase 2.2 (Flow 083 / RESOLVED-Q9):
+//	  Sources emit the generic *plugin.Event on their output channel. The
+//	  parser-owned LogEntry lives inside Event.Payload; the source fills
+//	  Envelope (Source/SourceType/Stream/Timestamp) at construction time.
+//	  Level is left empty — the downstream scoring step assigns it later.
+//	  See pkg/parser.WrapLogEntry for the canonical conversion.
 package plugin
 
 import "context"

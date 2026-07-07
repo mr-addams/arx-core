@@ -1,7 +1,6 @@
 // ====== Module: HTTP Configuration ======
 // Parses and validates HTTP source configuration from YAML.
 // Handles protocol selection, URL parsing, TLS setup, and defaults.
-
 package http
 
 import (

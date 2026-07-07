@@ -1,22 +1,22 @@
 // ========================== Module: MQTT Auth/ACL Interfaces =================================
-//   Pure-Go extension points for MQTT authentication and authorization.
 //
-//   WHAT IS HERE:
-//     Authenticator  — product-supplied credential verification.
-//     ACLChecker     — product-supplied publish/subscribe authorization.
-//     DefaultIngestOnlyACL — arx-core shipped ACL that realizes Decision 3.
+//	Pure-Go extension points for MQTT authentication and authorization.
 //
-//   WHAT IS NOT HERE:
-//     No concrete auth policy (no user-list, JWT validator, topic-prefix policy,
-//     file-based config — forbidden by Decision 4). No mochi-mqtt import: this
-//     file must compile in default builds and in with_mqtt_broker builds alike.
+//	WHAT IS HERE:
+//	  Authenticator  — product-supplied credential verification.
+//	  ACLChecker     — product-supplied publish/subscribe authorization.
+//	  DefaultIngestOnlyACL — arx-core shipped ACL that realizes Decision 3.
 //
-//   DESIGN RATIONALE:
-//     The type lives in a build-tag-free file so product consumers can implement
-//     Authenticator/ACLChecker without importing the heavy embedded-broker
-//     library. Keeping the interface surface small and policy-free preserves
-//     arx-core's position as a domain-agnostic telemetry building block.
-
+//	WHAT IS NOT HERE:
+//	  No concrete auth policy (no user-list, JWT validator, topic-prefix policy,
+//	  file-based config — forbidden by Decision 4). No mochi-mqtt import: this
+//	  file must compile in default builds and in with_mqtt_broker builds alike.
+//
+//	DESIGN RATIONALE:
+//	  The type lives in a build-tag-free file so product consumers can implement
+//	  Authenticator/ACLChecker without importing the heavy embedded-broker
+//	  library. Keeping the interface surface small and policy-free preserves
+//	  arx-core's position as a domain-agnostic telemetry building block.
 package mqtt
 
 import (
@@ -73,6 +73,22 @@ type ACLChecker interface {
 	// `topic` (as a filter). The default (DefaultIngestOnlyACL) returns
 	// false unconditionally — see Decision 3.
 	CheckSubscribe(clientID, topic string) bool
+}
+
+// BrokerHooks is the concrete type broker-mode hosts pass via
+// pkgsource.BuildOptions.Extra to inject a custom Authenticator and/or
+// ACLChecker. The factory in register.go type-asserts opts.Extra to
+// *BrokerHooks; either field left nil falls back to the neutral default
+// (nil Authenticator = no credential check, nil ACLChecker =
+// DefaultIngestOnlyACL) — same defaults as when Extra itself is nil or
+// absent. This is the "future BuildOptions-driven wiring" the factory's
+// doc-comment used to describe as not yet implemented (Decision 4): the
+// generic pkg/source.BuildOptions cannot hold a concrete mqtt type
+// directly (dependency rule), so Extra any is the escape hatch, and this
+// struct is the mqtt-owned shape on the other side of that type assertion.
+type BrokerHooks struct {
+	Auth Authenticator
+	ACL  ACLChecker
 }
 
 // DefaultIngestOnlyACL is the arx-core-shipped ACLChecker that realizes

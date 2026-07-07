@@ -1,28 +1,30 @@
 // ========================== Module: pkg/sink/mqtt — Configuration ========================
-//   Parses and validates MQTT sink configuration from pkgsink.SinkConfig.
 //
-//   WHAT IS HERE:
-//     parsedConfig   — validated, defaulted runtime config for the MQTT client-sink.
-//     parseConfig    — converts pkgsink.SinkConfig to parsedConfig; validates
-//                      required fields (brokerURL, topic) and applies QoS bounds
-//                      per the MQTT spec (0, 1, 2).
+//	Parses and validates MQTT sink configuration from pkgsink.SinkConfig.
 //
-//   WHAT IS NOT HERE:
-//     Sink lifecycle, paho-client wiring, Write/Close. Those live in sink.go
-//     (Phase 6 / Task 6.2-6.3) and are deliberately absent here.
+//	WHAT IS HERE:
+//	  parsedConfig   — validated, defaulted runtime config for the MQTT client-sink.
+//	  parseConfig    — converts pkgsink.SinkConfig to parsedConfig; validates
+//	                   required fields (brokerURL, topic) and applies QoS bounds
+//	                   per the MQTT spec (0, 1, 2).
 //
-//   DEPENDENCY RULE:
-//     Imports only pkg/sink (for SinkConfig) and stdlib. The paho client library
-//     is imported by sink.go, NOT here — config is a pure data shape.
+//	WHAT IS NOT HERE:
+//	  Sink lifecycle, paho-client wiring, Write/Close. Those live in sink.go
+//	  (Phase 6 / Task 6.2-6.3) and are deliberately absent here.
 //
-//   TD-08 NOTE:
-//     TLS cert/key/CA knobs are part of parsedConfig from day one (config-level
-//     surface), even though actual TLS wiring at the paho-Client level is
-//     deliberately deferred to a later phase (see README and Decision 5).
-//     The presence of these fields in parsedConfig is the "config knob" half
-//     of TD-08; the "enforcement" half (verify-mode strictness, min-TLS-version)
-//     is explicitly out of scope for Phase 6.
-
+//	DEPENDENCY RULE:
+//	  Imports only pkg/sink (for SinkConfig) and stdlib. The paho client library
+//	  is imported by sink.go, NOT here — config is a pure data shape.
+//
+//	TLS:
+//	  TLS cert/key/CA knobs are part of parsedConfig from day one, and the
+//	  actual TLS wiring is implemented in sink.go's dialBroker / buildTLSConfig
+//	  for broker URL schemes ssl:// / tls:// / mqtts:// (see Decision 11).
+//	  This is the contrast with pkg/sink/loki, where net/http handles TLS
+//	  automatically — here the paho client takes a raw net.Conn, so TLS is
+//	  applied at dial time (tls.Dial) and the resulting tls.Conn is handed to
+//	  paho.NewClient. paho.golang is TLS-agnostic — it does not care whether
+//	  the conn implements crypto/tls.
 package mqtt
 
 import (
@@ -79,22 +81,16 @@ type parsedConfig struct {
 //   - clientID:  empty = broker-assigned.
 //   - username / password: optional credentials for MQTT CONNECT.
 //
-// TLS fields (TD-08): accepted as paths/strings; enforcement is out of scope
-// for Phase 6 (see README "TLS — TD-08 status" section).
+// TLS fields: accepted as paths/strings; the actual *tls.Config is built and
+// consumed by sink.go's buildTLSConfig / dialBroker when the broker URL scheme
+// is ssl:// / tls:// / mqtts://. parsedConfig itself remains a pure data
+// shape — same responsibility split as pkg/sink/loki's config.go.
 func parseConfig(cfg pkgsink.SinkConfig) (*parsedConfig, error) {
 	if cfg.MQTTBrokerURL == "" {
 		return nil, fmt.Errorf("mqtt sink: mqtt_broker_url is required")
 	}
 	if !strings.Contains(cfg.MQTTBrokerURL, "://") {
 		return nil, fmt.Errorf("mqtt sink: mqtt_broker_url %q must include a scheme (e.g. tcp://, ssl://)", cfg.MQTTBrokerURL)
-	}
-	// TLS wiring is not implemented in Phase 6 (see README "TLS — TD-08
-	// status"): dialBroker always dials plain TCP. Accepting an ssl://-class
-	// scheme here would silently downgrade the connection to plaintext
-	// instead of failing loudly — reject it now rather than let an operator
-	// discover the gap in production. Revisit once TLS is actually wired.
-	if scheme := cfg.MQTTBrokerURL[:strings.Index(cfg.MQTTBrokerURL, "://")]; scheme == "ssl" || scheme == "tls" || scheme == "mqtts" {
-		return nil, fmt.Errorf("mqtt sink: scheme %q is not yet supported — TLS wiring is not implemented (see README TLS — TD-08 status); use tcp:// with a TLS-terminating sidecar instead", scheme)
 	}
 
 	if cfg.MQTTTopic == "" {

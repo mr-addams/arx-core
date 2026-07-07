@@ -1,8 +1,8 @@
 // ========================== pkg/source/syslog — syslog envelope parser ==================
-//   Strips RFC 3164 / RFC 5424 syslog envelope and returns the embedded log line.
-//   Used by the syslog source plugin to extract raw access log entries from
-//   syslog-forwarded messages (e.g. rsyslog → TCP/UDP).
-
+//
+//	Strips RFC 3164 / RFC 5424 syslog envelope and returns the embedded log line.
+//	Used by the syslog source plugin to extract raw access log entries from
+//	syslog-forwarded messages (e.g. rsyslog → TCP/UDP).
 package syslog
 
 import (

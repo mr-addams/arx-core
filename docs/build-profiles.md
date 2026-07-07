@@ -331,6 +331,88 @@ If everything is correct, the resulting binary contains only the transports
 declared in `profiles/custom-http.yaml` (plus anything always-linked by
 named import — see §8).
 
+### 6.5 A concrete example: Loki-only sink profile
+
+Unlike the MQTT family (§10), `pkg/sink/loki` needs no library-internal
+build tag — it has no heavy embedded dependency to isolate, so it
+follows the plain single-level mechanism above with real names instead
+of the `plugin-A`/`sink-Y` placeholders.
+
+`profiles/loki.yaml`:
+
+```yaml
+name: loki
+description: "Loki-only egress: a source of your choice, batched HTTP push to Grafana Loki."
+plugins:
+  sources:
+    - name: syslog
+      module: arx-core
+  sinks:
+    - name: loki
+      module: arx-core
+```
+
+Generated `cmd/<host>/plugins_loki.go`:
+
+```go
+//go:build arx_tag && loki
+
+// cmd/<host>/plugins_loki.go — Loki host-side wiring.
+// Blank-imports pull the source and sink packages into the binary; their
+// init() runs and calls Register(...) for each role. No library-internal
+// build tag is needed — pkg/sink/loki is a plain stdlib net/http client
+// (contrast pkg/sink/mqtt's with_mqtt_broker in §10).
+package main
+
+import (
+    _ "github.com/mr-addams/arx-core/pkg/source/syslog"
+    _ "github.com/mr-addams/arx-core/pkg/sink/loki"
+)
+```
+
+```bash
+go build -tags "arx_tag loki" ./...
+```
+
+### 6.6 The same pattern for `pkg/sink/splunk` and `pkg/sink/datadog`
+
+Flow 010's two sinks follow §6.5's example exactly — neither needs a
+library-internal build tag either (both are plain stdlib `net/http`
+clients, same as Loki):
+
+`profiles/splunk.yaml`:
+
+```yaml
+name: splunk
+description: "Splunk HEC-only egress: a source of your choice, batched HTTP push to Splunk."
+plugins:
+  sources:
+    - name: syslog
+      module: arx-core
+  sinks:
+    - name: splunk
+      module: arx-core
+```
+
+`profiles/datadog.yaml`:
+
+```yaml
+name: datadog
+description: "Datadog Logs-only egress: a source of your choice, batched HTTP push to Datadog."
+plugins:
+  sources:
+    - name: syslog
+      module: arx-core
+  sinks:
+    - name: datadog
+      module: arx-core
+```
+
+```bash
+go build -tags "arx_tag splunk" ./...
+go build -tags "arx_tag datadog" ./...
+```
+
 ---
 
 ## 7. Build commands

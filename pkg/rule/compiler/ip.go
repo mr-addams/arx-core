@@ -1,58 +1,58 @@
 // ========================== pkg/rule/compiler — IP functions ===================================
-//   IP family for the v0.3.0 function registry (DECISION D16, DECISION D17, Group E —
-//   Task E1).
 //
-//   This file registers the IP functions:
+//	IP family for the v0.3.0 function registry (DECISION D16, DECISION D17, Group E —
+//	Task E1).
 //
-//     ip_to_int(ip)        -> int   (alloc-free; reads existing bytes + constructs an
-//                                   int64 Value, which is struct-typed)
-//     cidr_matches(ip, cidr) -> bool (alloc-free on the compile-time path; the
-//                                     *net.IPNet is resolved at compile time when
-//                                     cidr is a literal string, so eval calls
-//                                     Contains directly with zero ParseCIDR)
+//	This file registers the IP functions:
 //
-//   IPv4 INT CONVERSION:
-//     ip_to_int treats the IP as a network-byte-order 32-bit value and returns it as
-//     an int64. For a 4-byte IPv4 address this is the conventional integer form
-//     (e.g. 127.0.0.1 -> 0x7F000001 == 2130706433).
+//	  ip_to_int(ip)        -> int   (alloc-free; reads existing bytes + constructs an
+//	                                int64 Value, which is struct-typed)
+//	  cidr_matches(ip, cidr) -> bool (alloc-free on the compile-time path; the
+//	                                  *net.IPNet is resolved at compile time when
+//	                                  cidr is a literal string, so eval calls
+//	                                  Contains directly with zero ParseCIDR)
 //
-//   IPv6 INT CONVERSION:
-//     ip_to_int returns ONLY the low 64 bits of the address as an int64, bit-
-//     interpreted. This is deliberate: IPv6 addresses do not fit in 64 bits, so the
-//     engine exposes the host identifier portion (the lower half) as the scalar
-//     representation. Callers who need the full address must keep it as KindIP.
-//     See the flow DECISIONS.md addendum for the rationale.
+//	IPv4 INT CONVERSION:
+//	  ip_to_int treats the IP as a network-byte-order 32-bit value and returns it as
+//	  an int64. For a 4-byte IPv4 address this is the conventional integer form
+//	  (e.g. 127.0.0.1 -> 0x7F000001 == 2130706433).
 //
-//   CIDR MATCHING:
-//     cidr_matches(ip, cidr) answers `network.Contains(ip)`. When `cidr` is a string
-//     literal the network is parsed ONCE at compile time and stored on the op
-//     (DECISION D17); the evaluator then calls Contains directly with zero ParseCIDR
-//     per call. A non-literal cidr argument still works — the evaluator parses it per
-//     call. A malformed CIDR (literal or runtime) does NOT error; the engine surfaces
-//     false (the same defensive contract as the rest of the evaluator).
+//	IPv6 INT CONVERSION:
+//	  ip_to_int returns ONLY the low 64 bits of the address as an int64, bit-
+//	  interpreted. This is deliberate: IPv6 addresses do not fit in 64 bits, so the
+//	  engine exposes the host identifier portion (the lower half) as the scalar
+//	  representation. Callers who need the full address must keep it as KindIP.
+//	  See the flow DECISIONS.md addendum for the rationale.
 //
-//   WHAT IS NOT HERE:
-//     - Timestamp / coercion / string functions — they live in their own files.
-//     - The function registry itself — functions.go.
+//	CIDR MATCHING:
+//	  cidr_matches(ip, cidr) answers `network.Contains(ip)`. When `cidr` is a string
+//	  literal the network is parsed ONCE at compile time and stored on the op
+//	  (DECISION D17); the evaluator then calls Contains directly with zero ParseCIDR
+//	  per call. A non-literal cidr argument still works — the evaluator parses it per
+//	  call. A malformed CIDR (literal or runtime) does NOT error; the engine surfaces
+//	  false (the same defensive contract as the rest of the evaluator).
 //
-//   DEPENDENCY RULE:
-//     stdlib only (D2): encoding/binary, net. Plus sibling pkg/rule (Value / Kind).
+//	WHAT IS NOT HERE:
+//	  - Timestamp / coercion / string functions — they live in their own files.
+//	  - The function registry itself — functions.go.
 //
-//   ALLOCATION CONTRACT (D16 §4):
-//     ip_to_int is marked Allocating=false — reads bytes and returns a value-typed
-//     int64 Value.
-//     cidr_matches is marked Allocating=false because the DOMINANT hot path (the
-//     compile-time literal-CIDR fast path) is alloc-free: the *net.IPNet is
-//     resolved once at compile time and Contains is called directly per eval. The
-//     registry-side Eval entry point (evalCIDRMatches) is a defensive parity hook
-//     for hand-built ops that bypass the compiler; it parses the CIDR per call
-//     because it has no access to the compile-time *net.IPNet. Production callers
-//     always go through compileCIDRMatcher → evalCIDRMatcherValue, so the flag
-//     describes the contract that actually runs at scale.
-//     The per-call overhead for cidr_matches on the compile-time path is the
-//     AsIP defensive copy from the input Value (inherent to accessing a stored
-//     net.IP and not engine-side bookkeeping).
-
+//	DEPENDENCY RULE:
+//	  stdlib only (D2): encoding/binary, net. Plus sibling pkg/rule (Value / Kind).
+//
+//	ALLOCATION CONTRACT (D16 §4):
+//	  ip_to_int is marked Allocating=false — reads bytes and returns a value-typed
+//	  int64 Value.
+//	  cidr_matches is marked Allocating=false because the DOMINANT hot path (the
+//	  compile-time literal-CIDR fast path) is alloc-free: the *net.IPNet is
+//	  resolved once at compile time and Contains is called directly per eval. The
+//	  registry-side Eval entry point (evalCIDRMatches) is a defensive parity hook
+//	  for hand-built ops that bypass the compiler; it parses the CIDR per call
+//	  because it has no access to the compile-time *net.IPNet. Production callers
+//	  always go through compileCIDRMatcher → evalCIDRMatcherValue, so the flag
+//	  describes the contract that actually runs at scale.
+//	  The per-call overhead for cidr_matches on the compile-time path is the
+//	  AsIP defensive copy from the input Value (inherent to accessing a stored
+//	  net.IP and not engine-side bookkeeping).
 package compiler
 
 import (

@@ -1,7 +1,6 @@
 // ====== Module: Generic HTTP Adapter ======
 // Implements plain and NDJSON formats for generic HTTP log ingestion.
 // Supports optional field extraction from NDJSON objects.
-
 package adapters
 
 import (

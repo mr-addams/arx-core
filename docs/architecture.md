@@ -197,14 +197,71 @@ End-to-end shape, drawn from the existing `runtime.Run` / `dispatchEntry` machin
 
 The engine's role is unchanged: `runPipeline` builds state, `coreinput.Merge` fans in sources, `dispatchEntry` calls the single `LineProcessor` per event, sinks are fanned out. The MQTT family is a self-contained, end-to-end example of the most general pattern arx-core supports: Family A source → decode-step inside a `Chain` → arbitrary downstream sink.
 
-### 9.4 Chain vs TransportQueue — when to use which
+### 9.4 `pkg/sink/loki` — batched HTTP push egress
+
+Unlike the MQTT family (§9.3), `pkg/sink/loki` is a standalone terminal
+sink with no matching source or decode-processor — it plugs into the
+same fan-out point in the diagram above (`sinks (fan-out)` in §9.3's
+diagram, generalised beyond the `mqtt` example shown there).
+
+- **`pkg/sink/loki`** — `Sink` plugin, registered as `"loki"`. Buffers
+  `Write` calls in memory and POSTs them as a single batched stream to
+  `{loki_url}/loki/api/v1/push` when either the batch-size threshold or
+  the flush-interval timer fires (unlike `pkg/sink/mqtt`, where every
+  `Write` becomes one `Publish`). A final flush runs in `Close()` so
+  buffered events are not lost on shutdown.
+- Transport is stdlib `net/http` only — no third-party client library,
+  and (unlike MQTT's TD-08 posture) TLS/mTLS is fully wired: `https://`
+  works out of the box via the default transport, and client-cert/CA
+  material builds a real `*tls.Config` when configured. See
+  `pkg/sink/loki/README.md` "TLS status" for the full contrast with
+  MQTT's TD-08.
+- No build tag: the sink has no heavy embedded dependency (unlike the
+  MQTT broker source's `with_mqtt_broker` tag), so it is always
+  compiled in behind the ordinary host-level `arx_tag` profile
+  mechanism (§10 in `docs/build-profiles.md`).
+
+### 9.5 `pkg/sink/splunk` and `pkg/sink/datadog` — two more batched HTTP push egresses
+
+Flow 010 adds two more standalone terminal sinks with the exact same
+shape as `pkg/sink/loki` (§9.4): buffered `Write` calls, a
+size-or-timer-triggered flush, a final flush in `Close()`, stdlib
+`net/http` only, real TLS/mTLS wiring, no build tag. Both plug into the
+same fan-out point in §9.3's diagram as `pkg/sink/loki` does.
+
+- **`pkg/sink/splunk`** — `Sink` plugin, registered as `"splunk"`.
+  POSTs to `{splunk_url}/services/collector/event` (Splunk HTTP Event
+  Collector, JSON mode). Each batch is a concatenation of N JSON event
+  objects with no wrapping array — HEC's own "event-stream" framing,
+  distinct from Loki's `{"streams":[...]}` envelope. The per-event
+  `time` field is a JSON **number** (fractional unix-epoch seconds),
+  the opposite of Loki's mandatory JSON **string** timestamp. Auth is
+  the literal `Authorization: Splunk <token>` header.
+- **`pkg/sink/datadog`** — `Sink` plugin, registered as `"datadog"`.
+  POSTs to `{datadog_url}/api/v2/logs` (Datadog Logs API v2). Each
+  batch is a top-level JSON **array** of log objects — a third distinct
+  framing, different from both Loki's envelope and Splunk's
+  concatenated objects. The optional `timestamp` field (milliseconds)
+  is omitted entirely when the source event has no timestamp, rather
+  than sent as zero. Auth is the custom `DD-API-KEY` header (not
+  `Authorization`). `datadog_url` must be the operator's correct
+  regional intake URL — see `pkg/sink/datadog/README.md`'s regional
+  table; picking the wrong region is a real, silent footgun.
+
+Reading all three sinks' READMEs together (`pkg/sink/loki`,
+`pkg/sink/splunk`, `pkg/sink/datadog`) makes the fleet's three distinct
+wire framings and three distinct timestamp-encoding conventions
+explicit — a deliberate design surface (no shared "generic batch sink"
+abstraction was introduced across them; each is self-contained).
+
+### 9.6 Chain vs TransportQueue — when to use which
 
 The two composition mechanisms in arx-core solve **different** problems at **different** scales. They are orthogonal, not interchangeable.
 
 | Mechanism | Scale | Serialisation | Node boundary | Use when |
 |---|---|---|---|---|
 | `pkg/processor.Chain` | Intra-pipeline: several steps in **one** `Process()` call on a single event, single goroutine, no queue | None — pure in-memory function calls, no byte-level encoding of intermediate values | Stays on one physical node | The same event must touch multiple in-pipeline stages: decode, gate, enrich, redact, etc. |
-| `TransportQueue` (Flow 004 / §5) | Inter-pipeline / inter-node: separate `LineProcessor` instances (often on different physical nodes), connected by named queues over QUIC-mesh | Required — the Event's `Payload` is encoded to bytes by `pkg/codec` (encoder half), then decoded again at the receiving side | Can cross the physical node boundary | Events need to leave one pipeline entirely and enter another, possibly on a different sentinel-узел, with its own processor stage and lifecycle. |
+| `TransportQueue` (Flow 004 / §5) | Inter-pipeline / inter-node: separate `LineProcessor` instances (often on different physical nodes), connected by named queues over QUIC-mesh | Required — the Event's `Payload` is encoded to bytes by `pkg/codec` (encoder half), then decoded again at the receiving side | Can cross the physical node boundary | Events need to leave one pipeline entirely and enter another, possibly on a different sentinel node, with its own processor stage and lifecycle. |
 
 `Chain` does not "send an event to a different pipeline" — that is `TransportQueue`. `TransportQueue` does not "do a quick in-memory transformation" — that is `Chain`. They compose naturally: a `Chain` on each side of a `TransportQueue` link, and the queue's bytes cross the link in encoded form (`pkg/codec` does that encoding — see §9.2).
 

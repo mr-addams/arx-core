@@ -24,6 +24,7 @@ package mqtt
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"sync"
 	"time"
@@ -153,18 +154,28 @@ func NewBroker(ctx context.Context, out chan<- *plugin.Event, cfg *parsedConfig,
 //     would defeat Decision 7. The cap on LWT-driven hangup is the
 //     fact that DisconnectClient is called for every previously-
 //     accepted client, not unbounded time per packet.
-//  4. Wait for the serveErr goroutine to unwind (server.Serve returns
-//     once server.Close finishes). Serve then returns ctx.Err().
+//  4. Return ctx.Err(). b.Close() (step 3) is itself synchronous — once
+//     it returns, no more events can be produced by this broker, so
+//     there is nothing further to wait for. (An earlier version of
+//     this function waited on the serveErr channel a second time here,
+//     expecting a second signal from server.Serve() when the server
+//     "finished" — server.Serve() sends to that channel exactly ONCE,
+//     at construction time, so that second wait blocked forever. Fixed
+//     alongside the Phase 1 misunderstanding below.)
 //
 // The drain timeout is BOUNDED — see the rationale in hooks.go
 // (defaultDrainTimeout). We deliberately do not retry the drain loop;
 // the bounded wait is a one-shot concession to in-flight events, not
 // a queue with backpressure-resume semantics.
 //
-// TLS support (cfg.tlsCert / cfg.tlsKey) is a Phase 5.12 follow-up; for
-// now Serve refuses to start when TLS is configured and surfaces a clear
-// error rather than silently downgrading to plain TCP. This keeps the
-// security posture honest during incremental delivery.
+// TLS (cfg.tlsCert / cfg.tlsKey, Decision 12): when set, buildTLSConfig
+// constructs a *tls.Config carrying the server's cert+key and installs it
+// on listeners.Config.TLSConfig. mochi-mqtt's own listeners/tcp.go picks
+// tls.Listen over net.Listen internally based on whether TLSConfig is nil
+// — the same listeners.NewTCP constructor handles both cases, there is no
+// separate TLS listener type to wire in. The broker only proves ITS OWN
+// identity to connecting clients; it does not require a client
+// certificate (no mTLS-in, no CA parameter here — see buildTLSConfig).
 func (b *Broker) Serve(ctx context.Context, listenAddr string, tlsCert, tlsKey string) error {
 	if b == nil || b.server == nil {
 		// Defensive: stub-mode Broker{} has no server. This should not
@@ -174,47 +185,57 @@ func (b *Broker) Serve(ctx context.Context, listenAddr string, tlsCert, tlsKey s
 		// in the log rather than a nil-pointer panic.
 		return errBrokerDisabled
 	}
-	if tlsCert != "" || tlsKey != "" {
-		// Phase 5.12 deliverable — kept honest here so an operator
-		// who sets tls_cert in YAML today sees a clear error instead
-		// of a silently-plain-TCP listener.
-		return fmt.Errorf("mqtt: TLS listener support is not yet implemented in this build (Phase 5.12)")
-	}
 
 	cfg := listeners.Config{
 		Type:    "tcp",
 		ID:      "arx-core-broker-tcp",
 		Address: listenAddr,
 	}
+	if tlsCert != "" || tlsKey != "" {
+		tlsConfig, err := buildTLSConfig(tlsCert, tlsKey)
+		if err != nil {
+			return fmt.Errorf("mqtt: tls config: %w", err)
+		}
+		cfg.TLSConfig = tlsConfig
+	}
 	if err := b.server.AddListener(listeners.NewTCP(cfg)); err != nil {
 		return fmt.Errorf("mqtt: failed to add TCP listener on %s: %w", listenAddr, err)
 	}
 
-	// server.Serve (server.go:335) starts the internal event loop in
-	// a goroutine and blocks on each listener's accept loop. We run
-	// it in our own goroutine so we can return as soon as ctx is
-	// cancelled and trigger Close in this method. Without this
-	// indirection Serve would block until the listener's Accept()
-	// returns (which only happens on Close, but we want shutdown to
-	// be observed here, not buried inside the library).
+	// server.Serve (server.go:334) is a NON-BLOCKING setup call, not a
+	// long-running accept loop: it calls Listeners.ServeAll, which spawns
+	// EACH listener's own Serve (listeners/tcp.go:72) in its own goroutine
+	// and returns immediately (listeners/listeners.go:96) — confirmed by
+	// reading mochi-mqtt v2.7.9's source directly, not assumed. server.Serve()
+	// itself then returns nil right after (server.go:335-368), while the
+	// real accept loop keeps running forever in that spawned goroutine,
+	// decoupled from server.Serve()'s return. We run server.Serve() in our
+	// own goroutine purely to make its result observable via a channel; a
+	// NIL result must NOT be treated as "the broker stopped" (an earlier
+	// version of this code did exactly that, causing Broker.Serve — and
+	// hence BrokerSource.Run and the whole pipeline — to return within
+	// microseconds of starting, while the listener kept accepting
+	// connections in the background: a later publish would then panic
+	// sending to the `out` channel Merge had already closed, believing the
+	// source was done).
 	serveErr := make(chan error, 1)
 	go func() {
 		serveErr <- b.server.Serve()
 	}()
 
-	// Phase 1: accept loop runs. We block here on either ctx.Done()
-	// (engine asked for shutdown) or an early Serve() failure.
+	// Phase 1: wait for either the real shutdown signal (ctx.Done()) or a
+	// genuine startup failure from Serve() itself (non-nil error — e.g. a
+	// listener could not bind). A nil serveErr means setup succeeded and
+	// listeners are now running in the background; that is NOT a signal to
+	// return, so we fall through to keep waiting on ctx.Done().
 	select {
 	case <-ctx.Done():
 		// Fall through to the drain phase below.
 	case err := <-serveErr:
-		// Serve returned before ctx was cancelled — broker failed
-		// during startup or the accept loop died. Surface the error
-		// so the Source can decide whether to retry or abort.
 		if err != nil {
 			return fmt.Errorf("mqtt: broker Serve returned: %w", err)
 		}
-		return nil
+		<-ctx.Done()
 	}
 
 	// Phase 2: TD-13 graceful drain. Bounded wait that gives in-flight
@@ -243,13 +264,32 @@ func (b *Broker) Serve(ctx context.Context, listenAddr string, tlsCert, tlsKey s
 	// more events can be produced by this broker.
 	_ = b.Close()
 
-	// Phase 4: wait for the serveErr goroutine to unwind. server.Serve
-	// returns once the internal event loop is drained, which happens
-	// after server.Close completes. serveErr is buffered (cap 1) so
-	// the goroutine is not blocked on send even if we have already
-	// returned.
-	<-serveErr
+	// Phase 4 removed (was: `<-serveErr` a second time): server.Serve()
+	// sends to serveErr exactly ONCE, at Phase 1 — it is a one-shot setup
+	// call, not a goroutine that reports again when the server later
+	// stops (see the corrected comment above Phase 1). Waiting on
+	// serveErr a second time here blocked forever, since nothing ever
+	// sends to it again — this was the same misunderstanding that caused
+	// the Phase 1 bug fixed above, just manifesting as a hang instead of
+	// a premature return. b.Close() (just above) is itself synchronous
+	// and IS the real completion signal: once it returns, no more events
+	// can be produced by this broker.
 	return ctx.Err()
+}
+
+// buildTLSConfig constructs a *tls.Config from a server certificate/key
+// pair for the broker's listener. Unlike pkg/sink/loki and pkg/sink/mqtt's
+// buildTLSConfig (Task 9.3 / 9.9), there is no caCert parameter here: the
+// broker only needs to prove ITS OWN identity to connecting clients
+// (server cert+key) — it does not require client certificates (no mTLS-in
+// requirement). Adding a CA/mTLS-in requirement is explicitly out of scope
+// (Decision 12).
+func buildTLSConfig(tlsCert, tlsKey string) (*tls.Config, error) {
+	cert, err := tls.LoadX509KeyPair(tlsCert, tlsKey)
+	if err != nil {
+		return nil, fmt.Errorf("load server cert/key: %w", err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{cert}}, nil
 }
 
 // Close stops the embedded broker, releases the listener, and is idempotent.

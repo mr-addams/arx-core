@@ -1,7 +1,6 @@
 // ====== Module: HTTP Push Server ======
 // Implements HTTP webhook server for receiving log events via push mode.
 // Handles TLS, authentication, middleware chain, and request routing.
-
 package http
 
 import (

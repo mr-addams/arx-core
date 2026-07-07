@@ -1,34 +1,34 @@
 // ========================== Module pkg/source/registry ==================================
-//   Central registry for named source factories.
-//   Each source implementation registers itself via init() so the pipeline can
-//   instantiate sources by name from YAML config without a hard-coded factory list.
 //
-//   WHAT IS HERE:
-//     InputConfig      — runtime config passed to Factory (independent type, not from internal/)
-//     LineParser       — Parse(line) interface satisfied by *parser.CombinedParser, etc.
-//     BuildOptions     — dependency injection for sources that need external state
-//     Factory          — constructor signature: (InputConfig, BuildOptions) → Source
-//     Register         — called from init() of each source file
-//     Build            — instantiate by name
-//     Names            — sorted list of registered names
+//	Central registry for named source factories.
+//	Each source implementation registers itself via init() so the pipeline can
+//	instantiate sources by name from YAML config without a hard-coded factory list.
 //
-//   WHAT IS NOT HERE:
-//     Source implementations (file.go, stdin.go, ...) — each self-registers via init()
-//     main.go bridging — if needed, main.go converts config.InputConfig → InputConfig
+//	WHAT IS HERE:
+//	  InputConfig      — runtime config passed to Factory (independent type, not from internal/)
+//	  LineParser       — Parse(line) interface satisfied by *parser.CombinedParser, etc.
+//	  BuildOptions     — dependency injection for sources that need external state
+//	  Factory          — constructor signature: (InputConfig, BuildOptions) → Source
+//	  Register         — called from init() of each source file
+//	  Build            — instantiate by name
+//	  Names            — sorted list of registered names
 //
-//   DEPENDENCY RULE:
-//     This package imports only pkg/plugin, pkg/pluginregistry and stdlib.
-//     No import from internal/ — external developers must be able to use this package.
+//	WHAT IS NOT HERE:
+//	  Source implementations (file.go, stdin.go, ...) — each self-registers via init()
+//	  main.go bridging — if needed, main.go converts config.InputConfig → InputConfig
 //
-//   GENERIC CORE (Flow 070 / Task 1.1.2):
-//     Store + mutex + Register/Get/Names/Manifest* are delegated to a singleton
-//     *pluginregistry.Registry[Factory, plugin.Manifest]. The thin Build() wrapper
-//     stays here because its signature is source-specific (no ctx, no DI, no
-//     fallback) — this is the "variadic logic stays in wrappers" rule from
-//     Decision 2. The public API is preserved byte-for-byte: every package-level
-//     function still has the same signature, so plugin init() call-sites
-//     (file.go, stdin.go, http.go, syslog.go, exec/, sentinel/) compile unchanged.
-
+//	DEPENDENCY RULE:
+//	  This package imports only pkg/plugin, pkg/pluginregistry and stdlib.
+//	  No import from internal/ — external developers must be able to use this package.
+//
+//	GENERIC CORE (Flow 070 / Task 1.1.2):
+//	  Store + mutex + Register/Get/Names/Manifest* are delegated to a singleton
+//	  *pluginregistry.Registry[Factory, plugin.Manifest]. The thin Build() wrapper
+//	  stays here because its signature is source-specific (no ctx, no DI, no
+//	  fallback) — this is the "variadic logic stays in wrappers" rule from
+//	  Decision 2. The public API is preserved byte-for-byte: every package-level
+//	  function still has the same signature, so plugin init() call-sites
+//	  (file.go, stdin.go, http.go, syslog.go, exec/, sentinel/) compile unchanged.
 package source
 
 import (
@@ -103,10 +103,21 @@ type LineParser interface {
 // RetryInterval specifies the delay between retry attempts (used by file watchers, etc.).
 // LogFn is an optional logging function; sources use it for operational logs.
 // If LogFn is nil, sources should not log.
+//
+// Extra carries source-type-specific dependencies that do not belong in this
+// generic struct (this package imports only pkg/plugin, pkg/pluginregistry
+// and stdlib — see the DEPENDENCY RULE above, so it cannot hold a concrete
+// type owned by, e.g., pkg/source/mqtt). A source's factory type-asserts
+// Extra to whatever shape it defines and documents (see
+// pkg/source/mqtt/hooks.go's BrokerHooks for the mqtt broker's use of this
+// field: injecting a custom Authenticator/ACLChecker). nil is always a
+// valid value — every source's factory must fall back to its neutral
+// default when Extra is nil or not the expected type.
 type BuildOptions struct {
 	Parser        LineParser
 	RetryInterval time.Duration
 	LogFn         func(tag, msg, level string) // nil is allowed
+	Extra         any
 }
 
 // Factory — constructor function for a named source.

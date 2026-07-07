@@ -1,8 +1,8 @@
 // ========================== pkg/plugin — role constants ===================================
-//   Role identifies a plugin's position and responsibility in the pipeline.
-//   Used by the manifest system to validate topology (e.g. no two Sources of the same name)
-//   and to route lifecycle events (e.g. only Sources receive start/stop).
-
+//
+//	Role identifies a plugin's position and responsibility in the pipeline.
+//	Used by the manifest system to validate topology (e.g. no two Sources of the same name)
+//	and to route lifecycle events (e.g. only Sources receive start/stop).
 package plugin
 
 // Role identifies a plugin's position and responsibility in the pipeline.

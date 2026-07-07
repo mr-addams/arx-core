@@ -1,61 +1,61 @@
 // ========================== pkg/rule/compiler — type checker / compiler =====================
-//   The compiler (Task C1) is the bridge between the parser (Group B) and the evaluator
-//   (Task C2). It walks an AST and, with the help of a Scheme, produces a typed Plan —
-//   an immutable tree of pre-validated, pre-resolved op nodes. The evaluator then walks
-//   the Plan against a FieldResolver and a plugin.Event, doing zero allocations on the
-//   hot path (DECISION D4).
 //
-//   LOCATION — note for reviewers:
-//     This file lives in the subpackage `pkg/rule/compiler` rather than directly in
-//     `pkg/rule` because Go forbids an import cycle: `pkg/rule/parser` already imports
-//     `pkg/rule` (for rule.Value), and the compiler needs `parser.Node`. Placing the
-//     compiler in a subpackage breaks the cycle naturally — the subpackage imports
-//     both `pkg/rule` and `pkg/rule/parser`. A future cleanup that decouples parser
-//     from rule can hoist this file back into pkg/rule; the public API of Compile /
-//     NewCompiler / Plan is package-agnostic at the call-site level.
+//	The compiler (Task C1) is the bridge between the parser (Group B) and the evaluator
+//	(Task C2). It walks an AST and, with the help of a Scheme, produces a typed Plan —
+//	an immutable tree of pre-validated, pre-resolved op nodes. The evaluator then walks
+//	the Plan against a FieldResolver and a plugin.Event, doing zero allocations on the
+//	hot path (DECISION D4).
 //
-//   WHAT IS HERE:
-//     - Plan — the public, immutable output. Carries the root op and the Scheme
-//       revision it was compiled against (D13 stale-detection).
-//     - op — the closed internal interface for plan nodes. Each op type is an
-//       unexported struct with package-visible fields. The evaluator type-switches
-//       on the concrete type, not on the interface (cheaper on the hot path).
-//     - opKind — small uint8 tag for fast type-switching by the evaluator. Stable
-//       across versions — the enum order is the contract.
-//     - Compile / NewCompiler / (*Compiler).Compile — the public entry points.
-//     - CompileError — typed error carrying Line, Col, Code, and Message. The Code
-//       is the machine-readable category (e.g. "unknown_field", "type_mismatch");
-//       the Message is the human-readable diagnostic. Code is closed; tooling that
-//       dispatches on it can rely on the set not drifting silently.
-//     - FieldInfo lookup helper — pre-walks the Scheme to build a map[FullName]→id
-//       so per-reference Has() lookups are O(1).
+//	LOCATION — note for reviewers:
+//	  This file lives in the subpackage `pkg/rule/compiler` rather than directly in
+//	  `pkg/rule` because Go forbids an import cycle: `pkg/rule/parser` already imports
+//	  `pkg/rule` (for rule.Value), and the compiler needs `parser.Node`. Placing the
+//	  compiler in a subpackage breaks the cycle naturally — the subpackage imports
+//	  both `pkg/rule` and `pkg/rule/parser`. A future cleanup that decouples parser
+//	  from rule can hoist this file back into pkg/rule; the public API of Compile /
+//	  NewCompiler / Plan is package-agnostic at the call-site level.
 //
-//   WHAT IS NOT HERE:
-//     - Evaluation — the engine has a separate evaluator (C2, to be added in this
-//       package). The compiler produces the typed plan; the evaluator executes it.
-//     - Implicit type coercion (DECISION D14 / D15): v1 is strict-typed. The only
-//       special case is IP `eq` CIDR / IP `in` [CIDR...] on the right operand.
-//     - Function implementations (DECISION D16): the v0.3.0 function table is
-//       a closed, package-internal registry (functions.go); compile-time signature
-//       checking rejects unknown names, wrong arity, and per-argument Kind
-//       mismatches before eval is reached.
-//     - Parser / lexer (Group B). The compiler consumes parser.Node values only.
-//     - Map-key validation (DECISION D11). Map keys are eval-time resolved.
+//	WHAT IS HERE:
+//	  - Plan — the public, immutable output. Carries the root op and the Scheme
+//	    revision it was compiled against (D13 stale-detection).
+//	  - op — the closed internal interface for plan nodes. Each op type is an
+//	    unexported struct with package-visible fields. The evaluator type-switches
+//	    on the concrete type, not on the interface (cheaper on the hot path).
+//	  - opKind — small uint8 tag for fast type-switching by the evaluator. Stable
+//	    across versions — the enum order is the contract.
+//	  - Compile / NewCompiler / (*Compiler).Compile — the public entry points.
+//	  - CompileError — typed error carrying Line, Col, Code, and Message. The Code
+//	    is the machine-readable category (e.g. "unknown_field", "type_mismatch");
+//	    the Message is the human-readable diagnostic. Code is closed; tooling that
+//	    dispatches on it can rely on the set not drifting silently.
+//	  - FieldInfo lookup helper — pre-walks the Scheme to build a map[FullName]→id
+//	    so per-reference Has() lookups are O(1).
 //
-//   DEPENDENCY RULE:
-//     stdlib only (D2): fmt, regexp, net. Plus sibling pkg/rule (Value / Kind /
-//     FieldType / Scheme) and sibling pkg/rule/parser (AST). pkg/rule/lexer is
-//     intentionally NOT imported — token positions come from parser.Node.Pos() only.
+//	WHAT IS NOT HERE:
+//	  - Evaluation — the engine has a separate evaluator (C2, to be added in this
+//	    package). The compiler produces the typed plan; the evaluator executes it.
+//	  - Implicit type coercion (DECISION D14 / D15): v1 is strict-typed. The only
+//	    special case is IP `eq` CIDR / IP `in` [CIDR...] on the right operand.
+//	  - Function implementations (DECISION D16): the v0.3.0 function table is
+//	    a closed, package-internal registry (functions.go); compile-time signature
+//	    checking rejects unknown names, wrong arity, and per-argument Kind
+//	    mismatches before eval is reached.
+//	  - Parser / lexer (Group B). The compiler consumes parser.Node values only.
+//	  - Map-key validation (DECISION D11). Map keys are eval-time resolved.
 //
-//   CONCURRENCY:
-//     - A *Compiler is immutable once constructed: the Scheme is captured, no
-//       further state is added per Compile call. Safe for concurrent Compile calls
-//       from multiple goroutines (verified by TestCompiler_Concurrent).
-//     - A *Plan is immutable and safe for concurrent Eval. The Plan carries the
-//       Scheme revision it was compiled against; if the source Catalog is mutated,
-//       the evaluator can detect staleness by comparing Plan.Rev against
-//       Scheme.Revision().
-
+//	DEPENDENCY RULE:
+//	  stdlib only (D2): fmt, regexp, net. Plus sibling pkg/rule (Value / Kind /
+//	  FieldType / Scheme) and sibling pkg/rule/parser (AST). pkg/rule/lexer is
+//	  intentionally NOT imported — token positions come from parser.Node.Pos() only.
+//
+//	CONCURRENCY:
+//	  - A *Compiler is immutable once constructed: the Scheme is captured, no
+//	    further state is added per Compile call. Safe for concurrent Compile calls
+//	    from multiple goroutines (verified by TestCompiler_Concurrent).
+//	  - A *Plan is immutable and safe for concurrent Eval. The Plan carries the
+//	    Scheme revision it was compiled against; if the source Catalog is mutated,
+//	    the evaluator can detect staleness by comparing Plan.Rev against
+//	    Scheme.Revision().
 package compiler
 
 import (

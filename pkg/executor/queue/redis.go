@@ -1,22 +1,23 @@
 // ========================== Module: queue/redis =================================
-//   Redis-backed queue for k8s, cloud, and multi-replica deployments.
-//   Events survive process restarts and are shared across replicas.
 //
-//   WHAT IS HERE:
-//     RedisQueue — implements Queue via Redis list (LPUSH/BRPOP)
-//     NewRedisQueue — create client from URL, validate connection
+//	Redis-backed queue for k8s, cloud, and multi-replica deployments.
+//	Events survive process restarts and are shared across replicas.
 //
-//   KEY SCHEMA: caller-provided string (product owns the namespace; core has no default).
-//   SERIALIZATION: opaque []byte — caller (Formatter on the sink side, executor
-//     on the consumer side) owns the wire schema.
+//	WHAT IS HERE:
+//	  RedisQueue — implements Queue via Redis list (LPUSH/BRPOP)
+//	  NewRedisQueue — create client from URL, validate connection
 //
-//   CONCURRENCY:
-//     Push and Pop are safe for concurrent use (redis client is goroutine-safe).
-//     Close is idempotent via sync.Once. q.done signals shutdown to Pop loop.
+//	KEY SCHEMA: caller-provided string (product owns the namespace; core has no default).
+//	SERIALIZATION: opaque []byte — caller (Formatter on the sink side, executor
+//	  on the consumer side) owns the wire schema.
 //
-//   Phase 2.2: payload is opaque []byte. See queue.go for rationale.
+//	CONCURRENCY:
+//	  Push and Pop are safe for concurrent use (redis client is goroutine-safe).
+//	  Close is idempotent via sync.Once. q.done signals shutdown to Pop loop.
+//
+//	Phase 2.2: payload is opaque []byte. See queue.go for rationale.
+//
 // ================================================================================
-
 package queue
 
 import (

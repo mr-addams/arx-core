@@ -1,24 +1,24 @@
 // ========================== pkg/source/sentinel — Manifest ================================
-//   Plugin metadata for the sentinel input source.
-//   Declares plugin identity and data contract for the pipeline framework.
-
+//
+//	Plugin metadata for the sentinel input source.
+//	Declares plugin identity and data contract for the pipeline framework.
 package sentinel
 
 import "github.com/mr-addams/arx-core/pkg/plugin"
 
-// Manifest возвращает plugin metadata для pipeline framework.
+// Manifest returns the plugin metadata for the pipeline framework.
 //
-// Контракт данных:
+// Data contract:
 //
-//	InputType  = TypeNone     — source не принимает внешних данных (читает из NCS singleton)
-//	OutputType = TypeStructured — выдаёт *LogEntry, готовый для parser → processor chain → scoring
+//	InputType  = TypeNone     — source accepts no external data (reads from the NCS singleton)
+//	OutputType = TypeStructured — emits *LogEntry, ready for parser → processor chain → scoring
 //
-// Manifest не варьируется по mode (metadata регистрируется один раз при init(),
-// до того как известен cfg.Mode конкретного instance) — оба режима (modeThreat,
-// modeRaw, см. source.go) используют одну и ту же декларацию.
+// Manifest does not vary by mode (metadata is registered once at init(),
+// before a particular instance's cfg.Mode is known) — both modes (modeThreat,
+// modeRaw, see source.go) use the same declaration.
 //
-// Теги отражают use case: "sentinel" (подсистема), "ncs" (Named Channel Switch),
-// "pipeline-bridge" (связь двух pipeline'ов), "internal-bus" (внутри-процессная шина).
+// Tags reflect the use case: "sentinel" (subsystem), "ncs" (Named Channel Switch),
+// "pipeline-bridge" (link between two pipelines), "internal-bus" (in-process bus).
 func (s *SentinelSource) Manifest() plugin.Manifest {
 	return plugin.Manifest{
 		PluginID:      "sentinel",

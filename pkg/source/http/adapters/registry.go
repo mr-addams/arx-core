@@ -1,26 +1,26 @@
 // ========================== Module adapters/registry ===================================
-//   Open registry for HTTP protocol adapters.
-//   Each adapter implementation registers itself via init() so the HTTP source
-//   can instantiate adapters by name from YAML config without a hard-coded
-//   factory list — mirrors the pattern of pkg/source/registry.go (Flow 070).
 //
-//   WHAT IS HERE:
-//     AdapterConfig — minimal runtime context passed to factories.
-//                     Decouples this package from pkg/source/http (no import cycle).
-//     Factory       — constructor signature: (AdapterConfig) → (Adapter, error)
-//     Register      — called from init() in each adapter file
-//     Build         — instantiate by name
-//     Names         — sorted listing (used by parseProtocol validation)
-//     Has           — boolean lookup (cheaper than Build for validation)
+//	Open registry for HTTP protocol adapters.
+//	Each adapter implementation registers itself via init() so the HTTP source
+//	can instantiate adapters by name from YAML config without a hard-coded
+//	factory list — mirrors the pattern of pkg/source/registry.go (Flow 070).
 //
-//   WHAT IS NOT HERE:
-//     Adapter implementations (generic, vendor-specific, ...) — each self-registers
-//     Source-specific glue (buildAdapter switch) — replaced by Build() call.
+//	WHAT IS HERE:
+//	  AdapterConfig — minimal runtime context passed to factories.
+//	                  Decouples this package from pkg/source/http (no import cycle).
+//	  Factory       — constructor signature: (AdapterConfig) → (Adapter, error)
+//	  Register      — called from init() in each adapter file
+//	  Build         — instantiate by name
+//	  Names         — sorted listing (used by parseProtocol validation)
+//	  Has           — boolean lookup (cheaper than Build for validation)
 //
-//   DEPENDENCY RULE:
-//     This package imports only pkg/pluginregistry and stdlib.
-//     No import from internal/ — external developers must be able to add new adapters.
-
+//	WHAT IS NOT HERE:
+//	  Adapter implementations (generic, vendor-specific, ...) — each self-registers
+//	  Source-specific glue (buildAdapter switch) — replaced by Build() call.
+//
+//	DEPENDENCY RULE:
+//	  This package imports only pkg/pluginregistry and stdlib.
+//	  No import from internal/ — external developers must be able to add new adapters.
 package adapters
 
 import (
