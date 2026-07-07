@@ -1,28 +1,28 @@
 // ========================== Module: pkg/sink/mqtt — MQTT Sink ============================
-//   Publishes pipeline events to an external MQTT broker via the
-//   eclipse/paho.golang v0.23.0 client library. Serialization is delegated to
-//   an injected Formatter (pkg/sink/format.Formatter); the sink owns only the
-//   paho-client lifecycle (Connect / Publish / Disconnect) and the statistics
-//   counters.
 //
-//   GATE B / Flow 083: the sink calls s.formatter.Format(event) directly on
-//   the generic *plugin.Event; the injected Formatter owns any payload
-//   type-assertion. The core sink has no knowledge of the payload type.
+//	Publishes pipeline events to an external MQTT broker via the
+//	eclipse/paho.golang v0.23.0 client library. Serialization is delegated to
+//	an injected Formatter (pkg/sink/format.Formatter); the sink owns only the
+//	paho-client lifecycle (Connect / Publish / Disconnect) and the statistics
+//	counters.
 //
-//   PACKAGE-LEVEL CHOICE (Phase 6 / T6.4 brief — "decide in place"):
-//   The paho Client is constructed and Connect() is called eagerly inside
-//   NewSink. Rationale:
-//     - paho.ClientConfig.Conn must be a live net.Conn at construction time;
-//       constructing a client without a working Conn and reconnecting later
-//       would require duplicating the dial logic in two places.
-//     - Eager connect surfaces broker-side configuration errors at sink
-//       startup, before the pipeline has begun producing events. A
-//       "configured but not yet connected" sink would defer the first
-//       failure to the first Write, where it is harder to recover.
-//   The cost is that NewSink may block briefly on TCP + MQTT-CONNECT; this
-//   is acceptable for a sink (lifespan = entire pipeline runtime) and
-//   matches the eager pattern used by pkg/sink/file.NewFileSink.
-
+//	GATE B / Flow 083: the sink calls s.formatter.Format(event) directly on
+//	the generic *plugin.Event; the injected Formatter owns any payload
+//	type-assertion. The core sink has no knowledge of the payload type.
+//
+//	PACKAGE-LEVEL CHOICE (Phase 6 / T6.4 brief — "decide in place"):
+//	The paho Client is constructed and Connect() is called eagerly inside
+//	NewSink. Rationale:
+//	  - paho.ClientConfig.Conn must be a live net.Conn at construction time;
+//	    constructing a client without a working Conn and reconnecting later
+//	    would require duplicating the dial logic in two places.
+//	  - Eager connect surfaces broker-side configuration errors at sink
+//	    startup, before the pipeline has begun producing events. A
+//	    "configured but not yet connected" sink would defer the first
+//	    failure to the first Write, where it is harder to recover.
+//	The cost is that NewSink may block briefly on TCP + MQTT-CONNECT; this
+//	is acceptable for a sink (lifespan = entire pipeline runtime) and
+//	matches the eager pattern used by pkg/sink/file.NewFileSink.
 package mqtt
 
 import (

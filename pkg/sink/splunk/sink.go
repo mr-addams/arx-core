@@ -1,15 +1,15 @@
 // ========================== Module: pkg/sink/splunk — HTTP push sink =====================
-//   Publishes pipeline events to Splunk HEC via POST {url}/services/collector/event.
-//   Batches Write() calls behind a size/time-triggered flush — unlike the MQTT
-//   sink (one Publish per Write), Splunk's HEC JSON event endpoint is designed
-//   for batched event-streams, and batching amortises HTTP overhead. Close()
-//   performs a final flush of any buffered lines before releasing resources.
 //
-//   TLS: unlike mqtt's dialBroker (plain-TCP-only, TD-08), this sink builds a
-//   real *tls.Config from tlsCert/tlsKey/caCert when https:// is used — see
-//   config.go package comment for the rationale (net/http handles TLS
-//   automatically; client-cert/CA wiring is cheap enough to do here).
-
+//	Publishes pipeline events to Splunk HEC via POST {url}/services/collector/event.
+//	Batches Write() calls behind a size/time-triggered flush — unlike the MQTT
+//	sink (one Publish per Write), Splunk's HEC JSON event endpoint is designed
+//	for batched event-streams, and batching amortises HTTP overhead. Close()
+//	performs a final flush of any buffered lines before releasing resources.
+//
+//	TLS: unlike mqtt's dialBroker (plain-TCP-only, TD-08), this sink builds a
+//	real *tls.Config from tlsCert/tlsKey/caCert when https:// is used — see
+//	config.go package comment for the rationale (net/http handles TLS
+//	automatically; client-cert/CA wiring is cheap enough to do here).
 package splunk
 
 import (

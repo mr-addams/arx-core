@@ -1,21 +1,21 @@
 // ========================== Module: pkg/sink/datadog — HTTP push sink =====================
-//   Publishes pipeline events to Datadog Logs API v2 via POST {url}/api/v2/logs.
-//   Batches Write() calls behind a size/time-triggered flush — like Loki and
-//   Splunk, the HTTP push API is designed for batched log streams, and batching
-//   amortises HTTP overhead. Close() performs a final flush of any buffered
-//   lines before releasing resources.
 //
-//   TLS: same as Loki/Splunk — this sink builds a real *tls.Config from
-//   tlsCert/tlsKey/caCert when https:// is used. net/http handles TLS
-//   automatically; client-cert/CA wiring is cheap enough to do here.
+//	Publishes pipeline events to Datadog Logs API v2 via POST {url}/api/v2/logs.
+//	Batches Write() calls behind a size/time-triggered flush — like Loki and
+//	Splunk, the HTTP push API is designed for batched log streams, and batching
+//	amortises HTTP overhead. Close() performs a final flush of any buffered
+//	lines before releasing resources.
 //
-//   Auth: Datadog uses a custom header "DD-API-KEY" (not Authorization).
+//	TLS: same as Loki/Splunk — this sink builds a real *tls.Config from
+//	tlsCert/tlsKey/caCert when https:// is used. net/http handles TLS
+//	automatically; client-cert/CA wiring is cheap enough to do here.
 //
-//   Request body: a JSON ARRAY of log objects, not an envelope and not a
-//   concatenation — this is the third distinct framing in the sink fleet
-//   (Loki's {"streams":[...]}, Splunk's concatenated objects, Datadog's
-//   unwrapped array).
-
+//	Auth: Datadog uses a custom header "DD-API-KEY" (not Authorization).
+//
+//	Request body: a JSON ARRAY of log objects, not an envelope and not a
+//	concatenation — this is the third distinct framing in the sink fleet
+//	(Loki's {"streams":[...]}, Splunk's concatenated objects, Datadog's
+//	unwrapped array).
 package datadog
 
 import (
