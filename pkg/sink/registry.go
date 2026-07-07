@@ -111,6 +111,48 @@ type SinkConfig struct {
 	LokiTLSCert       string            // path to client TLS certificate (PEM). Optional; mTLS-style wiring. TD-08.
 	LokiTLSKey        string            // path to client TLS private key (PEM). Optional. TD-08.
 	LokiCACert        string            // path to CA certificate (PEM) used to verify Loki. Optional. TD-08.
+
+	// Splunk-sink fields (Flow 010, Phase 1: SinkConfig extension).
+	// Populated by host-side YAML for type="splunk" sinks. Used only by
+	// pkg/sink/splunk; ignored by other sinks.
+	//
+	// Flow 010 / Decision 1: only the HEC JSON-mode endpoint
+	// (POST {url}/services/collector/event) is implemented. Raw mode is
+	// out of scope.
+	// Flow 010 / Decision 2: the per-event `time` field is encoded as a
+	// JSON NUMBER (fractional epoch seconds, opposite of Loki's string).
+	// Flow 010 / Decision 4: the body is a concatenation of N JSON
+	// objects — NOT a JSON array and NOT the Loki streams-envelope.
+	// Flow 010 / Decision 5: auth is the literal "Authorization: Splunk
+	// <token>" header — not Basic, not Bearer.
+	// Flow 010 / Decision 6: source/sourcetype/index/host are static
+	// per-sink scalar strings, NOT a map (contrast with LokiLabels).
+	//
+	// Flow 010 / Decision 9: defaults (batch_size, flush_interval) live
+	// inside pkg/sink/splunk, NOT in SinkConfig — same pattern as
+	// Loki/MQTT (Loki Decision 9, MQTT precedent).
+	//
+	// Gzip: HEC's /services/collector/event (JSON-mode) endpoint DOES
+	// support Content-Encoding: gzip (confirmed against Splunk community
+	// docs and real-world tooling, e.g. Vector's splunk_hec_logs sink,
+	// which compresses this exact endpoint) — wired the same way as
+	// Loki's LokiGzip.
+	//
+	// Duration fields (SplunkFlushInterval) are kept as strings here and
+	// parsed via time.ParseDuration inside pkg/sink/splunk/config.go;
+	// mirrors the primitive-only style of the MQTT/Loki fields above.
+	SplunkURL           string // base URL of the Splunk HEC endpoint, e.g. "https://splunk-host:8088". Required for type="splunk".
+	SplunkToken         string // HEC token, sent as "Authorization: Splunk <token>". Required for type="splunk".
+	SplunkSourceType    string // optional static sourcetype value applied to every event.
+	SplunkSource        string // optional static source value applied to every event.
+	SplunkIndex         string // optional static index name applied to every event.
+	SplunkHost          string // optional static host value applied to every event.
+	SplunkBatchSize     int    // max number of events per push request. No default here; pkg/sink/splunk applies its own default if zero.
+	SplunkFlushInterval string // max time between flushes (e.g. "5s"); parsed via time.ParseDuration in pkg/sink/splunk/config.go. No default here.
+	SplunkGzip          bool   // optional; if true, request body is gzipped and Content-Encoding: gzip is set. HEC's JSON-mode endpoint supports this.
+	SplunkTLSCert       string // path to client TLS certificate (PEM). Optional; mTLS-style wiring.
+	SplunkTLSKey        string // path to client TLS private key (PEM). Optional.
+	SplunkCACert        string // path to CA certificate (PEM) used to verify Splunk (HEC is commonly deployed with a self-signed cert). Optional.
 }
 
 // Factory — constructor function for a named sink.
