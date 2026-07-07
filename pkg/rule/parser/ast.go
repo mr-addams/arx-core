@@ -1,49 +1,49 @@
 // ========================== pkg/rule/parser — AST node types =============================
-//   WHAT IS HERE:
-//     - Node — the universal AST interface implemented by every concrete node type.
-//       Pos() returns the source position of the FIRST token that constitutes the node;
-//       String() returns a stable, human-readable rendering used by error messages and
-//       debug output. The format is NOT designed to round-trip back into source — a
-//       lossless round-trip is explicitly NOT a v1 requirement (see TASKS.md B3).
-//     - Literal nodes — one per closed Value Kind (see DECISION D5 / D11), except for
-//       KindMap which has no literal form in the expression language (D11). Each
-//       literal node carries a parsed rule.Value built at parse time — the parser
-//       validates the lexical shape via stdlib helpers (time.ParseDuration,
-//       net.ParseIP, ...) and wraps any decode failure as a parse error so the
-//       downstream compiler never sees a malformed Value.
-//     - Composite / reference nodes — LitArray (heterogeneous literal list used by
-//       the `in` operator), FieldRef (qualified dotted name stored as a raw string;
-//       the compiler resolves it to a field ID via Scheme), BracketAccess (Map
-//       member access), and FuncCall (function invocation).
-//     - Operator nodes — one type per logical operator, matching the closed set of
-//       operator keywords from DECISION D14. The Cmp family shares a single node
-//       shape with a CmpOp enum; every other operator has its own node type so the
-//       compiler can dispatch on the concrete type without inspecting a string.
-//     - Strict — a transparent wrapper that records the presence of the `strict`
-//       modifier keyword (D14 reserved-word set). The wrapper is syntactically
-//       transparent: it carries no semantic binding of its own; the compiler (C1)
-//       decides what `strict` means in a given operator context.
 //
-//   WHAT IS NOT HERE:
-//     - Type-checking against Scheme (D6) — that is the compiler's job (C1). The
-//       parser never inspects a Scheme and never references a Catalog.
-//     - Evaluation — there is no Eval / Match method on any node; the engine has a
-//       separate evaluator package (C2).
-//     - Source-position tracking infrastructure — each node carries its own Line /
-//       Col pair directly. A shared Pos struct would add an indirection without
-//       reducing memory footprint (the per-node Line/Col pair is 16 bytes vs the
-//       16-byte Pos wrapper).
+//	WHAT IS HERE:
+//	  - Node — the universal AST interface implemented by every concrete node type.
+//	    Pos() returns the source position of the FIRST token that constitutes the node;
+//	    String() returns a stable, human-readable rendering used by error messages and
+//	    debug output. The format is NOT designed to round-trip back into source — a
+//	    lossless round-trip is explicitly NOT a v1 requirement (see TASKS.md B3).
+//	  - Literal nodes — one per closed Value Kind (see DECISION D5 / D11), except for
+//	    KindMap which has no literal form in the expression language (D11). Each
+//	    literal node carries a parsed rule.Value built at parse time — the parser
+//	    validates the lexical shape via stdlib helpers (time.ParseDuration,
+//	    net.ParseIP, ...) and wraps any decode failure as a parse error so the
+//	    downstream compiler never sees a malformed Value.
+//	  - Composite / reference nodes — LitArray (heterogeneous literal list used by
+//	    the `in` operator), FieldRef (qualified dotted name stored as a raw string;
+//	    the compiler resolves it to a field ID via Scheme), BracketAccess (Map
+//	    member access), and FuncCall (function invocation).
+//	  - Operator nodes — one type per logical operator, matching the closed set of
+//	    operator keywords from DECISION D14. The Cmp family shares a single node
+//	    shape with a CmpOp enum; every other operator has its own node type so the
+//	    compiler can dispatch on the concrete type without inspecting a string.
+//	  - Strict — a transparent wrapper that records the presence of the `strict`
+//	    modifier keyword (D14 reserved-word set). The wrapper is syntactically
+//	    transparent: it carries no semantic binding of its own; the compiler (C1)
+//	    decides what `strict` means in a given operator context.
 //
-//   DEPENDENCY RULE:
-//     pkg/rule/parser → stdlib + sibling pkg/rule (for Value / Kind) + sibling
-//     pkg/rule/lexer (NOT imported here — Token references are carried in via
-//     pkg/rule/parser.go at parse time, never stored on nodes).
+//	WHAT IS NOT HERE:
+//	  - Type-checking against Scheme (D6) — that is the compiler's job (C1). The
+//	    parser never inspects a Scheme and never references a Catalog.
+//	  - Evaluation — there is no Eval / Match method on any node; the engine has a
+//	    separate evaluator package (C2).
+//	  - Source-position tracking infrastructure — each node carries its own Line /
+//	    Col pair directly. A shared Pos struct would add an indirection without
+//	    reducing memory footprint (the per-node Line/Col pair is 16 bytes vs the
+//	    16-byte Pos wrapper).
 //
-//   CONCURRENCY:
-//     AST nodes are plain value types built once at parse time and read-only
-//     thereafter. They are safe to share across goroutines without synchronization,
-//     matching the immutability convention of compiled plans (DECISION D4).
-
+//	DEPENDENCY RULE:
+//	  pkg/rule/parser → stdlib + sibling pkg/rule (for Value / Kind) + sibling
+//	  pkg/rule/lexer (NOT imported here — Token references are carried in via
+//	  pkg/rule/parser.go at parse time, never stored on nodes).
+//
+//	CONCURRENCY:
+//	  AST nodes are plain value types built once at parse time and read-only
+//	  thereafter. They are safe to share across goroutines without synchronization,
+//	  matching the immutability convention of compiled plans (DECISION D4).
 package parser
 
 import (

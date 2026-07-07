@@ -1,11 +1,11 @@
 // ========================== Module: pkg/sink/mqtt — Registration =========================
-//   Self-registering sink plugin entry point.
-//   Called from: main.go → plugin registration during init().
 //
-//   No build-tag: paho.golang is a lightweight client (not an embedded broker),
-//   so the sink is always compiled in (Decision 5: build-tag only for
-//   with_mqtt_broker mode in pkg/source/mqtt/broker_impl.go).
-
+//	Self-registering sink plugin entry point.
+//	Called from: main.go → plugin registration during init().
+//
+//	No build-tag: paho.golang is a lightweight client (not an embedded broker),
+//	so the sink is always compiled in (Decision 5: build-tag only for
+//	with_mqtt_broker mode in pkg/source/mqtt/broker_impl.go).
 package mqtt
 
 import (

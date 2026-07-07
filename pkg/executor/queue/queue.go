@@ -1,27 +1,28 @@
 // ========================== Module: queue =======================================
-//   Pluggable event queue interface between pipeline sinks and executors.
 //
-//   WHAT IS HERE:
-//     Queue interface — Push/Pop/Len/Close
-//     ErrQueueFull, ErrQueueClosed sentinel errors
+//	Pluggable event queue interface between pipeline sinks and executors.
 //
-//   WHAT IS NOT HERE:
-//     Implementations (memory.go, bbolt.go, redis.go)
+//	WHAT IS HERE:
+//	  Queue interface — Push/Pop/Len/Close
+//	  ErrQueueFull, ErrQueueClosed sentinel errors
 //
-//   USAGE:
-//     Executors call Pop(ctx) in their Run loop. Pipeline sinks call Push(ctx, bytes).
-//     After Close(), both Push and Pop return ErrQueueClosed.
+//	WHAT IS NOT HERE:
+//	  Implementations (memory.go, bbolt.go, redis.go)
 //
-//   Phase 2.2 (Flow 083 / RESOLVED-Q3b / RESOLVED-Q9):
-//     The queue payload is now opaque bytes (the serialized event). Core
-//     does not type-interpret the payload — each side (formatter on the
-//     sink, executor on the consumer) owns its own wire schema and JSON-
-//     decodes the bytes into its product type. JSON encoding is the
-//     canonical wire form here because it survives a process restart
-//     cleanly via the persistent backends (bbolt, redis) and round-trips
-//     through external plugin subprocesses.
+//	USAGE:
+//	  Executors call Pop(ctx) in their Run loop. Pipeline sinks call Push(ctx, bytes).
+//	  After Close(), both Push and Pop return ErrQueueClosed.
+//
+//	Phase 2.2 (Flow 083 / RESOLVED-Q3b / RESOLVED-Q9):
+//	  The queue payload is now opaque bytes (the serialized event). Core
+//	  does not type-interpret the payload — each side (formatter on the
+//	  sink, executor on the consumer) owns its own wire schema and JSON-
+//	  decodes the bytes into its product type. JSON encoding is the
+//	  canonical wire form here because it survives a process restart
+//	  cleanly via the persistent backends (bbolt, redis) and round-trips
+//	  through external plugin subprocesses.
+//
 // ================================================================================
-
 package queue
 
 import (

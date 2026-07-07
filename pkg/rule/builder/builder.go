@@ -1,22 +1,22 @@
 // ========================== pkg/rule/builder — fluent RuleSet builder ===========================
-//   Builder (Task E2) provides a chainable, ergonomic way to assemble a RuleSet from
-//   a field schema. It hides the Catalog / Scheme / Compiler pipeline from callers,
-//   while still producing the same immutable, compiled RuleSet that ruleset.New does.
 //
-//   WHAT IS HERE:
-//     - Builder — the fluent type: New / Field / Profiles / Ruleset / CompileRules / Err.
-//     - fieldDecl — lightweight registration request captured during chaining.
+//	Builder (Task E2) provides a chainable, ergonomic way to assemble a RuleSet from
+//	a field schema. It hides the Catalog / Scheme / Compiler pipeline from callers,
+//	while still producing the same immutable, compiled RuleSet that ruleset.New does.
 //
-//   WHAT IS NOT HERE:
-//     - Lifeycle management after the RuleSet is built — owned by ruleset.RuleSet.
-//     - Evaluation / resolvers — owned by plugins and pkg/rule.
-//     - FieldType definitions — owned by pkg/rule (alias to pkg/plugin).
+//	WHAT IS HERE:
+//	  - Builder — the fluent type: New / Field / Profiles / Ruleset / CompileRules / Err.
+//	  - fieldDecl — lightweight registration request captured during chaining.
 //
-//   DEPENDENCY RULE:
-//     pkg/rule/builder depends only on sibling packages: pkg/rule (Catalog,
-//     FieldType, Scheme), pkg/rule/compiler (Compiler), and pkg/rule/ruleset
-//     (RuleSet). No non-stdlib dependencies.
-
+//	WHAT IS NOT HERE:
+//	  - Lifeycle management after the RuleSet is built — owned by ruleset.RuleSet.
+//	  - Evaluation / resolvers — owned by plugins and pkg/rule.
+//	  - FieldType definitions — owned by pkg/rule (alias to pkg/plugin).
+//
+//	DEPENDENCY RULE:
+//	  pkg/rule/builder depends only on sibling packages: pkg/rule (Catalog,
+//	  FieldType, Scheme), pkg/rule/compiler (Compiler), and pkg/rule/ruleset
+//	  (RuleSet). No non-stdlib dependencies.
 package builder
 
 import (

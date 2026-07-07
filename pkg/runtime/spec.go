@@ -1,23 +1,23 @@
 // ========================== pkg/runtime — generic Stream/Pipeline spec =====================
-//   StreamSpec и PipelineSpec — это ЧИСТЫЕ DTO контракта ядра.
 //
-//   БОУНДАРИ-ИНВАРИАНТ:
-//     Эти структуры описывают уже СОБРАННЫЙ (ready-to-run) пайплайн. Они НЕ содержат:
-//       - ссылок на config / YAML / env / secrets;
-//       - имён detector'ов, уровней эскалации, пороговых значений;
-//       - блок-листов, трекеров, проверок цепочек прокси.
+//	StreamSpec and PipelineSpec are PURE core-contract DTOs.
 //
-//   Product собирает их через builder.go (Phase 2): читает YAML, инстанцирует Source'ы,
-//   Detector'ы, Sink'и, потом передаёт ГОТОВЫЙ []StreamSpec в runtime.Run.
+//	BOUNDARY INVARIANT:
+//	  These structures describe an already ASSEMBLED (ready-to-run) pipeline. They do NOT contain:
+//	    - references to config / YAML / env / secrets;
+//	    - detector names, escalation levels, threshold values;
+//	    - blocklists, trackers, proxy-chain checks.
 //
-//   ЧТО ЗДЕСЬ:
-//     - StreamSpec   — параметры одного стрима (буфер, shutdown, список пайплайнов).
-//     - PipelineSpec — один пайплайн внутри стрима (имя, индекс, источники, приёмники).
+//	Product assembles them via builder.go (Phase 2): reads YAML, instantiates Sources,
+//	Detectors, Sinks, then passes the READY []StreamSpec into runtime.Run.
 //
-//   ЧЕГО ЗДЕСЬ НЕТ:
-//     - Ссылок на internal/sys/config — это config-домен Product'а.
-//     - Detector'ов — Product-built, передаются через замыкание в factory.Build.
-
+//	WHAT IS HERE:
+//	  - StreamSpec   — parameters of one stream (buffer, shutdown, list of pipelines).
+//	  - PipelineSpec — one pipeline inside a stream (name, index, sources, sinks).
+//
+//	WHAT IS NOT HERE:
+//	  - References to internal/sys/config — that's Product's config domain.
+//	  - Detectors — Product-built, passed through a closure into factory.Build.
 package runtime
 
 import (
@@ -26,26 +26,26 @@ import (
 	"github.com/mr-addams/arx-core/pkg/plugin"
 )
 
-// ++++++++++++++++++++++++++ PipelineSpec — один пайплайн внутри стрима ++++++++++++++++++
+// ++++++++++++++++++++++++++ PipelineSpec — one pipeline inside a stream ++++++++++++++++++
 
-// PipelineSpec — параметры контракта для одного pipeline внутри стрима.
+// PipelineSpec — contract parameters for one pipeline inside a stream.
 //
-// Sources — массив уже СОБРАННЫХ plugin.Source (Product собрал их через
-// builder.go, runtime их не строит). Массив допускает несколько источников —
-// merge-логика для n источников в Phase 2.
+// Sources — array of already ASSEMBLED plugin.Source (Product assembled them via
+// builder.go, runtime does not build them). The array allows multiple sources —
+// merge logic for n sources in Phase 2.
 //
-// Sinks — массив уже СОБРАННЫХ plugin.Sink. Каждый ThreatEvent пишется во ВСЕ sinks
-// (fan-out), порядок не важен.
+// Sinks — array of already ASSEMBLED plugin.Sink. Every ThreatEvent is written to ALL sinks
+// (fan-out), order doesn't matter.
 //
-// Detector'ы НЕ входят в PipelineSpec — Product передаёт их через замыкание,
-// которое попадёт в LineProcessorFactory.Build. Это намеренное разделение:
-//   - PipelineSpec — статический контракт (что запускаем);
-//   - factory.Build — динамика (как именно обрабатываем, включая детекторы).
+// Detectors are NOT part of PipelineSpec — Product passes them through a closure
+// that ends up in LineProcessorFactory.Build. This is an intentional separation:
+//   - PipelineSpec — static contract (what we run);
+//   - factory.Build — dynamics (exactly how we process, including detectors).
 //
-// Name используется в логах и метриках (axis pipeline_name).
-// Idx — позиция pipeline в StreamSpec.Pipelines (0..len-1), пробрасывается
+// Name is used in logs and metrics (pipeline_name axis).
+// Idx — position of the pipeline in StreamSpec.Pipelines (0..len-1), propagated
 //
-//	в EventContext.PipelineIdx. Дублируем для удобства итерации без zip.
+//	into EventContext.PipelineIdx. Duplicated for convenient iteration without a zip.
 type PipelineSpec struct {
 	Name    string
 	Idx     int
@@ -53,28 +53,28 @@ type PipelineSpec struct {
 	Sinks   []plugin.Sink
 }
 
-// ++++++++++++++++++++++++++ StreamSpec — параметры одного стрима ++++++++++++++++++++++++
+// ++++++++++++++++++++++++++ StreamSpec — parameters of one stream ++++++++++++++++++++++++
 
-// StreamSpec — параметры контракта ядра для одного стрима.
+// StreamSpec — core-contract parameters for one stream.
 //
-// Name — стабильный идентификатор стрима, используется в логах и метриках.
-// TrackerGroup — имя группы tracker'а для tracker-pool'а (Phase 2: scoring pool).
+// Name — stable stream identifier, used in logs and metrics.
+// TrackerGroup — tracker group name for the tracker pool (Phase 2: scoring pool).
 //
-//	Передаётся Product'ом, runtime не интерпретирует.
+//	Supplied by Product, runtime does not interpret it.
 //
-// BufferSize — размер каналов между ступенями пайплайна (chan *LogEntry).
+// BufferSize — size of the channels between pipeline stages (chan *LogEntry).
 //
-//	           Маленькие значения → back-pressure; большие → память. См. architect-081-impl.
-//	ShutdownTimeout — максимальное время graceful shutdown всех горутин стрима.
-//	StatsInterval  — период (time.Duration) для periodic stats log + gauge update;
-//	                 0 → дефолт 30s внутри engine.Run. Добавлено в Phase 2
-//	                 (engine.go нужен интервал для stats-горутины — это часть
-//	                 generic runtime-контракта, не security-домен Product'а).
-//	Pipelines — список пайплайнов, которые стартуют параллельно как часть стрима.
+//	           Small values → back-pressure; large values → memory. See architect-081-impl.
+//	ShutdownTimeout — max time for graceful shutdown of all stream goroutines.
+//	StatsInterval  — period (time.Duration) for the periodic stats log + gauge update;
+//	                 0 → defaults to 30s inside engine.Run. Added in Phase 2
+//	                 (engine.go needs an interval for the stats goroutine — this is part
+//	                 of the generic runtime contract, not Product's security domain).
+//	Pipelines — list of pipelines that start in parallel as part of the stream.
 //
-//	Все эти поля — runtime-примитивы (по аналогии с http.Server{Addr, ReadTimeout}),
-//	а не продуктовый конфиг. Product читает YAML и СТРОИТ StreamSpec из примитивов
-//	(см. DECISIONS.md).
+//	All of these fields are runtime primitives (by analogy with http.Server{Addr, ReadTimeout}),
+//	not product config. Product reads YAML and BUILDS StreamSpec from primitives
+//	(see DECISIONS.md).
 type StreamSpec struct {
 	Name            string
 	TrackerGroup    string

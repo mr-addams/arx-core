@@ -1,32 +1,32 @@
 // ========================== Module pkg/sink/registry ==================================
-//   Central registry for named sink factories.
-//   Each sink implementation registers itself via init() so the pipeline can
-//   instantiate sinks by name from YAML config without a hard-coded factory list.
 //
-//   WHAT IS HERE:
-//     SinkConfig      — runtime config passed to Factory (independent type, not from internal/)
-//     Factory         — constructor signature: (ctx, SinkConfig) → Sink
-//     Register        — called from init() of each sink file
-//     Build           — instantiate by cfg.Type, propagating ctx
-//     Names           — sorted list of registered names
+//	Central registry for named sink factories.
+//	Each sink implementation registers itself via init() so the pipeline can
+//	instantiate sinks by name from YAML config without a hard-coded factory list.
 //
-//   WHAT IS NOT HERE:
-//     Sink implementations (file.go, stdout.go, ...) — each self-registers via init()
-//     main.go bridging — main.go converts config.SinkConfig → SinkConfig
+//	WHAT IS HERE:
+//	  SinkConfig      — runtime config passed to Factory (independent type, not from internal/)
+//	  Factory         — constructor signature: (ctx, SinkConfig) → Sink
+//	  Register        — called from init() of each sink file
+//	  Build           — instantiate by cfg.Type, propagating ctx
+//	  Names           — sorted list of registered names
 //
-//   DEPENDENCY RULE:
-//     This package imports only pkg/plugin, pkg/pluginregistry and stdlib.
-//     No import from internal/ — external developers must be able to use this package.
+//	WHAT IS NOT HERE:
+//	  Sink implementations (file.go, stdout.go, ...) — each self-registers via init()
+//	  main.go bridging — main.go converts config.SinkConfig → SinkConfig
 //
-//   GENERIC CORE (Flow 070 / Task 1.1.3):
-//     Store + mutex + Register/Get/Names/Manifest* are delegated to a singleton
-//     *pluginregistry.Registry[Factory, plugin.Manifest]. The thin Build() wrapper
-//     stays here because its signature is sink-specific (ctx propagation,
-//     lookup by cfg.Type) — this is the "variadic logic stays in wrappers"
-//     rule from Decision 2. The public API is preserved byte-for-byte: every
-//     package-level function still has the same signature, so plugin init()
-//     call-sites (stdout, file, exec, sentinel) compile unchanged.
-
+//	DEPENDENCY RULE:
+//	  This package imports only pkg/plugin, pkg/pluginregistry and stdlib.
+//	  No import from internal/ — external developers must be able to use this package.
+//
+//	GENERIC CORE (Flow 070 / Task 1.1.3):
+//	  Store + mutex + Register/Get/Names/Manifest* are delegated to a singleton
+//	  *pluginregistry.Registry[Factory, plugin.Manifest]. The thin Build() wrapper
+//	  stays here because its signature is sink-specific (ctx propagation,
+//	  lookup by cfg.Type) — this is the "variadic logic stays in wrappers"
+//	  rule from Decision 2. The public API is preserved byte-for-byte: every
+//	  package-level function still has the same signature, so plugin init()
+//	  call-sites (stdout, file, exec, sentinel) compile unchanged.
 package sink
 
 import (
@@ -111,6 +111,81 @@ type SinkConfig struct {
 	LokiTLSCert       string            // path to client TLS certificate (PEM). Optional; mTLS-style wiring. TD-08.
 	LokiTLSKey        string            // path to client TLS private key (PEM). Optional. TD-08.
 	LokiCACert        string            // path to CA certificate (PEM) used to verify Loki. Optional. TD-08.
+
+	// Splunk-sink fields (Flow 010, Phase 1: SinkConfig extension).
+	// Populated by host-side YAML for type="splunk" sinks. Used only by
+	// pkg/sink/splunk; ignored by other sinks.
+	//
+	// Flow 010 / Decision 1: only the HEC JSON-mode endpoint
+	// (POST {url}/services/collector/event) is implemented. Raw mode is
+	// out of scope.
+	// Flow 010 / Decision 2: the per-event `time` field is encoded as a
+	// JSON NUMBER (fractional epoch seconds, opposite of Loki's string).
+	// Flow 010 / Decision 4: the body is a concatenation of N JSON
+	// objects — NOT a JSON array and NOT the Loki streams-envelope.
+	// Flow 010 / Decision 5: auth is the literal "Authorization: Splunk
+	// <token>" header — not Basic, not Bearer.
+	// Flow 010 / Decision 6: source/sourcetype/index/host are static
+	// per-sink scalar strings, NOT a map (contrast with LokiLabels).
+	//
+	// Flow 010 / Decision 9: defaults (batch_size, flush_interval) live
+	// inside pkg/sink/splunk, NOT in SinkConfig — same pattern as
+	// Loki/MQTT (Loki Decision 9, MQTT precedent).
+	//
+	// Gzip: HEC's /services/collector/event (JSON-mode) endpoint DOES
+	// support Content-Encoding: gzip (confirmed against Splunk community
+	// docs and real-world tooling, e.g. Vector's splunk_hec_logs sink,
+	// which compresses this exact endpoint) — wired the same way as
+	// Loki's LokiGzip.
+	//
+	// Duration fields (SplunkFlushInterval) are kept as strings here and
+	// parsed via time.ParseDuration inside pkg/sink/splunk/config.go;
+	// mirrors the primitive-only style of the MQTT/Loki fields above.
+	SplunkURL           string // base URL of the Splunk HEC endpoint, e.g. "https://splunk-host:8088". Required for type="splunk".
+	SplunkToken         string // HEC token, sent as "Authorization: Splunk <token>". Required for type="splunk".
+	SplunkSourceType    string // optional static sourcetype value applied to every event.
+	SplunkSource        string // optional static source value applied to every event.
+	SplunkIndex         string // optional static index name applied to every event.
+	SplunkHost          string // optional static host value applied to every event.
+	SplunkBatchSize     int    // max number of events per push request. No default here; pkg/sink/splunk applies its own default if zero.
+	SplunkFlushInterval string // max time between flushes (e.g. "5s"); parsed via time.ParseDuration in pkg/sink/splunk/config.go. No default here.
+	SplunkGzip          bool   // optional; if true, request body is gzipped and Content-Encoding: gzip is set. HEC's JSON-mode endpoint supports this.
+	SplunkTLSCert       string // path to client TLS certificate (PEM). Optional; mTLS-style wiring.
+	SplunkTLSKey        string // path to client TLS private key (PEM). Optional.
+	SplunkCACert        string // path to CA certificate (PEM) used to verify Splunk (HEC is commonly deployed with a self-signed cert). Optional.
+
+	// Datadog Logs API v2 sink fields (Flow 010, Task 10.8: SinkConfig
+	// extension). Populated by host-side YAML for type="datadog" sinks.
+	// Used only by pkg/sink/datadog; ignored by other sinks.
+	//
+	// Flow 010 / Decision 8: Logs API v2 (POST {url}/api/v2/logs,
+	// JSON-array framing) is the only transport; v1 is out of scope.
+	// Flow 010 / Decision 9: auth is the custom "DD-API-KEY: <key>"
+	// header — distinct from Splunk's "Authorization: Splunk <token>"
+	// and Loki's Basic Auth.
+	// Flow 010 / Decision 10: DatadogBatchSize > 1000 (Datadog's hard
+	// external limit on logs per request) is rejected at parseConfig
+	// (clamp, not a silent multi-POST split) — see
+	// pkg/sink/datadog/config.go.
+	// Flow 010 / Decision 11: gzip is operator opt-in (default false),
+	// matching Loki/Splunk's pattern, even though Datadog recommends it.
+	// Flow 010 / Decision 13: DatadogURL carries the FULL base URL
+	// including region (e.g. "https://http-intake.logs.datadoghq.com"
+	// for US, ".eu" for EU, etc.) — this type does not hardcode a
+	// region; picking the wrong one silently sends logs to a region the
+	// operator cannot query from (see pkg/sink/datadog/README.md).
+	DatadogURL           string // full base URL of the Datadog Logs intake endpoint, including region, e.g. "https://http-intake.logs.datadoghq.com". Required for type="datadog".
+	DatadogAPIKey        string // Datadog API key, sent as "DD-API-KEY: <key>" header. Required for type="datadog".
+	DatadogSource        string // optional static ddsource value applied to every log.
+	DatadogTags          string // optional static ddtags value applied to every log; single comma-separated string (e.g. "env:prod,team:sre"), not a map — Datadog's own wire format.
+	DatadogHostname      string // optional static hostname value applied to every log.
+	DatadogService       string // optional static service value applied to every log.
+	DatadogBatchSize     int    // max number of logs per push request; must be <= 1000 (Datadog's hard limit — pkg/sink/datadog/config.go rejects values above it). No default here; pkg/sink/datadog applies its own default if zero.
+	DatadogFlushInterval string // max time between flushes (e.g. "5s"); parsed via time.ParseDuration in pkg/sink/datadog/config.go. No default here.
+	DatadogGzip          bool   // optional; if true, request body is gzipped and Content-Encoding: gzip is set. Datadog recommends this for production; default is operator opt-in (false).
+	DatadogTLSCert       string // path to client TLS certificate (PEM). Optional; mTLS-style wiring — uncommon for Datadog's public endpoints.
+	DatadogTLSKey        string // path to client TLS private key (PEM). Optional.
+	DatadogCACert        string // path to CA certificate (PEM) used to verify Datadog. Optional — Datadog's public endpoints use publicly-trusted certs; this is for corporate TLS-inspecting proxies.
 }
 
 // Factory — constructor function for a named sink.

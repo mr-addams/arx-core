@@ -1,11 +1,11 @@
 // ========================== Module pkg/source/stdin =======================================
-//   StdinSource — reads log lines from os.Stdin and delivers parsed *plugin.Event
-//   values to the pipeline. Designed for container / pipe mode:
-//     docker logs nginx | arxsentinel --input=stdin
 //
-//   Phase 2.2 (Flow 083 / RESOLVED-Q9): emits *plugin.Event with the parser-
-//   owned LogEntry as Payload (built via WrapLogEntry).
-
+//	StdinSource — reads log lines from os.Stdin and delivers parsed *plugin.Event
+//	values to the pipeline. Designed for container / pipe mode:
+//	  docker logs nginx | arxsentinel --input=stdin
+//
+//	Phase 2.2 (Flow 083 / RESOLVED-Q9): emits *plugin.Event with the parser-
+//	owned LogEntry as Payload (built via WrapLogEntry).
 package stdin
 
 import (

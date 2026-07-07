@@ -1,11 +1,11 @@
 // ====== Module: pkg/sink/stdout — Registration ======
-//   Self-registering sink plugin entry point.
 //
-//   Phase 2.2 (Flow 083 / RESOLVED-Z12): the sink expects a Formatter on
-//   SinkConfig (filled by the product-side pipeline assembly). The core
-//   stays free of product knowledge — only the Formatter interface from
-//   pkg/sink/format crosses the boundary, not any concrete impl.
-
+//	Self-registering sink plugin entry point.
+//
+//	Phase 2.2 (Flow 083 / RESOLVED-Z12): the sink expects a Formatter on
+//	SinkConfig (filled by the product-side pipeline assembly). The core
+//	stays free of product knowledge — only the Formatter interface from
+//	pkg/sink/format crosses the boundary, not any concrete impl.
 package stdout
 
 import (

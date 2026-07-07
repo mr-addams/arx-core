@@ -1,15 +1,15 @@
 // ========================== pkg/execplugin — ManagedProcess ===============================
-//   Subprocess lifecycle management with NDJSON communication.
 //
-//   WHAT IS HERE:
-//     - ManagedProcess — owns plugin binary process, stdin/stdout pipes
-//     - Mutex-protected Send/Recv for atomic request-response cycles
-//     - Graceful shutdown: SIGTERM + timeout, fallback to SIGKILL
+//	Subprocess lifecycle management with NDJSON communication.
 //
-//   WHAT IS NOT HERE:
-//     - Protocol message types (protocol.go)
-//     - Detector/Sink/Source plugin implementations
-
+//	WHAT IS HERE:
+//	  - ManagedProcess — owns plugin binary process, stdin/stdout pipes
+//	  - Mutex-protected Send/Recv for atomic request-response cycles
+//	  - Graceful shutdown: SIGTERM + timeout, fallback to SIGKILL
+//
+//	WHAT IS NOT HERE:
+//	  - Protocol message types (protocol.go)
+//	  - Detector/Sink/Source plugin implementations
 package execplugin
 
 import (
@@ -98,9 +98,9 @@ func NewManagedProcess(ctx context.Context, execPath string) (*ManagedProcess, e
 	}, nil
 }
 
-// SetReadTimeout устанавливает таймаут для Recv() (L1: Recv timeout).
-// При readTimeout > 0 Recv() прерывается, если строка не поступила за указанное время.
-// Вызывается после NewManagedProcess, до начала цикла чтения.
+// SetReadTimeout sets the timeout for Recv() (L1: Recv timeout).
+// When readTimeout > 0, Recv() aborts if a line doesn't arrive within the given time.
+// Called after NewManagedProcess, before the read loop starts.
 func (p *ManagedProcess) SetReadTimeout(timeout time.Duration) {
 	p.readTimeout = timeout
 }
@@ -153,7 +153,7 @@ func (p *ManagedProcess) Recv() ([]byte, error) {
 	return p.recvRaw()
 }
 
-// recvRaw выполняет блокирующее чтение строки из Scanner без таймаута.
+// recvRaw performs a blocking read of a line from the Scanner without a timeout.
 func (p *ManagedProcess) recvRaw() ([]byte, error) {
 	if !p.stdout.Scan() {
 		if err := p.stdout.Err(); err != nil {
@@ -164,11 +164,11 @@ func (p *ManagedProcess) recvRaw() ([]byte, error) {
 	return append([]byte{}, p.stdout.Bytes()...), nil
 }
 
-// recvWithTimeout выполняет чтение строки с таймаутом p.readTimeout.
-// Гарантирует возврат управления даже при зависшем плагине (L1).
+// recvWithTimeout reads a line with a timeout of p.readTimeout.
+// Guarantees control returns even if the plugin has hung (L1).
 //
-// Горутина чтения утекает при срабатывании таймаута — это приемлемо:
-// плагин вскоре умрёт от SIGTERM/SIGKILL при Close(), и Scan() вернётся.
+// The read goroutine leaks when the timeout fires — this is acceptable:
+// the plugin will soon die from SIGTERM/SIGKILL on Close(), and Scan() will return.
 func (p *ManagedProcess) recvWithTimeout() ([]byte, error) {
 	type scanResult struct {
 		line []byte

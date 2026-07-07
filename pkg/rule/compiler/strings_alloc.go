@@ -1,50 +1,50 @@
 // ========================== pkg/rule/compiler — allocating string functions =================
-//   Allocating string family for the v0.3.0 function registry (DECISION D16, Group D —
-//   Task D2).
 //
-//   This file registers the allocating string functions. The D1 set in strings.go is
-//   alloc-free where the stdlib allows; the D2 set is intrinsically allocating because
-//   the operation itself produces a new string (substring / concat / percent-decode /
-//   percent-encode / html-entity-decode / byte-set removal).
+//	Allocating string family for the v0.3.0 function registry (DECISION D16, Group D —
+//	Task D2).
 //
-//   Functions registered here:
+//	This file registers the allocating string functions. The D1 set in strings.go is
+//	alloc-free where the stdlib allows; the D2 set is intrinsically allocating because
+//	the operation itself produces a new string (substring / concat / percent-decode /
+//	percent-encode / html-entity-decode / byte-set removal).
 //
-//     substring(s, start, end)         -> string   (bounds-clamped; never panics)
-//     concat(args... :string)          -> string   (variadic; zero or more args)
-//     url_decode(s)                    -> string   (net/url QueryUnescape; bad % → "")
-//     url_encode(s)                    -> string   (net/url QueryEscape)
-//     html_entity_decode(s)            -> string   (html.UnescapeString)
-//     remove_bytes(s, set)             -> string   (drops every byte of s that is in set)
+//	Functions registered here:
 //
-//   BOUNDS POLICY (substring):
-//     start and end are clamped into [0, len(s)]. If start > end after clamping, or
-//     if start == end, the result is the empty string. Out-of-range inputs do NOT
-//     panic — substring is documented as bounds-safe and the clamp is the contract.
+//	  substring(s, start, end)         -> string   (bounds-clamped; never panics)
+//	  concat(args... :string)          -> string   (variadic; zero or more args)
+//	  url_decode(s)                    -> string   (net/url QueryUnescape; bad % → "")
+//	  url_encode(s)                    -> string   (net/url QueryEscape)
+//	  html_entity_decode(s)            -> string   (html.UnescapeString)
+//	  remove_bytes(s, set)             -> string   (drops every byte of s that is in set)
 //
-//   ENCODE / DECODE POLICY (url_*):
-//     url_encode uses url.QueryEscape (percent-encodes everything that is not
-//     unreserved per RFC 3986). url_decode uses url.QueryUnescape (the inverse).
-//     A malformed percent-encoding (e.g. "%zz") is surfaced as "" rather than an
-//     error — function Eval returns a Value, not (Value, error), and "best-effort
-//     decode" matches the rest of the engine's "no panic" contract.
+//	BOUNDS POLICY (substring):
+//	  start and end are clamped into [0, len(s)]. If start > end after clamping, or
+//	  if start == end, the result is the empty string. Out-of-range inputs do NOT
+//	  panic — substring is documented as bounds-safe and the clamp is the contract.
 //
-//   VARIADIC POLICY (concat):
-//     concat accepts zero or more string arguments. The empty-arg case yields "".
-//     The minimum-arity is 0; the compiler rejects fewer than 0 (impossible).
-//     ParamKinds has a single KindString element with IsVariadic=true, so each
-//     argument is type-checked against KindString individually.
+//	ENCODE / DECODE POLICY (url_*):
+//	  url_encode uses url.QueryEscape (percent-encodes everything that is not
+//	  unreserved per RFC 3986). url_decode uses url.QueryUnescape (the inverse).
+//	  A malformed percent-encoding (e.g. "%zz") is surfaced as "" rather than an
+//	  error — function Eval returns a Value, not (Value, error), and "best-effort
+//	  decode" matches the rest of the engine's "no panic" contract.
 //
-//   REMOVE_BYTES POLICY (remove_bytes):
-//     set is interpreted as a set of BYTES, not runes — the operation is a byte-level
-//     filter. The contract is documented in evalRemoveBytes and pinned by a test.
-//     A nil/empty set is the identity (returns s unchanged).
+//	VARIADIC POLICY (concat):
+//	  concat accepts zero or more string arguments. The empty-arg case yields "".
+//	  The minimum-arity is 0; the compiler rejects fewer than 0 (impossible).
+//	  ParamKinds has a single KindString element with IsVariadic=true, so each
+//	  argument is type-checked against KindString individually.
 //
-//   WHAT IS NOT HERE:
-//     - regex_replace and lookup_json_string — they land in D3 (strings_regex.go).
-//     - The non-allocating scalar functions (lower / upper / len / to_string) — they
-//       live in strings.go.
-//     - IP / timestamp / coercion functions — Group E.
-
+//	REMOVE_BYTES POLICY (remove_bytes):
+//	  set is interpreted as a set of BYTES, not runes — the operation is a byte-level
+//	  filter. The contract is documented in evalRemoveBytes and pinned by a test.
+//	  A nil/empty set is the identity (returns s unchanged).
+//
+//	WHAT IS NOT HERE:
+//	  - regex_replace and lookup_json_string — they land in D3 (strings_regex.go).
+//	  - The non-allocating scalar functions (lower / upper / len / to_string) — they
+//	    live in strings.go.
+//	  - IP / timestamp / coercion functions — Group E.
 package compiler
 
 import (

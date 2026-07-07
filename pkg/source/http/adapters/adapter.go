@@ -1,7 +1,6 @@
 // ====== Module: HTTP Adapters Interface ======
 // Defines the contract for protocol-specific log adapters.
 // Each adapter implements Decode() for parsing vendor formats and WriteAck() for responses.
-
 package adapters
 
 import nethttp "net/http"

@@ -1,42 +1,42 @@
 // ========================= Module pkg/processor/registry ==================================
-//   Central registry for named processor factories.
-//   Each processor implementation registers itself via init() so the pipeline can
-//   instantiate processors by name from YAML config without a hard-coded factory list.
 //
-//   WHAT IS HERE:
-//     ProcessorConfig  — runtime config passed to Factory
-//     Factory          — constructor signature: (ProcessorConfig) → plugin.Processor
-//     Register         — called from init() of each processor file
-//     Build            — instantiate by name; (nil,nil) when Enabled==false
-//     Names            — sorted list of registered names
+//	Central registry for named processor factories.
+//	Each processor implementation registers itself via init() so the pipeline can
+//	instantiate processors by name from YAML config without a hard-coded factory list.
 //
-//   WHAT IS NOT HERE:
-//     Processor implementations — each self-registers via init()
+//	WHAT IS HERE:
+//	  ProcessorConfig  — runtime config passed to Factory
+//	  Factory          — constructor signature: (ProcessorConfig) → plugin.Processor
+//	  Register         — called from init() of each processor file
+//	  Build            — instantiate by name; (nil,nil) when Enabled==false
+//	  Names            — sorted list of registered names
 //
-//   DEPENDENCY RULE:
-//     This package imports only pkg/plugin, pkg/pluginregistry and stdlib.
-//     No import from internal/ — external developers must be able to use this package.
+//	WHAT IS NOT HERE:
+//	  Processor implementations — each self-registers via init()
 //
-//   GENERIC CORE (Flow 070 / Task 1.1.6):
-//   Store + mutex + Register/Get/Names are delegated to a singleton
-//   *pluginregistry.Registry[Factory, struct{}]. The thin Build() wrapper stays here
-//   because its signature is processor-specific — the variadic aspect per Decision 2
-//   lives in the wrapper, NOT in the generic core:
-//     1. **nil-return on disabled** — when cfg.Enabled == false, Build returns
-//        (nil, nil) without consulting the factory store. This short-circuit
-//        must happen BEFORE the registry lookup; processors that have no
-//        constructor still get a clean "off" path. The wrapper owns this logic.
-//   Unlike detector/executor, processor has no execplugin fallback and no
-//   SharedResources DI — those branches are absent here by design, not by
-//   omission. See DECISIONS.md Flow 070 / 1.1.1 — processor (and detector)
-//   parameterise M as struct{} because they expose no registry-level manifest
-//   API (the Manifest comes from the plugin.Processor instance, not the
-//   registry).
+//	DEPENDENCY RULE:
+//	  This package imports only pkg/plugin, pkg/pluginregistry and stdlib.
+//	  No import from internal/ — external developers must be able to use this package.
 //
-//   The public API is preserved byte-for-byte: every package-level function
-//   still has the same signature, so plugin init() call-sites compile
-//   unchanged.
-
+//	GENERIC CORE (Flow 070 / Task 1.1.6):
+//	Store + mutex + Register/Get/Names are delegated to a singleton
+//	*pluginregistry.Registry[Factory, struct{}]. The thin Build() wrapper stays here
+//	because its signature is processor-specific — the variadic aspect per Decision 2
+//	lives in the wrapper, NOT in the generic core:
+//	  1. **nil-return on disabled** — when cfg.Enabled == false, Build returns
+//	     (nil, nil) without consulting the factory store. This short-circuit
+//	     must happen BEFORE the registry lookup; processors that have no
+//	     constructor still get a clean "off" path. The wrapper owns this logic.
+//	Unlike detector/executor, processor has no execplugin fallback and no
+//	SharedResources DI — those branches are absent here by design, not by
+//	omission. See DECISIONS.md Flow 070 / 1.1.1 — processor (and detector)
+//	parameterise M as struct{} because they expose no registry-level manifest
+//	API (the Manifest comes from the plugin.Processor instance, not the
+//	registry).
+//
+//	The public API is preserved byte-for-byte: every package-level function
+//	still has the same signature, so plugin init() call-sites compile
+//	unchanged.
 package processor
 
 import (

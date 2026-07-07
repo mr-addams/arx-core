@@ -1,7 +1,6 @@
 // ====== Module: Cloudflare Logpull Adapter ======
 // Implements Cloudflare Logpull format (newline-delimited text).
 // Includes challenge validation middleware for Cloudflare ownership verification.
-
 package adapters
 
 import (
@@ -18,10 +17,10 @@ func init() {
 	})
 }
 
-// isValidChallenge проверяет, что challenge содержит только разрешённые
-// символы: буквы латиницы, цифры, точка, подчёркивание, дефис.
-// Используется в CloudflareChallengeMiddleware (H3) для предотвращения
-// инъекции произвольного содержимого в HTTP-ответ.
+// isValidChallenge checks that the challenge contains only allowed
+// characters: Latin letters, digits, dot, underscore, hyphen.
+// Used in CloudflareChallengeMiddleware (H3) to prevent
+// injection of arbitrary content into the HTTP response.
 func isValidChallenge(s string) bool {
 	if s == "" {
 		return false
@@ -76,8 +75,8 @@ func CloudflareChallengeMiddleware(next nethttp.Handler) nethttp.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			// H3: валидация challenge — только [a-zA-Z0-9._-]+
-			// Предотвращает инъекцию произвольного содержимого в ответ.
+			// H3: challenge validation — only [a-zA-Z0-9._-]+
+			// Prevents injection of arbitrary content into the response.
 			if !isValidChallenge(challenge) {
 				nethttp.Error(w, "invalid challenge format", 400)
 				return

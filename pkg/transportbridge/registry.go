@@ -1,37 +1,38 @@
 // ========================== Module: transportbridge =============================
-//   Package-level singleton registry for the process's one *transport.Transport
-//   instance (Flow 004 D-5/E1). Named Channel Switch's transport-backed queue
-//   (pkg/executor/queue/transport_queue.go) needs a *transport.Transport to call
-//   SendToPeer/RegisterInboundQueue on, but the queue package cannot import
-//   arxsentinel's product-side bootstrap — the bridge is the seam.
 //
-//   WHAT IS HERE:
-//     SetDefault — the product bootstrap (main.go) calls this once, right after
-//       transport.New, before any NCS transport-backend queue is registered.
-//     GetDefault — pkg/executor/queue's transport backend calls this to obtain
-//       the live *transport.Transport for SendToPeer / RegisterInboundQueue.
-//     ErrNotConfigured — returned by GetDefault before the first SetDefault call
-//       (or after SetDefault(nil) resets the registry).
+//	Package-level singleton registry for the process's one *transport.Transport
+//	instance (Flow 004 D-5/E1). Named Channel Switch's transport-backed queue
+//	(pkg/executor/queue/transport_queue.go) needs a *transport.Transport to call
+//	SendToPeer/RegisterInboundQueue on, but the queue package cannot import
+//	arxsentinel's product-side bootstrap — the bridge is the seam.
 //
-//   WHAT IS NOT HERE:
-//     Transport construction (transport.New, arx-core/pkg/transport) — the
-//     bridge only holds a reference, it never creates one.
-//     Config plumbing — the product owns cfg.Transport -> transport.Config
-//     translation; this package has no opinion on config shape.
+//	WHAT IS HERE:
+//	  SetDefault — the product bootstrap (main.go) calls this once, right after
+//	    transport.New, before any NCS transport-backend queue is registered.
+//	  GetDefault — pkg/executor/queue's transport backend calls this to obtain
+//	    the live *transport.Transport for SendToPeer / RegisterInboundQueue.
+//	  ErrNotConfigured — returned by GetDefault before the first SetDefault call
+//	    (or after SetDefault(nil) resets the registry).
 //
-//   WHY A SINGLETON:
-//     Same rationale as pkg/ncs's NamedChannelSwitch: one transport per process
-//     on v0 (D-7 Flow 004), no DI framework, two call sites (product bootstrap
-//     and the queue package) that must not import each other. A singleton is
-//     the simplest correct bridge.
+//	WHAT IS NOT HERE:
+//	  Transport construction (transport.New, arx-core/pkg/transport) — the
+//	  bridge only holds a reference, it never creates one.
+//	  Config plumbing — the product owns cfg.Transport -> transport.Config
+//	  translation; this package has no opinion on config shape.
 //
-//   THREAD SAFETY:
-//     RWMutex — SetDefault takes the write lock (called once at startup, cheap
-//     to serialise); GetDefault takes the read lock (called on every transport-
-//     backend queue construction and, indirectly, every Push/Pop-triggered
-//     SendToPeer call inside that queue's own goroutines).
+//	WHY A SINGLETON:
+//	  Same rationale as pkg/ncs's NamedChannelSwitch: one transport per process
+//	  on v0 (D-7 Flow 004), no DI framework, two call sites (product bootstrap
+//	  and the queue package) that must not import each other. A singleton is
+//	  the simplest correct bridge.
+//
+//	THREAD SAFETY:
+//	  RWMutex — SetDefault takes the write lock (called once at startup, cheap
+//	  to serialise); GetDefault takes the read lock (called on every transport-
+//	  backend queue construction and, indirectly, every Push/Pop-triggered
+//	  SendToPeer call inside that queue's own goroutines).
+//
 // ================================================================================
-
 package transportbridge
 
 import (

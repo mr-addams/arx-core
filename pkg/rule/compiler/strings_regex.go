@@ -1,30 +1,30 @@
 // ========================== pkg/rule/compiler — regex / JSON functions =====================
-//   String family for the v0.3.0 function registry (DECISION D16, Group D — Task D3).
 //
-//   This file registers two further string-returning functions:
+//	String family for the v0.3.0 function registry (DECISION D16, Group D — Task D3).
 //
-//     regex_replace(s, pattern, repl) -> string
-//         Compile-time fast-path: when the pattern is a literal string, the
-//         regex is precompiled to *regexp.Regexp at COMPILE time (DECISION D4).
-//         A non-literal pattern is compiled per-eval (slower but unavoidable
-//         for runtime-supplied patterns). The function uses Go's RE2 engine
-//         (regexp package) — there is no backreference support, by design.
+//	This file registers two further string-returning functions:
 //
-//     lookup_json_string(json, key) -> string
-//         Parses the json argument as a top-level JSON object and returns the
-//         string value at the given key. Misses (key absent, value not a
-//         string, invalid JSON) return "" — the same defensive contract as the
-//         rest of the engine.
+//	  regex_replace(s, pattern, repl) -> string
+//	      Compile-time fast-path: when the pattern is a literal string, the
+//	      regex is precompiled to *regexp.Regexp at COMPILE time (DECISION D4).
+//	      A non-literal pattern is compiled per-eval (slower but unavoidable
+//	      for runtime-supplied patterns). The function uses Go's RE2 engine
+//	      (regexp package) — there is no backreference support, by design.
 //
-//   WHAT IS NOT HERE:
-//     - The compile-time precompile of regex_replace's pattern lives in
-//       compiler.go's compileRegexReplace; the runtime dispatch lives in
-//       eval.go's evalRegexReplace. This file only owns the registry entry
-//       and the runtime fallback for non-literal patterns.
+//	  lookup_json_string(json, key) -> string
+//	      Parses the json argument as a top-level JSON object and returns the
+//	      string value at the given key. Misses (key absent, value not a
+//	      string, invalid JSON) return "" — the same defensive contract as the
+//	      rest of the engine.
 //
-//   DEPENDENCY RULE:
-//     stdlib only (D3): encoding/json, regexp, fmt.
-
+//	WHAT IS NOT HERE:
+//	  - The compile-time precompile of regex_replace's pattern lives in
+//	    compiler.go's compileRegexReplace; the runtime dispatch lives in
+//	    eval.go's evalRegexReplace. This file only owns the registry entry
+//	    and the runtime fallback for non-literal patterns.
+//
+//	DEPENDENCY RULE:
+//	  stdlib only (D3): encoding/json, regexp, fmt.
 package compiler
 
 import (

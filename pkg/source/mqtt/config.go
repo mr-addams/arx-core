@@ -1,21 +1,21 @@
 // ========================== Module: MQTT Configuration ====================================
-//   Parses and validates MQTT source configuration from pkgsource.InputConfig.
 //
-//   WHAT IS HERE:
-//     parsedConfig       — validated, defaulted runtime config for the MQTT source.
-//     parseConfig        — converts pkgsource.InputConfig to parsedConfig; applies
-//                          TD-07 conservative defaults (Decision 9) when the host
-//                          does not set them explicitly.
+//	Parses and validates MQTT source configuration from pkgsource.InputConfig.
 //
-//   WHAT IS NOT HERE:
-//     Source lifecycle, broker/client wiring, hooks. Those live in Phase 5/7
-//     (broker.go, client.go) and are deliberately absent here.
+//	WHAT IS HERE:
+//	  parsedConfig       — validated, defaulted runtime config for the MQTT source.
+//	  parseConfig        — converts pkgsource.InputConfig to parsedConfig; applies
+//	                       TD-07 conservative defaults (Decision 9) when the host
+//	                       does not set them explicitly.
 //
-//   DEPENDENCY RULE:
-//     Imports only pkg/source (for InputConfig) and stdlib. No broker/client
-//     library imports yet — those are gated by the with_mqtt_broker build tag
-//     in Phase 5.
-
+//	WHAT IS NOT HERE:
+//	  Source lifecycle, broker/client wiring, hooks. Those live in Phase 5/7
+//	  (broker.go, client.go) and are deliberately absent here.
+//
+//	DEPENDENCY RULE:
+//	  Imports only pkg/source (for InputConfig) and stdlib. No broker/client
+//	  library imports yet — those are gated by the with_mqtt_broker build tag
+//	  in Phase 5.
 package mqtt
 
 import (

@@ -1,7 +1,6 @@
 // ====== Module: Splunk HTTP Event Collector Adapter ======
 // Implements Splunk HEC JSON format (newline-delimited JSON events).
 // Parses time field (unix_float) and event field from each JSON object.
-
 package adapters
 
 import (

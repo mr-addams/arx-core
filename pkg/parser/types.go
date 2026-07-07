@@ -1,25 +1,25 @@
 // ========================== Module parser/types ========================================
-//   Canonical data types owned by the parser package.
 //
-//   WHAT IS HERE:
-//     - LogEntry — parsed record of a single access log line
+//	Canonical data types owned by the parser package.
 //
-//   WHAT IS NOT HERE:
-//     - Parser interface (parser.go)
-//     - Parsing logic (combined.go, json.go, regex.go, profiles.go)
+//	WHAT IS HERE:
+//	  - LogEntry — parsed record of a single access log line
 //
-//   History (Flow 083, Phase 3):
-//     The canonical LogEntry used to live in pkg/plugin (after a prior move
-//     from internal/core/parser in Flow 074). The Phase 3 dissolution keeps
-//     the model with its owning plugin package: parser produces LogEntry,
-//     so the struct lives in pkg/parser. pkg/plugin re-exports nothing —
-//     every consumer of the structured record imports pkg/parser directly.
+//	WHAT IS NOT HERE:
+//	  - Parser interface (parser.go)
+//	  - Parsing logic (combined.go, json.go, regex.go, profiles.go)
 //
-//   DEPENDENCY RULE:
-//     pkg/parser → stdlib only. Event/Envelope bridge helpers (event_bridge.go)
-//     are the only place that may import pkg/plugin, and only for the generic
-//     transport envelope, never for the LogEntry struct.
-
+//	History (Flow 083, Phase 3):
+//	  The canonical LogEntry used to live in pkg/plugin (after a prior move
+//	  from internal/core/parser in Flow 074). The Phase 3 dissolution keeps
+//	  the model with its owning plugin package: parser produces LogEntry,
+//	  so the struct lives in pkg/parser. pkg/plugin re-exports nothing —
+//	  every consumer of the structured record imports pkg/parser directly.
+//
+//	DEPENDENCY RULE:
+//	  pkg/parser → stdlib only. Event/Envelope bridge helpers (event_bridge.go)
+//	  are the only place that may import pkg/plugin, and only for the generic
+//	  transport envelope, never for the LogEntry struct.
 package parser
 
 import "time"

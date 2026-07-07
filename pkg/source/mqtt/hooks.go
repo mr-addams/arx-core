@@ -1,22 +1,22 @@
 // ========================== Module: MQTT Auth/ACL Interfaces =================================
-//   Pure-Go extension points for MQTT authentication and authorization.
 //
-//   WHAT IS HERE:
-//     Authenticator  — product-supplied credential verification.
-//     ACLChecker     — product-supplied publish/subscribe authorization.
-//     DefaultIngestOnlyACL — arx-core shipped ACL that realizes Decision 3.
+//	Pure-Go extension points for MQTT authentication and authorization.
 //
-//   WHAT IS NOT HERE:
-//     No concrete auth policy (no user-list, JWT validator, topic-prefix policy,
-//     file-based config — forbidden by Decision 4). No mochi-mqtt import: this
-//     file must compile in default builds and in with_mqtt_broker builds alike.
+//	WHAT IS HERE:
+//	  Authenticator  — product-supplied credential verification.
+//	  ACLChecker     — product-supplied publish/subscribe authorization.
+//	  DefaultIngestOnlyACL — arx-core shipped ACL that realizes Decision 3.
 //
-//   DESIGN RATIONALE:
-//     The type lives in a build-tag-free file so product consumers can implement
-//     Authenticator/ACLChecker without importing the heavy embedded-broker
-//     library. Keeping the interface surface small and policy-free preserves
-//     arx-core's position as a domain-agnostic telemetry building block.
-
+//	WHAT IS NOT HERE:
+//	  No concrete auth policy (no user-list, JWT validator, topic-prefix policy,
+//	  file-based config — forbidden by Decision 4). No mochi-mqtt import: this
+//	  file must compile in default builds and in with_mqtt_broker builds alike.
+//
+//	DESIGN RATIONALE:
+//	  The type lives in a build-tag-free file so product consumers can implement
+//	  Authenticator/ACLChecker without importing the heavy embedded-broker
+//	  library. Keeping the interface surface small and policy-free preserves
+//	  arx-core's position as a domain-agnostic telemetry building block.
 package mqtt
 
 import (

@@ -1,46 +1,46 @@
 // ========================== Module: MQTT Broker Source (plugin.Source) ==================
-//   Wires the embedded *Broker wrapper into the generic plugin.Source contract.
 //
-//   WHAT IS HERE:
-//     BrokerSource — implements plugin.Source for mode="broker". Owns the
-//     parsed config, an atomic-initialised *Broker instance, the
-//     Authenticator and ACLChecker (captured by the hook at NewBroker
-//     time), and atomic source-counters. Run constructs the *Broker
-//     lazily so the hook can be wired with the real ctx/out from
-//     plugin.Source.Run; Close releases the broker.
+//	Wires the embedded *Broker wrapper into the generic plugin.Source contract.
 //
-//   WHAT IS NOT HERE:
-//     Mode dispatch (broker vs client) — that lives in register.go. The
-//     factory there parses InputConfig and constructs *BrokerSource only
-//     for mode=="broker"; mode=="client" returns a clear "not yet
-//     implemented" error pointing at Phase 7.
+//	WHAT IS HERE:
+//	  BrokerSource — implements plugin.Source for mode="broker". Owns the
+//	  parsed config, an atomic-initialised *Broker instance, the
+//	  Authenticator and ACLChecker (captured by the hook at NewBroker
+//	  time), and atomic source-counters. Run constructs the *Broker
+//	  lazily so the hook can be wired with the real ctx/out from
+//	  plugin.Source.Run; Close releases the broker.
 //
-//   DEPENDENCY NOTE (build-tag discipline):
-//     This file is BUILD-TAG-FREE on purpose: it does not import
-//     github.com/mochi-mqtt/server/v2 directly. All broker-library
-//     symbols are reached through the *Broker type, which is defined
-//     in broker_impl.go (tagged) and broker_impl_stub.go (untagged).
-//     The result: in default builds BrokerSource compiles, the Source
-//     factory wires up, and Run returns errBrokerDisabled at first
-//     contact. In with_mqtt_broker builds the same BrokerSource is
-//     operational. The Source contract is honoured in both.
+//	WHAT IS NOT HERE:
+//	  Mode dispatch (broker vs client) — that lives in register.go. The
+//	  factory there parses InputConfig and constructs *BrokerSource only
+//	  for mode=="broker"; mode=="client" returns a clear "not yet
+//	  implemented" error pointing at Phase 7.
 //
-//   LAZY BROKER CONSTRUCTION (T5.7):
-//     plugin.Source.Run(ctx, out) is where the engine supplies the
-//     run-context and the output channel. The hook in acl_hook.go
-//     captures ctx and out at construction time (it has no other
-//     way to reach them — mochi-mqtt's OnPublish signature does not
-//     take user data). So the *Broker MUST be created inside Run,
-//     not in the factory, to bind the real ctx/out. We use a
-//     sync.Once to make Run idempotent for the unusual case where
-//     the engine restarts the source.
+//	DEPENDENCY NOTE (build-tag discipline):
+//	  This file is BUILD-TAG-FREE on purpose: it does not import
+//	  github.com/mochi-mqtt/server/v2 directly. All broker-library
+//	  symbols are reached through the *Broker type, which is defined
+//	  in broker_impl.go (tagged) and broker_impl_stub.go (untagged).
+//	  The result: in default builds BrokerSource compiles, the Source
+//	  factory wires up, and Run returns errBrokerDisabled at first
+//	  contact. In with_mqtt_broker builds the same BrokerSource is
+//	  operational. The Source contract is honoured in both.
 //
-//   STATS COUNTERS:
-//     The brief mandates Stats().Dropped == 0 by design (Decision 7 —
-//     block-on-full, not drop). The counters struct therefore has no
-//     `dropped` field. If a future requirement adds a drop path, this
-//     file must escalate to /architect first (Decision 7 consequences).
-
+//	LAZY BROKER CONSTRUCTION (T5.7):
+//	  plugin.Source.Run(ctx, out) is where the engine supplies the
+//	  run-context and the output channel. The hook in acl_hook.go
+//	  captures ctx and out at construction time (it has no other
+//	  way to reach them — mochi-mqtt's OnPublish signature does not
+//	  take user data). So the *Broker MUST be created inside Run,
+//	  not in the factory, to bind the real ctx/out. We use a
+//	  sync.Once to make Run idempotent for the unusual case where
+//	  the engine restarts the source.
+//
+//	STATS COUNTERS:
+//	  The brief mandates Stats().Dropped == 0 by design (Decision 7 —
+//	  block-on-full, not drop). The counters struct therefore has no
+//	  `dropped` field. If a future requirement adds a drop path, this
+//	  file must escalate to /architect first (Decision 7 consequences).
 package mqtt
 
 import (

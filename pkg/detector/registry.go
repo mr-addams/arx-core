@@ -1,46 +1,46 @@
 // ========================== Module pkg/detector/registry ================================
-//   Central registry for named detector factories.
-//   Each detector implementation registers itself via init() so the pipeline can
-//   instantiate detectors by name from YAML config without a hard-coded factory list.
 //
-//   WHAT IS HERE:
-//     DetectorConfig    — runtime config passed to Factory (bridged from config.DetectorConfig)
-//     Matcher           — Match(list, text) interface satisfied by *blocklist.Manager
-//     SharedResources   — dependency injection for detectors that need external state
-//     Factory           — constructor signature: (DetectorConfig, SharedResources) → Detector
-//     Register          — called from init() of each detector file
-//     Build             — instantiate by name; (nil,nil) when Enabled==false; exec fallback
-//     Names             — sorted list of registered names
+//	Central registry for named detector factories.
+//	Each detector implementation registers itself via init() so the pipeline can
+//	instantiate detectors by name from YAML config without a hard-coded factory list.
 //
-//   WHAT IS NOT HERE:
-//     Detector implementations (probe.go, rate.go, ...) — each self-registers via init()
-//     main.go bridging — main.go converts config.DetectorConfig → DetectorConfig
+//	WHAT IS HERE:
+//	  DetectorConfig    — runtime config passed to Factory (bridged from config.DetectorConfig)
+//	  Matcher           — Match(list, text) interface satisfied by *blocklist.Manager
+//	  SharedResources   — dependency injection for detectors that need external state
+//	  Factory           — constructor signature: (DetectorConfig, SharedResources) → Detector
+//	  Register          — called from init() of each detector file
+//	  Build             — instantiate by name; (nil,nil) when Enabled==false; exec fallback
+//	  Names             — sorted list of registered names
 //
-//   DEPENDENCY RULE:
-//     This package imports only pkg/plugin, pkg/pluginregistry, pkg/execplugin and stdlib.
-//     No import from internal/ — external developers must be able to use this package.
+//	WHAT IS NOT HERE:
+//	  Detector implementations (probe.go, rate.go, ...) — each self-registers via init()
+//	  main.go bridging — main.go converts config.DetectorConfig → DetectorConfig
 //
-//   GENERIC CORE (Flow 070 / Task 1.1.5):
-//   Store + mutex + Register/Get/Names are delegated to a singleton
-//   *pluginregistry.Registry[Factory, struct{}]. The thin Build() wrapper stays here
-//   because its signature is detector-specific — most importantly, the three
-//   variadic aspects per Decision 2 live in the wrapper, NOT in the generic core:
-//     1. **SharedResources DI** — Build takes *SharedResources and passes it to the
-//        opaque Factory. DI is Product-domain state; pulling it into the Core
-//        registry type would violate ADR-002 boundary. Keeping it in the wrapper
-//        keeps `F` opaque to the core.
-//     2. **nil-return on disabled** — when cfg.Enabled == false, Build returns
-//        (nil, nil) without consulting the factory store. This short-circuit
-//        must happen BEFORE the registry lookup; detectors that have no
-//        constructor still get a clean "off" path. The wrapper owns this logic.
-//     3. **execplugin fallback** — when name is not registered but cfg.Exec is
-//        set, Build spawns an ExecDetector via execplugin.NewDetector. The
-//        context used is context.Background() — exec detectors manage their
-//        own subprocess lifecycle (see exec/detector.go doc).
-//   The public API is preserved byte-for-byte: every package-level function
-//   still has the same signature, so plugin init() call-sites (probe, rate,
-//   bruteforce, ...) compile unchanged.
-
+//	DEPENDENCY RULE:
+//	  This package imports only pkg/plugin, pkg/pluginregistry, pkg/execplugin and stdlib.
+//	  No import from internal/ — external developers must be able to use this package.
+//
+//	GENERIC CORE (Flow 070 / Task 1.1.5):
+//	Store + mutex + Register/Get/Names are delegated to a singleton
+//	*pluginregistry.Registry[Factory, struct{}]. The thin Build() wrapper stays here
+//	because its signature is detector-specific — most importantly, the three
+//	variadic aspects per Decision 2 live in the wrapper, NOT in the generic core:
+//	  1. **SharedResources DI** — Build takes *SharedResources and passes it to the
+//	     opaque Factory. DI is Product-domain state; pulling it into the Core
+//	     registry type would violate ADR-002 boundary. Keeping it in the wrapper
+//	     keeps `F` opaque to the core.
+//	  2. **nil-return on disabled** — when cfg.Enabled == false, Build returns
+//	     (nil, nil) without consulting the factory store. This short-circuit
+//	     must happen BEFORE the registry lookup; detectors that have no
+//	     constructor still get a clean "off" path. The wrapper owns this logic.
+//	  3. **execplugin fallback** — when name is not registered but cfg.Exec is
+//	     set, Build spawns an ExecDetector via execplugin.NewDetector. The
+//	     context used is context.Background() — exec detectors manage their
+//	     own subprocess lifecycle (see exec/detector.go doc).
+//	The public API is preserved byte-for-byte: every package-level function
+//	still has the same signature, so plugin init() call-sites (probe, rate,
+//	bruteforce, ...) compile unchanged.
 package detector
 
 import (

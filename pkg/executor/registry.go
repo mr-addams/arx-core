@@ -1,40 +1,40 @@
 // ========================== pkg/executor/registry ================================
-//   Central registry for named executor factories.
-//   Each executor implementation registers itself via init() so the pipeline can
-//   instantiate executors by name from YAML config without a hard-coded factory list.
 //
-//   WHAT IS HERE:
-//     ExecutorConfig   — runtime config passed to Factory
-//     Factory          — constructor signature: (ExecutorConfig, Logger) → Executor
-//     Register         — called from init() of each executor file
-//     Build            — instantiate by name; fallback to execplugin when type unknown
-//     Names            — sorted list of registered names
+//	Central registry for named executor factories.
+//	Each executor implementation registers itself via init() so the pipeline can
+//	instantiate executors by name from YAML config without a hard-coded factory list.
 //
-//   WHAT IS NOT HERE:
-//     Executor implementations — each self-registers via init()
+//	WHAT IS HERE:
+//	  ExecutorConfig   — runtime config passed to Factory
+//	  Factory          — constructor signature: (ExecutorConfig, Logger) → Executor
+//	  Register         — called from init() of each executor file
+//	  Build            — instantiate by name; fallback to execplugin when type unknown
+//	  Names            — sorted list of registered names
 //
-//   DEPENDENCY RULE:
-//     This package imports only pkg/plugin, pkg/pluginregistry, pkg/execplugin
-//     and pkg/logger. No import from internal/ — external developers must be
-//     able to use this package.
+//	WHAT IS NOT HERE:
+//	  Executor implementations — each self-registers via init()
 //
-//   GENERIC CORE (Flow 070 / Task 1.1.4):
-//     Store + mutex + Register/Get/Names/Manifest* are delegated to a singleton
-//     *pluginregistry.Registry[Factory, plugin.Manifest]. The thin Build() wrapper
-//     stays here because its signature is executor-specific — most importantly,
-//     the execplugin fallback (unknown name + cfg.Exec set → execplugin.NewExecutor)
-//     is variadic logic per Decision 2 and lives in the wrapper, NOT in the generic
-//     core. The public API is preserved byte-for-byte: every package-level function
-//     still has the same signature, so plugin init() call-sites compile unchanged.
+//	DEPENDENCY RULE:
+//	  This package imports only pkg/plugin, pkg/pluginregistry, pkg/execplugin
+//	  and pkg/logger. No import from internal/ — external developers must be
+//	  able to use this package.
 //
-//   FLOW 073 TASK 1.3.1 — Logger injection (F1 closure):
-//     Factory now accepts a pkg/logger.Logger. Build() forwards its log argument
-//     to the registered factory, so cmd/arxsentinel can inject the real utils
-//     bridge instead of each executor defaulting to logger.Nop. This is the
-//     registry-side half of the executor logger restoration; factory-side and
-//     cmd-side are updated in the same atomic commit (orchestration fix 1,
-//     2026-06-22 — splitting them would leave a red-build intermediate state).
-
+//	GENERIC CORE (Flow 070 / Task 1.1.4):
+//	  Store + mutex + Register/Get/Names/Manifest* are delegated to a singleton
+//	  *pluginregistry.Registry[Factory, plugin.Manifest]. The thin Build() wrapper
+//	  stays here because its signature is executor-specific — most importantly,
+//	  the execplugin fallback (unknown name + cfg.Exec set → execplugin.NewExecutor)
+//	  is variadic logic per Decision 2 and lives in the wrapper, NOT in the generic
+//	  core. The public API is preserved byte-for-byte: every package-level function
+//	  still has the same signature, so plugin init() call-sites compile unchanged.
+//
+//	FLOW 073 TASK 1.3.1 — Logger injection (F1 closure):
+//	  Factory now accepts a pkg/logger.Logger. Build() forwards its log argument
+//	  to the registered factory, so cmd/arxsentinel can inject the real utils
+//	  bridge instead of each executor defaulting to logger.Nop. This is the
+//	  registry-side half of the executor logger restoration; factory-side and
+//	  cmd-side are updated in the same atomic commit (orchestration fix 1,
+//	  2026-06-22 — splitting them would leave a red-build intermediate state).
 package executor
 
 import (

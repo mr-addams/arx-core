@@ -1,22 +1,22 @@
 // ========================== Module pkg/input/merge ==========================================
-//   Fan-in merger: runs multiple Sources concurrently and multiplexes their
-//   output into a single bounded channel consumed by the pipeline.
 //
-//   WHAT IS HERE:
-//     - Merge — starts each Source in its own goroutine, closes out when all done
+//	Fan-in merger: runs multiple Sources concurrently and multiplexes their
+//	output into a single bounded channel consumed by the pipeline.
 //
-//   WHAT IS NOT HERE:
-//     - Source implementations (file.go, stdin.go)
-//     - Pipeline processing (engine in pkg/runtime)
+//	WHAT IS HERE:
+//	  - Merge — starts each Source in its own goroutine, closes out when all done
 //
-//   DROP POLICY (D3):
-//     Non-blocking send — full buffer drops the newest entry and increments
-//     the Source's Dropped counter. Already-buffered entries are preserved.
-//     Use pipeline.buffer_size to tune; monitor arxsentinel_input_dropped_total.
+//	WHAT IS NOT HERE:
+//	  - Source implementations (file.go, stdin.go)
+//	  - Pipeline processing (engine in pkg/runtime)
 //
-//   Phase 2.2 (Flow 083 / RESOLVED-Q9): merge fan-in carries the generic
-//   *plugin.Event. Concrete payload-shape concerns live with each Source.
-
+//	DROP POLICY (D3):
+//	  Non-blocking send — full buffer drops the newest entry and increments
+//	  the Source's Dropped counter. Already-buffered entries are preserved.
+//	  Use pipeline.buffer_size to tune; monitor arxsentinel_input_dropped_total.
+//
+//	Phase 2.2 (Flow 083 / RESOLVED-Q9): merge fan-in carries the generic
+//	*plugin.Event. Concrete payload-shape concerns live with each Source.
 package input
 
 import (

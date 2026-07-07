@@ -1,21 +1,21 @@
 // ========================== pkg/plugin — Sink interface ==================================
-//   Public contract for threat event outputs.
 //
-//   WHAT IS HERE:
-//     - SinkStats — operational counters emitted by Sink implementations
-//     - Sink      — interface any output implementation must satisfy
+//	Public contract for threat event outputs.
 //
-//   WHAT IS NOT HERE:
-//     - FileSink, StdoutSink (pkg/sink/{file,stdout})
-//     - Fan-out logic (engine in pkg/runtime)
-//     - ThreatEvent — migrated to cmd/arxsentinel/internal/threat/ in Gate B
-//       (Flow 083, Task 3.3, RESOLVED-Q2 product-ownership). The Sink contract
-//       here carries the generic *plugin.Event; concrete event shaping lives
-//       in a Formatter (interface in pkg/sink/format).
+//	WHAT IS HERE:
+//	  - SinkStats — operational counters emitted by Sink implementations
+//	  - Sink      — interface any output implementation must satisfy
 //
-//   DEPENDENCY RULE:
-//     pkg/plugin → stdlib only.
-
+//	WHAT IS NOT HERE:
+//	  - FileSink, StdoutSink (pkg/sink/{file,stdout})
+//	  - Fan-out logic (engine in pkg/runtime)
+//	  - ThreatEvent — migrated to cmd/arxsentinel/internal/threat/ in Gate B
+//	    (Flow 083, Task 3.3, RESOLVED-Q2 product-ownership). The Sink contract
+//	    here carries the generic *plugin.Event; concrete event shaping lives
+//	    in a Formatter (interface in pkg/sink/format).
+//
+//	DEPENDENCY RULE:
+//	  pkg/plugin → stdlib only.
 package plugin
 
 import "context"

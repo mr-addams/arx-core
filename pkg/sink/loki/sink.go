@@ -1,15 +1,15 @@
 // ========================== Module: pkg/sink/loki — HTTP push sink =======================
-//   Publishes pipeline events to Grafana Loki via POST {url}/loki/api/v1/push.
-//   Batches Write() calls behind a size/time-triggered flush — unlike the MQTT
-//   sink (one Publish per Write), Loki's push API is designed for batched
-//   streams, and batching amortises HTTP overhead. Close() performs a final
-//   flush of any buffered lines before releasing resources.
 //
-//   TLS: unlike mqtt's dialBroker (plain-TCP-only, TD-08), this sink builds a
-//   real *tls.Config from tlsCert/tlsKey/caCert when https:// is used — see
-//   config.go package comment for the rationale (net/http handles TLS
-//   automatically; client-cert/CA wiring is cheap enough to do here).
-
+//	Publishes pipeline events to Grafana Loki via POST {url}/loki/api/v1/push.
+//	Batches Write() calls behind a size/time-triggered flush — unlike the MQTT
+//	sink (one Publish per Write), Loki's push API is designed for batched
+//	streams, and batching amortises HTTP overhead. Close() performs a final
+//	flush of any buffered lines before releasing resources.
+//
+//	TLS: unlike mqtt's dialBroker (plain-TCP-only, TD-08), this sink builds a
+//	real *tls.Config from tlsCert/tlsKey/caCert when https:// is used — see
+//	config.go package comment for the rationale (net/http handles TLS
+//	automatically; client-cert/CA wiring is cheap enough to do here).
 package loki
 
 import (

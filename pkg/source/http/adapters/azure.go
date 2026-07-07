@@ -1,7 +1,6 @@
 // ====== Module: Azure Monitor Data Collector Adapter ======
 // Implements Azure Monitor Data Collector API format.
 // Expects JSON array of records with "time" field (RFC3339).
-
 package adapters
 
 import (

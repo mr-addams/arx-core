@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# pre-commit — fast local backstop: formatting, build, vet, doc-comment
+# hygiene, and the full (non-integration) test suite.
+#
+# Install: bash scripts/install-hooks.sh
+#
+# Checks (in order):
+#   0. Docs-only commit short-circuit — nothing to build or test, skip
+#      all Go checks (mirrors arxsentinel's own pre-commit).
+#   1. gofmt -l on staged .go files       — every staged file must already
+#      be gofmt-formatted; the hook does NOT auto-format and re-stage
+#      (silent rewrites of staged content are surprising) — it fails and
+#      tells the operator to run `gofmt -w` themselves.
+#   2. go build ./...                     — catches compile errors.
+#   3. go vet ./...                       — catches context misuse,
+#      unreachable code, and other static issues.
+#   4. scripts/check-pkgdoc.sh            — verifies every touched package
+#      still has a go-doc-visible package comment (see that script's
+#      header for the Flow 010 bug this guards against).
+#   5. go test -race -count=1 ./...       — full test suite, race-enabled.
+#      arx-core's suite runs in ~8s (measured 2026-07-07), fast enough for
+#      per-commit; there is no separate integration suite to defer to a
+#      pre-push hook the way arxsentinel's tests/integration/run.sh is
+#      (arx-core is a library — "integration" tests here are the
+#      `-tags integration` sink/source tests gated by external services,
+#      already skip-soft when unreachable, and run in CI).
+#
+# This mirrors arxsentinel's scripts/hooks/pre-commit structure and
+# install mechanism (relative symlink via scripts/install-hooks.sh) for
+# consistency across the two repos, adapted to arx-core's shape: no
+# cmd/ entrypoint, no config chain, no build-profile verifier of its own
+# (CONTRIBUTING.md: "arx-core does NOT ship the verifier itself" — that
+# is a downstream-consumer concern), so those arxsentinel-specific
+# checks are not present here.
+
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+STAGED_GO_FILES="$(git diff --cached --name-only --diff-filter=ACMR -- '*.go' || true)"
+
+if [[ -z "$STAGED_GO_FILES" ]]; then
+  echo "[pre-commit] no staged .go files — skipping Go checks"
+  exit 0
+fi
+
+echo "[pre-commit] checking gofmt on staged files..."
+UNFORMATTED="$(gofmt -l $STAGED_GO_FILES || true)"
+if [[ -n "$UNFORMATTED" ]]; then
+  echo "[pre-commit] ERROR: the following staged files are not gofmt-formatted:"
+  echo "$UNFORMATTED"
+  echo "[pre-commit] run: gofmt -w <file> ...  then re-stage and retry"
+  exit 1
+fi
+
+echo "[pre-commit] go build..."
+go build ./...
+
+echo "[pre-commit] go vet..."
+go vet ./...
+
+echo "[pre-commit] checking package-doc-comment hygiene..."
+bash scripts/check-pkgdoc.sh
+
+echo "[pre-commit] running full test suite (race-enabled)..."
+go test -race -count=1 ./...
+
+echo "[pre-commit] OK"

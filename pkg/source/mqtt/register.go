@@ -1,29 +1,29 @@
 // ========================== Module: MQTT Source Registration ============================
-//   init() registration of the MQTT source factory and manifest with pkg/source.
 //
-//   WHAT IS HERE:
-//     - factory closure that parses InputConfig, dispatches on cfg.mode, and
-//       returns the right plugin.Source implementation. mode=="broker" →
-//       *BrokerSource (Phase 5). mode=="client" → *ClientSource (Phase 7).
-//     - Manifest() registered under "mqtt" so the field-level validator can
-//       read the data contract without constructing a source.
+//	init() registration of the MQTT source factory and manifest with pkg/source.
 //
-//   WHAT IS NOT HERE:
-//     Concrete broker / client implementations — those live in broker.go
-//     (Phase 5) and client.go (Phase 7). The factory here is a pure
-//     dispatcher: parse the InputConfig, pick the right Source, return.
+//	WHAT IS HERE:
+//	  - factory closure that parses InputConfig, dispatches on cfg.mode, and
+//	    returns the right plugin.Source implementation. mode=="broker" →
+//	    *BrokerSource (Phase 5). mode=="client" → *ClientSource (Phase 7).
+//	  - Manifest() registered under "mqtt" so the field-level validator can
+//	    read the data contract without constructing a source.
 //
-//   BUILD-TAG NOTE:
-//     This file is build-tag-free: importing it is safe in both
-//     default and with_mqtt_broker builds. The factory closes over
-//     newBrokerSource (in broker.go) and newClientSource (in client.go)
-//     — both build-tag-free. The *Broker is constructed lazily inside
-//     Run, where the real ctx and out are available; the *Broker
-//     resolves to the tagged implementation in with_mqtt_broker builds
-//     and to the stub otherwise. The error returned from NewBroker in
-//     stub builds is errBrokerDisabled — the host gets a clear,
-//     actionable error instead of a nil broker.
-
+//	WHAT IS NOT HERE:
+//	  Concrete broker / client implementations — those live in broker.go
+//	  (Phase 5) and client.go (Phase 7). The factory here is a pure
+//	  dispatcher: parse the InputConfig, pick the right Source, return.
+//
+//	BUILD-TAG NOTE:
+//	  This file is build-tag-free: importing it is safe in both
+//	  default and with_mqtt_broker builds. The factory closes over
+//	  newBrokerSource (in broker.go) and newClientSource (in client.go)
+//	  — both build-tag-free. The *Broker is constructed lazily inside
+//	  Run, where the real ctx and out are available; the *Broker
+//	  resolves to the tagged implementation in with_mqtt_broker builds
+//	  and to the stub otherwise. The error returned from NewBroker in
+//	  stub builds is errBrokerDisabled — the host gets a clear,
+//	  actionable error instead of a nil broker.
 package mqtt
 
 import (

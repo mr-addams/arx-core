@@ -1,35 +1,35 @@
 // ========================== pkg/execplugin — protocol messages =============================
-//   Wire representation of parser.LogEntry and plugin.IPView for NDJSON
-//   transport between the host process and external plugin processes.
 //
-//   ThreatEventJSON is retained as the wire-format struct whose JSON field
-//   names match the product-owned ThreatEvent payload. After Gate B
-//   (Flow 083 / Task 3.3 / RESOLVED-D) the canonical ThreatEvent lives in
-//   the product namespace (cmd/arxsentinel/internal/threat/) — the wire
-//   shape is identical (same field names, same JSON encoding) so external
-//   plugins see no change.
+//	Wire representation of parser.LogEntry and plugin.IPView for NDJSON
+//	transport between the host process and external plugin processes.
 //
-//   WHAT IS HERE:
-//     - Protocol message types (Detect, Write, Source, Start/Stop control)
-//     - LogEntryJSON, ThreatEventJSON, IPViewJSON — wire-safe flat structs
-//     - Helper functions to convert between plugin and JSON types
+//	ThreatEventJSON is retained as the wire-format struct whose JSON field
+//	names match the product-owned ThreatEvent payload. After Gate B
+//	(Flow 083 / Task 3.3 / RESOLVED-D) the canonical ThreatEvent lives in
+//	the product namespace (cmd/arxsentinel/internal/threat/) — the wire
+//	shape is identical (same field names, same JSON encoding) so external
+//	plugins see no change.
 //
-//   WHAT IS NOT HERE:
-//     - ManagedProcess (process.go)
-//     - Detector/Sink/Source plugin implementations
+//	WHAT IS HERE:
+//	  - Protocol message types (Detect, Write, Source, Start/Stop control)
+//	  - LogEntryJSON, ThreatEventJSON, IPViewJSON — wire-safe flat structs
+//	  - Helper functions to convert between plugin and JSON types
 //
-//   WIRE FORMAT:
-//     Each message is a single-line JSON followed by \n.
-//     All timestamps use RFC3339 format.
-//     All action fields are lowercase strings.
+//	WHAT IS NOT HERE:
+//	  - ManagedProcess (process.go)
+//	  - Detector/Sink/Source plugin implementations
 //
-//   Gate B (Flow 083 / Task 3.3 / RESOLVED-D): the core wire protocol now
-//   converts a generic *plugin.Event (whose Payload holds a product-owned
-//   *threat.ThreatEvent) into ThreatEventJSON by JSON-round-tripping the
-//   payload. Field names match by construction (encoding/json uses Go
-//   field names by default), so wire bytes stay byte-identical to the
-//   pre-Gate-B format.
-
+//	WIRE FORMAT:
+//	  Each message is a single-line JSON followed by \n.
+//	  All timestamps use RFC3339 format.
+//	  All action fields are lowercase strings.
+//
+//	Gate B (Flow 083 / Task 3.3 / RESOLVED-D): the core wire protocol now
+//	converts a generic *plugin.Event (whose Payload holds a product-owned
+//	*threat.ThreatEvent) into ThreatEventJSON by JSON-round-tripping the
+//	payload. Field names match by construction (encoding/json uses Go
+//	field names by default), so wire bytes stay byte-identical to the
+//	pre-Gate-B format.
 package execplugin
 
 import (

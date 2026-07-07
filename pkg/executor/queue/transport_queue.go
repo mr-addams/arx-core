@@ -1,41 +1,42 @@
 // ========================== Module: queue/transport ==============================
-//   Network-backed queue over arx-core/pkg/transport — the "Distributed NCS" queue
-//   backend (Flow 004 D-6). A drop-in for memory/bbolt/redis: same Queue interface,
-//   but Push forwards the payload to a configured peer over QUIC, and Pop reads
-//   payloads the transport's receive-side router delivered from a peer.
 //
-//   WHAT IS HERE:
-//     TransportQueue — implements Queue by wrapping *transport.Transport
-//     NewTransportQueue — constructor; wires send/recv per Mode
+//	Network-backed queue over arx-core/pkg/transport — the "Distributed NCS" queue
+//	backend (Flow 004 D-6). A drop-in for memory/bbolt/redis: same Queue interface,
+//	but Push forwards the payload to a configured peer over QUIC, and Pop reads
+//	payloads the transport's receive-side router delivered from a peer.
 //
-//   WHAT IS NOT HERE:
-//     Transport construction (arx-core/pkg/transport) — TransportQueue only
-//     consumes an already-running *transport.Transport, obtained by the caller
-//     (typically pkg/ncs.RegisterSinkFromConfig) via pkg/transportbridge.
+//	WHAT IS HERE:
+//	  TransportQueue — implements Queue by wrapping *transport.Transport
+//	  NewTransportQueue — constructor; wires send/recv per Mode
 //
-//   MODE:
-//     "send": Push only (this queue's name has no corresponding registered
-//       InboundHandler; Pop returns ErrNotSupported).
-//     "recv": Pop only (registers as an InboundHandler for name; Push returns
-//       ErrNotSupported — there is no configured Peer to send to).
-//     "both" (default, empty string): send AND recv on the same queue name —
-//       the same shape as memory/bbolt/redis, useful when a sink and a
-//       source/executor on the SAME node happen to share a transport-backend
-//       queue name (unusual, but not forbidden).
+//	WHAT IS NOT HERE:
+//	  Transport construction (arx-core/pkg/transport) — TransportQueue only
+//	  consumes an already-running *transport.Transport, obtained by the caller
+//	  (typically pkg/ncs.RegisterSinkFromConfig) via pkg/transportbridge.
 //
-//   Distributed NCS shape: a sink on node A configures this queue with
-//   mode=send, peer=<node B host>, name="edge-raw". A source/executor on node
-//   B configures the SAME name with mode=recv. Node A's Push encodes an
-//   EventForward frame (queue_name="edge-raw") and sends it over the wire;
-//   node B's transport router (arx-core Flow 004 Group C) delivers it to this
-//   queue's HandleInbound, which is what node B's Pop reads.
+//	MODE:
+//	  "send": Push only (this queue's name has no corresponding registered
+//	    InboundHandler; Pop returns ErrNotSupported).
+//	  "recv": Pop only (registers as an InboundHandler for name; Push returns
+//	    ErrNotSupported — there is no configured Peer to send to).
+//	  "both" (default, empty string): send AND recv on the same queue name —
+//	    the same shape as memory/bbolt/redis, useful when a sink and a
+//	    source/executor on the SAME node happen to share a transport-backend
+//	    queue name (unusual, but not forbidden).
 //
-//   Phase 2.2 invariant preserved: payload is opaque []byte end to end. This
-//   queue never inspects the bytes — EventForward.Payload carries them
-//   verbatim (arx-core/pkg/transport treats them as opaque too, per D30 Flow
-//   003 / D-1 Flow 004).
+//	Distributed NCS shape: a sink on node A configures this queue with
+//	mode=send, peer=<node B host>, name="edge-raw". A source/executor on node
+//	B configures the SAME name with mode=recv. Node A's Push encodes an
+//	EventForward frame (queue_name="edge-raw") and sends it over the wire;
+//	node B's transport router (arx-core Flow 004 Group C) delivers it to this
+//	queue's HandleInbound, which is what node B's Pop reads.
+//
+//	Phase 2.2 invariant preserved: payload is opaque []byte end to end. This
+//	queue never inspects the bytes — EventForward.Payload carries them
+//	verbatim (arx-core/pkg/transport treats them as opaque too, per D30 Flow
+//	003 / D-1 Flow 004).
+//
 // ================================================================================
-
 package queue
 
 import (

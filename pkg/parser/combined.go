@@ -1,25 +1,25 @@
 // ========================== Module parser/combined =======================================
-//   Parser for nginx combined log format + real_ip field.
-//   Implements the Parser interface.
 //
-//   WHAT IS HERE:
-//     - CombinedParser — implements Parser for the combined + real_ip format
-//     - Parse(line) — package-level wrapper for backward compatibility (removed in v0.2)
-//     - logLineRe, nginxTimeLayout — format constants
-//     - extractRealIP(), splitRequest(), splitURI() — helpers
+//	Parser for nginx combined log format + real_ip field.
+//	Implements the Parser interface.
 //
-//   Log format (combined + real_ip):
-//     $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent
-//     "$http_referer" "$http_user_agent" "$real_ip"
+//	WHAT IS HERE:
+//	  - CombinedParser — implements Parser for the combined + real_ip format
+//	  - Parse(line) — package-level wrapper for backward compatibility (removed in v0.2)
+//	  - logLineRe, nginxTimeLayout — format constants
+//	  - extractRealIP(), splitRequest(), splitURI() — helpers
 //
-//   Example line:
-//     20.48.232.178 - - [02/Apr/2026:00:26:49 +0000] "GET / HTTP/2.0" 200 66088 "-" "-" "20.48.232.178"
+//	Log format (combined + real_ip):
+//	  $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent
+//	  "$http_referer" "$http_user_agent" "$real_ip"
 //
-//   WHAT IS NOT HERE:
-//     - LogEntry struct (parser.go — shared output type)
-//     - Logging (sys/utils) — the caller decides how to log skips
-//     - State aggregation (core/state)
-
+//	Example line:
+//	  20.48.232.178 - - [02/Apr/2026:00:26:49 +0000] "GET / HTTP/2.0" 200 66088 "-" "-" "20.48.232.178"
+//
+//	WHAT IS NOT HERE:
+//	  - LogEntry struct (parser.go — shared output type)
+//	  - Logging (sys/utils) — the caller decides how to log skips
+//	  - State aggregation (core/state)
 package parser
 
 import (

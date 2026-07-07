@@ -1,30 +1,30 @@
 // ========================== pkg/rule — FieldResolver + EnvelopeResolver ===================
-//   FieldResolver is the payload-boundary bridge between the rule engine and the plugin
-//   world (DECISION D3). The engine never reads plugin.Event.Payload directly; it asks a
-//   resolver to look up a field by name. EnvelopeResolver is the Core-owned resolver for
-//   the `core.*` namespace — it reads ONLY the Envelope half of an Event and never the
-//   Payload (D3 payload opacity invariant).
 //
-//   WHAT IS HERE:
-//     - FieldResolver interface (D3 contract)
-//     - EnvelopeResolver — Core-owned implementation for `core.*`
-//     - resolveCore — internal dispatch table over Envelope fields
+//	FieldResolver is the payload-boundary bridge between the rule engine and the plugin
+//	world (DECISION D3). The engine never reads plugin.Event.Payload directly; it asks a
+//	resolver to look up a field by name. EnvelopeResolver is the Core-owned resolver for
+//	the `core.*` namespace — it reads ONLY the Envelope half of an Event and never the
+//	Payload (D3 payload opacity invariant).
 //
-//   WHAT IS NOT HERE:
-//     - HTTP/syslog/<custom> resolvers — owned by plugins (Group H in arxsentinel)
-//     - Compiled-plan dispatch over the resolver — evaluator concern (Group C)
-//     - Any non-stdlib dependency (D2)
+//	WHAT IS HERE:
+//	  - FieldResolver interface (D3 contract)
+//	  - EnvelopeResolver — Core-owned implementation for `core.*`
+//	  - resolveCore — internal dispatch table over Envelope fields
 //
-//   DEPENDENCY RULE:
-//     pkg/rule → stdlib only, plus sibling arx-core/pkg/plugin for the Event/Envelope
-//     boundary. The resolver itself reads only Envelope (a stdlib-friendly value struct)
-//     so it does not drag any plugin-side type into the engine.
+//	WHAT IS NOT HERE:
+//	  - HTTP/syslog/<custom> resolvers — owned by plugins (Group H in arxsentinel)
+//	  - Compiled-plan dispatch over the resolver — evaluator concern (Group C)
+//	  - Any non-stdlib dependency (D2)
 //
-//   CONCURRENCY:
-//     EnvelopeResolver is stateless and immutable-by-convention: zero fields, zero
-//     synchronization needed. The same instance may be shared across goroutines without
-//     coordination. This matches DECISION D4 (zero-alloc, safe-for-concurrent Eval).
-
+//	DEPENDENCY RULE:
+//	  pkg/rule → stdlib only, plus sibling arx-core/pkg/plugin for the Event/Envelope
+//	  boundary. The resolver itself reads only Envelope (a stdlib-friendly value struct)
+//	  so it does not drag any plugin-side type into the engine.
+//
+//	CONCURRENCY:
+//	  EnvelopeResolver is stateless and immutable-by-convention: zero fields, zero
+//	  synchronization needed. The same instance may be shared across goroutines without
+//	  coordination. This matches DECISION D4 (zero-alloc, safe-for-concurrent Eval).
 package rule
 
 import (

@@ -1,12 +1,12 @@
 // ========================== Module pkg/pluginregistry/registry ==========================
-//   Generic plugin-registry core. See doc.go for package-level contract.
 //
-//   This file is intentionally tiny: store + RWMutex + six methods.
-//   Anything that varies between the five host registries
-//   (Build signature, context, DI, nil-on-disabled, execplugin fallback,
-//   error formatting) lives in the host wrapper, NOT here.
-//   See Flow 070 / Phase 1.1, Decision 2 (2026-06-21 revision).
-
+//	Generic plugin-registry core. See doc.go for package-level contract.
+//
+//	This file is intentionally tiny: store + RWMutex + six methods.
+//	Anything that varies between the five host registries
+//	(Build signature, context, DI, nil-on-disabled, execplugin fallback,
+//	error formatting) lives in the host wrapper, NOT here.
+//	See Flow 070 / Phase 1.1, Decision 2 (2026-06-21 revision).
 package pluginregistry
 
 import (

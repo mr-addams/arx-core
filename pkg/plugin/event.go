@@ -1,21 +1,21 @@
 // ========================== pkg/plugin — Event (generic pipeline event) =================
-//   Event is the generic unit that downstream plugin sinks and executor queues
-//   will consume once the runtime migrates from concrete payload types to
-//   opaque payloads (Flow 083, Phases 3 and 5). It composes an Envelope
-//   (transport metadata, owned by the engine per P1) with a Payload (opaque
-//   plugin-owned data, per P2/P3). The runtime never inspects or interprets
-//   Payload; the owning plugin type-asserts it to its own type.
 //
-//   WHAT IS HERE:
-//     - Event — value struct {Envelope; Payload any}
+//	Event is the generic unit that downstream plugin sinks and executor queues
+//	will consume once the runtime migrates from concrete payload types to
+//	opaque payloads (Flow 083, Phases 3 and 5). It composes an Envelope
+//	(transport metadata, owned by the engine per P1) with a Payload (opaque
+//	plugin-owned data, per P2/P3). The runtime never inspects or interprets
+//	Payload; the owning plugin type-asserts it to its own type.
 //
-//   WHAT IS NOT HERE:
-//     - Envelope transport fields — lives in envelope.go
-//     - Concrete payload types — belong to plugins, never to pkg/plugin
+//	WHAT IS HERE:
+//	  - Event — value struct {Envelope; Payload any}
 //
-//   DEPENDENCY RULE:
-//     pkg/plugin → stdlib only.
-
+//	WHAT IS NOT HERE:
+//	  - Envelope transport fields — lives in envelope.go
+//	  - Concrete payload types — belong to plugins, never to pkg/plugin
+//
+//	DEPENDENCY RULE:
+//	  pkg/plugin → stdlib only.
 package plugin
 
 // Event is the generic pipeline event that Sink.Write and Executor.Pop will

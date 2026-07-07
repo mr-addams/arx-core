@@ -1,19 +1,19 @@
 // ========================== pkg/parser — json_fields_config.go ============================
-//   Pure DTO: nginx JSON log field name mapping.
 //
-//   WHAT IS HERE:
-//     - JSONFieldsConfig — maps LogEntry fields to actual JSON key names in nginx log.
+//	Pure DTO: nginx JSON log field name mapping.
 //
-//   WHAT IS NOT HERE:
-//     - Parser logic (parser.go, combined.go, json.go, regex.go, profiles.go).
-//     - Methods or behavior — this is a passive data carrier.
+//	WHAT IS HERE:
+//	  - JSONFieldsConfig — maps LogEntry fields to actual JSON key names in nginx log.
 //
-//   Decision 9 (DECISIONS.md, Flow 074): relocated from internal/sys/config to pkg/parser
-//   so json.go can move to Core (pkg/) without internal/ dependencies. internal/sys/config
-//   keeps a type alias `type JSONFieldsConfig = parser.JSONFieldsConfig` for backward
-//   compatibility — composite-literal call-sites (e.g. JSONFields: JSONFieldsConfig{...})
-//   remain valid (Go spec: alias types are interchangeable).
-
+//	WHAT IS NOT HERE:
+//	  - Parser logic (parser.go, combined.go, json.go, regex.go, profiles.go).
+//	  - Methods or behavior — this is a passive data carrier.
+//
+//	Decision 9 (DECISIONS.md, Flow 074): relocated from internal/sys/config to pkg/parser
+//	so json.go can move to Core (pkg/) without internal/ dependencies. internal/sys/config
+//	keeps a type alias `type JSONFieldsConfig = parser.JSONFieldsConfig` for backward
+//	compatibility — composite-literal call-sites (e.g. JSONFields: JSONFieldsConfig{...})
+//	remain valid (Go spec: alias types are interchangeable).
 package parser
 
 // JSONFieldsConfig maps LogEntry fields to the actual JSON key names in the nginx log.

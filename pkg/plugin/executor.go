@@ -1,30 +1,30 @@
 // ========================== pkg/plugin — Executor interface ==============================
-//   Executor enforces actions triggered by threat events (e.g., block IPs via external API).
 //
-//   WHAT IS HERE:
-//     EventSource  — minimal consumer interface (Pop) to avoid circular imports.
-//     ExecutorStats — generic counters shared by all Executor implementations.
-//     Executor      — public interface: Name, EventQueue, Close, Stats.
+//	Executor enforces actions triggered by threat events (e.g., block IPs via external API).
 //
-//   WHAT IS NOT HERE:
-//     Executor implementations live in their own packages (with exec as the generic fallback).
-//     Registry (pkg/executor/registry.go) — separate package.
+//	WHAT IS HERE:
+//	  EventSource  — minimal consumer interface (Pop) to avoid circular imports.
+//	  ExecutorStats — generic counters shared by all Executor implementations.
+//	  Executor      — public interface: Name, EventQueue, Close, Stats.
 //
-//   DISTINCTION FROM SINK:
-//     Sink is passive (write event to a destination).
-//     Executor is active and stateful: it may hold a ban list, manage TTL timers,
-//     call external APIs with retry logic, and auto-reverse actions (auto-unban).
-//     Mixing the two would leak executor-specific state into the Sink interface.
+//	WHAT IS NOT HERE:
+//	  Executor implementations live in their own packages (with exec as the generic fallback).
+//	  Registry (pkg/executor/registry.go) — separate package.
 //
-//   Run is called in its own goroutine. The source is an EventSource — typically a
-//   queue.Queue from pkg/executor/queue but defined here as an interface to avoid
-//   circular imports (pkg/executor/queue imports pkg/plugin for Event, so plugin
-//   cannot import queue back).
+//	DISTINCTION FROM SINK:
+//	  Sink is passive (write event to a destination).
+//	  Executor is active and stateful: it may hold a ban list, manage TTL timers,
+//	  call external APIs with retry logic, and auto-reverse actions (auto-unban).
+//	  Mixing the two would leak executor-specific state into the Sink interface.
 //
-//   Phase 2.2 (Flow 083 / RESOLVED-Q9): EventSource.Pop returns the generic
-//   *plugin.Event. Executor implementations type-assert Event.Payload to their
-//   product-owned type (typically *product.ThreatEvent) inside Run.
-
+//	Run is called in its own goroutine. The source is an EventSource — typically a
+//	queue.Queue from pkg/executor/queue but defined here as an interface to avoid
+//	circular imports (pkg/executor/queue imports pkg/plugin for Event, so plugin
+//	cannot import queue back).
+//
+//	Phase 2.2 (Flow 083 / RESOLVED-Q9): EventSource.Pop returns the generic
+//	*plugin.Event. Executor implementations type-assert Event.Payload to their
+//	product-owned type (typically *product.ThreatEvent) inside Run.
 package plugin
 
 import "context"

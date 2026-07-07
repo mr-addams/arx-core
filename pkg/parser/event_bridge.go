@@ -1,44 +1,44 @@
 // ========================== pkg/parser — LogEntry ↔ Event bridge ==========================
-//   Single conversion point between parser-owned LogEntry and the generic
-//   plugin.Event that downstream runtime stages will adopt (Flow 083, Phase 2).
 //
-//   WHAT IS HERE:
-//     - WrapLogEntry   — produces *plugin.Event carrying LogEntry as Payload
-//     - UnwrapLogEntry — recovers *LogEntry from *plugin.Event via type assertion
+//	Single conversion point between parser-owned LogEntry and the generic
+//	plugin.Event that downstream runtime stages will adopt (Flow 083, Phase 2).
 //
-//   WHAT IS NOT HERE:
-//     - Parsing logic (combined.go, json.go)
-//     - Product-specific event construction (ThreatEvent wrappers, scoring step)
+//	WHAT IS HERE:
+//	  - WrapLogEntry   — produces *plugin.Event carrying LogEntry as Payload
+//	  - UnwrapLogEntry — recovers *LogEntry from *plugin.Event via type assertion
 //
-//   DEPENDENCY RULE:
-//     pkg/parser → pkg/plugin (Event/Envelope) + stdlib only.
+//	WHAT IS NOT HERE:
+//	  - Parsing logic (combined.go, json.go)
+//	  - Product-specific event construction (ThreatEvent wrappers, scoring step)
 //
-//   Why a dedicated bridge file:
-//     LogEntry is parser-owned (P2: models live with their owning plugins);
-//     Event is the generic transport envelope (P1/P3). Every stage that moves
-//     LogEntry across the runtime boundary MUST funnel through Wrap/Unwrap so
-//     Payload convention (*LogEntry) is enforced in exactly one place. This
-//     keeps the type-assertion contract uniform across source emitters, product
-//     detectors, product processors and sinks.
+//	DEPENDENCY RULE:
+//	  pkg/parser → pkg/plugin (Event/Envelope) + stdlib only.
 //
-//   Envelope ownership (per Phase 2 godoc contract):
-//     The caller of WrapLogEntry is responsible for filling the Envelope fields
-//     that identify the event transport:
-//       - Source     — origin descriptor (e.g. "file:/var/log/app/events.log")
-//       - SourceType — origin transport class ("file", "stdin", "http", ...)
-//       - Stream     — pipeline stream name (StreamSpec.Name)
-//       - Timestamp  — source observation time (NOT construction time)
-//     Level MUST be left empty at Wrap time. Level is an opaque severity tag
-//     populated later by the downstream scoring step, so it is the
-//     downstream scoring step's responsibility to assign
-//     event.Envelope.Level on the wrapped Event, never WrapLogEntry's.
+//	Why a dedicated bridge file:
+//	  LogEntry is parser-owned (P2: models live with their owning plugins);
+//	  Event is the generic transport envelope (P1/P3). Every stage that moves
+//	  LogEntry across the runtime boundary MUST funnel through Wrap/Unwrap so
+//	  Payload convention (*LogEntry) is enforced in exactly one place. This
+//	  keeps the type-assertion contract uniform across source emitters, product
+//	  detectors, product processors and sinks.
 //
-//   Payload shape:
-//     Both Wrap and Unwrap agree on the single canonical form: Payload is
-//     always *LogEntry (pointer). Use that form uniformly — storing a value
-//     type or a different concrete pointer will fail the Unwrap assertion
-//     deliberately (fail-fast, RESOLVED-Q3b).
-
+//	Envelope ownership (per Phase 2 godoc contract):
+//	  The caller of WrapLogEntry is responsible for filling the Envelope fields
+//	  that identify the event transport:
+//	    - Source     — origin descriptor (e.g. "file:/var/log/app/events.log")
+//	    - SourceType — origin transport class ("file", "stdin", "http", ...)
+//	    - Stream     — pipeline stream name (StreamSpec.Name)
+//	    - Timestamp  — source observation time (NOT construction time)
+//	  Level MUST be left empty at Wrap time. Level is an opaque severity tag
+//	  populated later by the downstream scoring step, so it is the
+//	  downstream scoring step's responsibility to assign
+//	  event.Envelope.Level on the wrapped Event, never WrapLogEntry's.
+//
+//	Payload shape:
+//	  Both Wrap and Unwrap agree on the single canonical form: Payload is
+//	  always *LogEntry (pointer). Use that form uniformly — storing a value
+//	  type or a different concrete pointer will fail the Unwrap assertion
+//	  deliberately (fail-fast, RESOLVED-Q3b).
 package parser
 
 import (
