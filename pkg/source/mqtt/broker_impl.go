@@ -24,6 +24,7 @@ package mqtt
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"sync"
 	"time"
@@ -161,10 +162,14 @@ func NewBroker(ctx context.Context, out chan<- *plugin.Event, cfg *parsedConfig,
 // the bounded wait is a one-shot concession to in-flight events, not
 // a queue with backpressure-resume semantics.
 //
-// TLS support (cfg.tlsCert / cfg.tlsKey) is a Phase 5.12 follow-up; for
-// now Serve refuses to start when TLS is configured and surfaces a clear
-// error rather than silently downgrading to plain TCP. This keeps the
-// security posture honest during incremental delivery.
+// TLS (cfg.tlsCert / cfg.tlsKey, Decision 12): when set, buildTLSConfig
+// constructs a *tls.Config carrying the server's cert+key and installs it
+// on listeners.Config.TLSConfig. mochi-mqtt's own listeners/tcp.go picks
+// tls.Listen over net.Listen internally based on whether TLSConfig is nil
+// — the same listeners.NewTCP constructor handles both cases, there is no
+// separate TLS listener type to wire in. The broker only proves ITS OWN
+// identity to connecting clients; it does not require a client
+// certificate (no mTLS-in, no CA parameter here — see buildTLSConfig).
 func (b *Broker) Serve(ctx context.Context, listenAddr string, tlsCert, tlsKey string) error {
 	if b == nil || b.server == nil {
 		// Defensive: stub-mode Broker{} has no server. This should not
@@ -174,17 +179,18 @@ func (b *Broker) Serve(ctx context.Context, listenAddr string, tlsCert, tlsKey s
 		// in the log rather than a nil-pointer panic.
 		return errBrokerDisabled
 	}
-	if tlsCert != "" || tlsKey != "" {
-		// Phase 5.12 deliverable — kept honest here so an operator
-		// who sets tls_cert in YAML today sees a clear error instead
-		// of a silently-plain-TCP listener.
-		return fmt.Errorf("mqtt: TLS listener support is not yet implemented in this build (Phase 5.12)")
-	}
 
 	cfg := listeners.Config{
 		Type:    "tcp",
 		ID:      "arx-core-broker-tcp",
 		Address: listenAddr,
+	}
+	if tlsCert != "" || tlsKey != "" {
+		tlsConfig, err := buildTLSConfig(tlsCert, tlsKey)
+		if err != nil {
+			return fmt.Errorf("mqtt: tls config: %w", err)
+		}
+		cfg.TLSConfig = tlsConfig
 	}
 	if err := b.server.AddListener(listeners.NewTCP(cfg)); err != nil {
 		return fmt.Errorf("mqtt: failed to add TCP listener on %s: %w", listenAddr, err)
@@ -250,6 +256,21 @@ func (b *Broker) Serve(ctx context.Context, listenAddr string, tlsCert, tlsKey s
 	// returned.
 	<-serveErr
 	return ctx.Err()
+}
+
+// buildTLSConfig constructs a *tls.Config from a server certificate/key
+// pair for the broker's listener. Unlike pkg/sink/loki and pkg/sink/mqtt's
+// buildTLSConfig (Task 9.3 / 9.9), there is no caCert parameter here: the
+// broker only needs to prove ITS OWN identity to connecting clients
+// (server cert+key) — it does not require client certificates (no mTLS-in
+// requirement). Adding a CA/mTLS-in requirement is explicitly out of scope
+// (Decision 12).
+func buildTLSConfig(tlsCert, tlsKey string) (*tls.Config, error) {
+	cert, err := tls.LoadX509KeyPair(tlsCert, tlsKey)
+	if err != nil {
+		return nil, fmt.Errorf("load server cert/key: %w", err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{cert}}, nil
 }
 
 // Close stops the embedded broker, releases the listener, and is idempotent.
