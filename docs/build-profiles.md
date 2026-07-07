@@ -374,6 +374,45 @@ import (
 go build -tags "arx_tag loki" ./...
 ```
 
+### 6.6 The same pattern for `pkg/sink/splunk` and `pkg/sink/datadog`
+
+Flow 010's two sinks follow §6.5's example exactly — neither needs a
+library-internal build tag either (both are plain stdlib `net/http`
+clients, same as Loki):
+
+`profiles/splunk.yaml`:
+
+```yaml
+name: splunk
+description: "Splunk HEC-only egress: a source of your choice, batched HTTP push to Splunk."
+plugins:
+  sources:
+    - name: syslog
+      module: arx-core
+  sinks:
+    - name: splunk
+      module: arx-core
+```
+
+`profiles/datadog.yaml`:
+
+```yaml
+name: datadog
+description: "Datadog Logs-only egress: a source of your choice, batched HTTP push to Datadog."
+plugins:
+  sources:
+    - name: syslog
+      module: arx-core
+  sinks:
+    - name: datadog
+      module: arx-core
+```
+
+```bash
+go build -tags "arx_tag splunk" ./...
+go build -tags "arx_tag datadog" ./...
+```
+
 ---
 
 ## 7. Build commands

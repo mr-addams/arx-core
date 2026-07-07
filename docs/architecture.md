@@ -221,7 +221,40 @@ diagram, generalised beyond the `mqtt` example shown there).
   compiled in behind the ordinary host-level `arx_tag` profile
   mechanism (§10 in `docs/build-profiles.md`).
 
-### 9.5 Chain vs TransportQueue — when to use which
+### 9.5 `pkg/sink/splunk` and `pkg/sink/datadog` — two more batched HTTP push egresses
+
+Flow 010 adds two more standalone terminal sinks with the exact same
+shape as `pkg/sink/loki` (§9.4): buffered `Write` calls, a
+size-or-timer-triggered flush, a final flush in `Close()`, stdlib
+`net/http` only, real TLS/mTLS wiring, no build tag. Both plug into the
+same fan-out point in §9.3's diagram as `pkg/sink/loki` does.
+
+- **`pkg/sink/splunk`** — `Sink` plugin, registered as `"splunk"`.
+  POSTs to `{splunk_url}/services/collector/event` (Splunk HTTP Event
+  Collector, JSON mode). Each batch is a concatenation of N JSON event
+  objects with no wrapping array — HEC's own "event-stream" framing,
+  distinct from Loki's `{"streams":[...]}` envelope. The per-event
+  `time` field is a JSON **number** (fractional unix-epoch seconds),
+  the opposite of Loki's mandatory JSON **string** timestamp. Auth is
+  the literal `Authorization: Splunk <token>` header.
+- **`pkg/sink/datadog`** — `Sink` plugin, registered as `"datadog"`.
+  POSTs to `{datadog_url}/api/v2/logs` (Datadog Logs API v2). Each
+  batch is a top-level JSON **array** of log objects — a third distinct
+  framing, different from both Loki's envelope and Splunk's
+  concatenated objects. The optional `timestamp` field (milliseconds)
+  is omitted entirely when the source event has no timestamp, rather
+  than sent as zero. Auth is the custom `DD-API-KEY` header (not
+  `Authorization`). `datadog_url` must be the operator's correct
+  regional intake URL — see `pkg/sink/datadog/README.md`'s regional
+  table; picking the wrong region is a real, silent footgun.
+
+Reading all three sinks' READMEs together (`pkg/sink/loki`,
+`pkg/sink/splunk`, `pkg/sink/datadog`) makes the fleet's three distinct
+wire framings and three distinct timestamp-encoding conventions
+explicit — a deliberate design surface (no shared "generic batch sink"
+abstraction was introduced across them; each is self-contained).
+
+### 9.6 Chain vs TransportQueue — when to use which
 
 The two composition mechanisms in arx-core solve **different** problems at **different** scales. They are orthogonal, not interchangeable.
 
