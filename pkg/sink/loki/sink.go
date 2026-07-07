@@ -197,7 +197,8 @@ func (s *Sink) flush(ctx context.Context) error {
 }
 
 // buildPushBody constructs the Loki push API JSON body:
-//   {"streams":[{"stream": labels, "values": [["<ts_nano_str>", "<line>"], ...]}]}
+//
+//	{"streams":[{"stream": labels, "values": [["<ts_nano_str>", "<line>"], ...]}]}
 func buildPushBody(labels map[string]string, lines []logLine) ([]byte, error) {
 	values := make([][]string, 0, len(lines))
 	for _, l := range lines {
