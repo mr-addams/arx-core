@@ -103,10 +103,21 @@ type LineParser interface {
 // RetryInterval specifies the delay between retry attempts (used by file watchers, etc.).
 // LogFn is an optional logging function; sources use it for operational logs.
 // If LogFn is nil, sources should not log.
+//
+// Extra carries source-type-specific dependencies that do not belong in this
+// generic struct (this package imports only pkg/plugin, pkg/pluginregistry
+// and stdlib — see the DEPENDENCY RULE above, so it cannot hold a concrete
+// type owned by, e.g., pkg/source/mqtt). A source's factory type-asserts
+// Extra to whatever shape it defines and documents (see
+// pkg/source/mqtt/hooks.go's BrokerHooks for the mqtt broker's use of this
+// field: injecting a custom Authenticator/ACLChecker). nil is always a
+// valid value — every source's factory must fall back to its neutral
+// default when Extra is nil or not the expected type.
 type BuildOptions struct {
 	Parser        LineParser
 	RetryInterval time.Duration
 	LogFn         func(tag, msg, level string) // nil is allowed
+	Extra         any
 }
 
 // Factory — constructor function for a named source.

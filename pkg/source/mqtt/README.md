@@ -76,10 +76,17 @@ still applies.
 
 - **Ingest-only ACL by default** (Decision 3). `DefaultIngestOnlyACL.CheckSubscribe`
   returns `false` unconditionally; `CheckPublish` returns `true`. A host
-  that wants a different policy implements `pkg/source/mqtt.ACLChecker`
-  and supplies it via the source factory. The broker still serves
-  internal `$SYS` topics for `mochi-mqtt`'s own stats publishing —
-  these are not subject to the ACL hook.
+  that wants a different policy (e.g. allowing SUBSCRIBE on an egress
+  topic namespace for real external consumers) implements
+  `pkg/source/mqtt.ACLChecker` (and, if needed, `Authenticator`) and
+  passes both via `&mqtt.BrokerHooks{Auth: ..., ACL: ...}` in
+  `pkgsource.BuildOptions.Extra` when calling `pkgsource.Build("mqtt",
+  cfg, opts)` — see `hooks.go`'s `BrokerHooks` doc-comment and
+  `examples/mqtt-aggregator/main.go` for a worked example (its consumers
+  need SUBSCRIBE on the `out/*` topics the demo republishes to). Leaving
+  `Extra` nil, or a `*BrokerHooks` field nil, keeps the neutral default.
+  The broker still serves internal `$SYS` topics for `mochi-mqtt`'s own
+  stats publishing — these are not subject to the ACL hook.
 - **Block-in-hook backpressure** (Decision 7 / D-7). `OnPublish` performs
   a blocking `out <- ev` with no `default:` arm. A slow downstream
   back-pressures the publisher goroutine only — every other client keeps
@@ -215,7 +222,7 @@ pkg/source/mqtt/
 ├── broker_impl.go         # *Broker wrapper, NewBroker + Serve. Build-tag `with_mqtt_broker`.
 ├── broker_impl_stub.go    # Stub for default builds. Build-tag `!with_mqtt_broker`.
 ├── broker_test.go         # Default-build tests (uses stub). Build-tag `!with_mqtt_broker`.
-├── hooks.go               # Authenticator / ACLChecker / DefaultIngestOnlyACL. Build-tag-free.
+├── hooks.go               # Authenticator / ACLChecker / DefaultIngestOnlyACL / BrokerHooks. Build-tag-free.
 ├── acl_hook.go            # mochi-mqtt hook: auth/ACL/rate-limit + OnPublish + OnWillSent.
 │                          # Build-tag `with_mqtt_broker`.
 ├── acl_hook_test.go       # Tagged-build tests for the hook. Build-tag `with_mqtt_broker`.
@@ -223,7 +230,8 @@ pkg/source/mqtt/
 ├── config.go              # parsedConfig + parseConfig. Build-tag-free.
 ├── config_test.go         # Tests for config parsing. Build-tag-free.
 ├── manifest.go            # Plugin Manifest. Build-tag-free.
-└── register.go            # init() registration under "mqtt". Build-tag-free.
+├── register.go            # init() registration under "mqtt"; BrokerHooks wiring. Build-tag-free.
+└── register_test.go       # Tests for the BrokerHooks → BrokerSource wiring. Build-tag-free.
 ```
 
 ## Threat Model Summary
