@@ -231,6 +231,26 @@ on its own. A recognised fingerprint whose tag matches none of the three is
 a **ratchet-desync hard-reject** — the fingerprint-keyed replacement for the
 old host-keyed TOFU mismatch signal.
 
+First-contact recovery: on the very first session a side that commits its
+ratchet seeds **both** slots — `previous = mesh PairingSecret`,
+`current = HKDF(mesh)` — via `seedPairingSecret`, and the no-ratchet side
+additionally accepts `HKDF(mesh)` as a candidate. This exists because an
+interrupted first pairing (the connection drops between the two sides'
+commits) can leave one side holding `{previous:"", current:HKDF(mesh)}` and
+the other holding nothing; without this neither side could ever accept the
+other's proof again. The consequence is that the mesh `PairingSecret` must be
+retained in the known-nodes file (0600) until the next successful session,
+because it is the value that lets a stranded first-contact peer be
+recognised a second time.
+
+An additional legacy case is when the COMMITTING side itself is left with
+`{previous:"", current:HKDF(mesh)}` — its empty previous slot matches none of
+the three candidates and rejects the record-less peer's mesh proof forever, so
+the mutual challenge heals that empty previous slot to the mesh secret whenever
+`current == HKDF(mesh)`; **BOTH** sides must run this heal, because the
+record-less peer heals its own side as a first-contact seed and only with both
+sides healed do the two records converge (see `pairing_first_contact_test.go`).
+
 ### Fingerprint Cross-Check (`PeerConfig.Fingerprint`)
 
 An operator-declared expectation of a SPECIFIC peer identity, independent

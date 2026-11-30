@@ -72,6 +72,9 @@ func runPull(ctx context.Context, cfg *parsedConfig, adapter adapters.Adapter, o
 			}
 
 			for _, record := range records {
+				// LinesRead counts every record received from the source, once per
+				// record, BEFORE parsing — so a record the parser rejects still counts.
+				atomic.AddInt64(&counters.linesRead, 1)
 				entry, ok := par.Parse(record.RawLine)
 				if !ok {
 					atomic.AddInt64(&counters.parseErrors, 1)
@@ -86,7 +89,6 @@ func runPull(ctx context.Context, cfg *parsedConfig, adapter adapters.Adapter, o
 				})
 				select {
 				case out <- ev:
-					atomic.AddInt64(&counters.linesRead, 1)
 				default:
 					// Non-blocking send — drop if channel is full.
 					atomic.AddInt64(&counters.dropped, 1)

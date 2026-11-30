@@ -62,10 +62,13 @@ func NewStdinSourceWithReader(r io.Reader, p parser.Parser, logFn func(tag, msg,
 	}
 }
 
+// Name returns the source name ("stdin").
 func (s *StdinSource) Name() string { return s.name }
 
+// Close is a no-op for stdin: there is no resource to release.
 func (s *StdinSource) Close() error { return nil }
 
+// Stats returns operational counters for this source: lines read, parse errors, and dropped events.
 func (s *StdinSource) Stats() plugin.SourceStats {
 	return plugin.SourceStats{
 		LinesRead:   s.linesRead.Load(),
@@ -108,7 +111,10 @@ func (s *StdinSource) Run(ctx context.Context, out chan<- *plugin.Event) error {
 			entry, parsed := s.parser.Parse(line)
 			if !parsed {
 				s.parseErrors.Add(1)
-				s.logFn("PARSER", fmt.Sprintf("stdin source: skipping malformed line: %.80s", line), "debug")
+				// WHY %.80q not %.80s: the line is attacker-controlled input. %q quotes
+				// and escapes control bytes (e.g. 0x1b ANSI escapes) so they cannot forge
+				// log output; precision .80 bounds the message length.
+				s.logFn("PARSER", fmt.Sprintf("stdin source: skipping malformed line: %.80q", line), "debug")
 				continue
 			}
 			ev := parser.WrapLogEntry(entry, plugin.Envelope{

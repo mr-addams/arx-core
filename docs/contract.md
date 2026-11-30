@@ -180,11 +180,14 @@ type MetricsCallbacks struct {
     RecordInputLine   func(streamName, pipelineName, sourceName, sourceType string)
     RecordDetectorHit func(streamName, pipelineName, moduleName string)
     RecordOutputEvent func(streamName, pipelineName, sinkName string)
-    UpdateGauges      func(streamName, pipelineName string, trackedIPs, suspicious int64)
+    UpdateGauges      func(streamName, pipelineName string, processed, events int64)
+    UpdateSourceStats func(streamName, pipelineName, sourceName string, stats plugin.SourceStats)
 }
 ```
 
 **Nil-safe contract**: every call from the engine **must** be guarded by `if cb != nil && cb.<Field> != nil`. A Product that registers no metrics at all is fine; a Product that registers `MetricsCallbacks` but leaves one field nil is also fine.
+
+**Goroutine**: `UpdateGauges` and `UpdateSourceStats` run in the **stats goroutine**, concurrently with the pipeline goroutine — implementations must be concurrency-safe. The engine calls `RecordLine`, `RecordThreat`, and `RecordOutputEvent` in the **pipeline goroutine** (from `dispatchEntry`). `RecordInputLine` is **not** called by the engine today (reserved for future stages); `RecordDetectorHit` is called by the **Product** from inside its own `Process` / `Build` closures, never by the engine. All engine-called callbacks are called **synchronously**; implementations must be non-blocking (atomic counters are typical).
 
 Callback semantics:
 
@@ -193,9 +196,29 @@ Callback semantics:
 - `RecordThreat` — fires only when `action.Payload != nil`, carrying `action.Payload.Envelope.Level` (e.g. `"THREAT"`, `"WARN"`).
 - `RecordDetectorHit` — Product calls this from inside its own `Process` / `Build` closures when a specific detector module fires; the engine itself does not invoke it.
 - `RecordOutputEvent` — fires after each successful `sink.Write` (one event per sink that succeeded).
-- `UpdateGauges` — fired periodically from the stats goroutine with the latest `processedCount` and `eventCount` snapshots; Product-typed metrics register Prometheus gauges here.
+- `UpdateGauges` — fired periodically from the stats goroutine with the pipeline's **cumulative** `processed` (lines processed since the pipeline started) and `events` (THREAT events since the pipeline started). It is **never** a count of tracked IPs — trackers belong to Product, not core-runtime. Product-typed metrics register Prometheus gauges here.
+- `UpdateSourceStats` — fired once per source per stats report with that source's cumulative counters (`plugin.SourceStats`: `LinesRead`, `ParseErrors`, `Dropped`). Totals are cumulative and **do not go backwards** when a source restarts its own counters from zero (e.g. after a SIGHUP reload) — the engine folds the previous total into a baseline before continuing.
 
-All callbacks are called **synchronously** in the pipeline goroutine. Implementations must be non-blocking (atomic counters are typical).
+**The `[STATS]` line.** Every stats report emits one structured log line with the tag `STATS`:
+
+```
+stream %q pipeline %q processed=<N> events=<N> parse_errors=<N> dropped=<N>
+```
+
+- `processed` — cumulative lines processed by the pipeline (the same value passed to `UpdateGauges`).
+- `events` — cumulative THREAT events (the same value passed to `UpdateGauges`).
+- `parse_errors` — cumulative parse errors across all sources in the pipeline.
+- `dropped` — cumulative dropped entries across all sources.
+
+**Final report at pipeline end.** The stats goroutine does **not** stop on `ctx.Done()`; it stops when the pipeline ends (after the drain) and makes **one** final report. This matters for short stdin runs that end before the first tick and would otherwise never report.
+
+**Parse-failure warning rule.** For each source, the engine judges it on **its own counters since the last counter reset** (`ParseErrors` and `LinesRead` from the latest `Stats()` snapshot), not on the cumulative totals reported to `UpdateSourceStats`. If the parse-failure count is **≥ 20** **and** parse errors are **≥ 90%** of the lines read from that source, the engine logs a `STATS` line at level `"warning"`:
+
+```
+stream %q pipeline %q: source %q: <failed> of <lines> lines failed to parse, check that the input format matches the configured parser
+```
+
+The same source is re-warned only when its failure count grows by a factor of **10** past the last warning, so a slowly rising rate is not spammed every tick. When a source restarts its own counters from zero (e.g. after a SIGHUP reload), it is **judged afresh** — the re-warn guard resets, so the first report that clears the thresholds after a restart warns again.
 
 ### 10. `PipelineSpec` (struct)
 

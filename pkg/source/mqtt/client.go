@@ -36,10 +36,13 @@
 //	  the part that needs the run-context, so Run is the right place.
 //
 //	STATS COUNTERS:
-//	  Identical pattern to broker.go (Decision 7 — block-on-full, not drop).
-//	  Dropped is intentionally absent from the struct. LinesRead counts
-//	  successfully delivered PUBLISH packets; ParseErrors counts malformed
-//	  payloads we rejected inside the message handler (e.g. nil Packet).
+//	  LinesRead counts PUBLISH packets received from the broker — the
+//	  Client.received atomic, incremented once per non-nil packet in
+//	  handleMessage. ParseErrors and Dropped stay 0 by design: the
+//	  transport passes raw bytes and never parses them — decoding
+//	  happens in a downstream decode-processor (Phase 8), not here.
+//	  Dropped is absent because Decision 7 mandates block-on-full, not
+//	  drop.
 //
 //	BACKPRESSURE — SCALE-WISE DIFFERENT FROM BROKER:
 //	  Decision 7 / D-7 mandates block-in-hook backpressure (no `default:`
@@ -84,13 +87,17 @@ import (
 )
 
 // clientSource is the plugin.Source adapter for mode="client". Mirrors the
-// BrokerSource shape (parsed config, atomic counters, lazy *Client, lazy
-// error) so dispatch in register.go reads symmetrically.
+// BrokerSource shape (parsed config, atomic-initialised *Client, lazy error)
+// so dispatch in register.go reads symmetrically.
 //
 // The struct owns NO broker-library state directly — *Client wraps the
 // autopaho ConnectionManager so unit tests can construct a *ClientSource
 // with a stub *Client and exercise Close / Stats without ever touching
 // the network.
+//
+// Operational counters (LinesRead) live on *Client, not here: the client
+// is built lazily inside Run, so the source cannot own a counter the
+// client did not create. The source reads it back via s.client.Load().
 type clientSource struct {
 	cfg *parsedConfig
 
@@ -110,12 +117,6 @@ type clientSource struct {
 	clientOnce sync.Once
 	client     atomic.Pointer[Client]
 	clientErr  error
-
-	// counters holds operational counters for Stats(). See the
-	// sourceCounters comment in broker.go for the Dropped-by-design
-	// rationale — the same applies here, with the backpressure
-	// distinction documented at the package level above.
-	counters sourceCounters
 }
 
 // newClientSource builds the source for a client-mode parsed config. The
@@ -145,13 +146,24 @@ func (s *clientSource) Manifest() plugin.Manifest {
 
 // Stats returns a point-in-time snapshot of the operational counters.
 // Safe to call concurrently with Run; the atomic loads give a race-free
-// read. Dropped is hard-wired to 0 (Decision 7) — see sourceCounters
-// in broker.go for the rationale (the client-mode backpressure comment
-// at the top of this file documents the scale-wise distinction).
+// read.
+//
+// LinesRead is sourced from Client.received — the count of PUBLISH
+// packets the client has received. The client is stored only after
+// NewClient returns, so we read s.client.Load() (0 if nil). Messages
+// counted before the client is stored are still counted in
+// Client.received, so nothing is lost. ParseErrors and Dropped stay 0
+// by design: the transport passes raw bytes and never parses them
+// (decoding happens downstream), and Decision 7 mandates block-on-full
+// rather than drop.
 func (s *clientSource) Stats() plugin.SourceStats {
+	c := s.client.Load()
+	if c == nil {
+		return plugin.SourceStats{}
+	}
 	return plugin.SourceStats{
-		LinesRead:   s.counters.linesRead.Load(),
-		ParseErrors: s.counters.parseErrors.Load(),
+		LinesRead:   c.received.Load(),
+		ParseErrors: 0,
 		Dropped:     0,
 	}
 }
@@ -227,9 +239,18 @@ type Client struct {
 	out chan<- *plugin.Event
 
 	// cfg is the parsed client-mode config, kept so Close / Serve
-	// can name the source for log output. Counters are owned by
-	// clientSource above; this struct is pure network plumbing.
+	// can name the source for log output.
 	cfg *parsedConfig
+
+	// received counts PUBLISH packets received from the broker — the
+	// single source of truth for Stats().LinesRead. Incremented once
+	// per non-nil packet in handleMessage, before emitClientEvent, so
+	// a message counts even if the downstream send is interrupted by
+	// shutdown (the ctx.Done() arm of emitClientEvent). This is owned
+	// by Client, not clientSource, because the client is constructed
+	// inside Run and the source cannot see a counter it did not
+	// create; the source reads it back via s.client.Load().received.
+	received atomic.Int64
 
 	// closeOnce guards cm.Disconnect. Disconnect itself is safe to
 	// call multiple times (it cancels an internal context and waits
@@ -431,12 +452,14 @@ func (c *Client) handleMessage(pr paho.PublishReceived) {
 	}
 	if pr.Packet == nil {
 		// Defensive: a nil Packet would NPE on .Topic /
-		// .Payload. The counter increment is best-effort;
-		// we may not have a real Source wired up in a
-		// future test-only path, in which case the
-		// increment is on a zero atomic and harmless.
+		// .Payload. Nothing to count — no packet arrived.
 		return
 	}
+	// Count the received packet before emitting: a message counts
+	// even if the downstream send is interrupted by shutdown (the
+	// ctx.Done() arm of emitClientEvent), so the gauge reflects
+	// "received from the broker", not "delivered downstream".
+	c.received.Add(1)
 	emitClientEvent(c.out, c.ctx, pr.Packet, c.cfg.clientID)
 }
 

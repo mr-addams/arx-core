@@ -47,10 +47,17 @@ import (
 //
 //	into EventContext.PipelineIdx. Duplicated for convenient iteration without a zip.
 type PipelineSpec struct {
-	Name    string
-	Idx     int
+	// Name is the stable identifier of this pipeline, used in logs and metrics (pipeline_name axis).
+	Name string
+	// Idx is the position of this pipeline within StreamSpec.Pipelines (0..len-1); it is propagated
+	// into EventContext.PipelineIdx and duplicated for convenient iteration without a zip.
+	Idx int
+	// Sources is the array of already ASSEMBLED plugin.Source values (Product assembled them via builder.go;
+	// runtime does not build them). The array allows multiple sources — merge logic for n sources lives in Phase 2.
 	Sources []plugin.Source
-	Sinks   []plugin.Sink
+	// Sinks is the array of already ASSEMBLED plugin.Sink values. Every event payload is written to ALL sinks (fan-out);
+	// order does not matter.
+	Sinks []plugin.Sink
 }
 
 // ++++++++++++++++++++++++++ StreamSpec — parameters of one stream ++++++++++++++++++++++++
@@ -76,10 +83,19 @@ type PipelineSpec struct {
 //	not product config. Product reads YAML and BUILDS StreamSpec from primitives
 //	(see DECISIONS.md).
 type StreamSpec struct {
-	Name            string
-	TrackerGroup    string
-	BufferSize      int
+	// Name is the stable identifier of this stream, used in logs and metrics.
+	Name string
+	// TrackerGroup is the tracker group name for the tracker pool (Phase 2: scoring pool).
+	// Supplied by Product; runtime does not interpret it.
+	TrackerGroup string
+	// BufferSize is the capacity of the merged source channel (chan *plugin.Event); 0 means the engine default.
+	// Small values drop events sooner when processing lags; large values trade memory.
+	BufferSize int
+	// ShutdownTimeout is the max time for graceful shutdown of all stream goroutines.
 	ShutdownTimeout time.Duration
-	StatsInterval   time.Duration
-	Pipelines       []PipelineSpec
+	// StatsInterval is the period for the periodic stats log + gauge update; 0 defaults to 30s inside engine.Run.
+	// Added in Phase 2 — engine.Run needs an interval for the stats goroutine.
+	StatsInterval time.Duration
+	// Pipelines is the list of pipelines that start in parallel as part of the stream.
+	Pipelines []PipelineSpec
 }
