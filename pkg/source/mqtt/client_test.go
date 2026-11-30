@@ -466,7 +466,7 @@ func TestClient_NewClient_InvalidBrokerURL(t *testing.T) {
 // TestClient_HandleMessage_CountsReceived verifies that Client.handleMessage
 // increments Client.received once per non-nil packet and never for a nil
 // packet. Client.received is the source of truth for Stats().LinesRead on
-// the client side (G1).
+// the client side.
 func TestClient_HandleMessage_CountsReceived(t *testing.T) {
 	t.Parallel()
 
@@ -503,7 +503,7 @@ func TestClient_HandleMessage_CountsReceived(t *testing.T) {
 
 // TestClientSource_Stats_ReportsReceived verifies that a clientSource with a
 // stored *Client reports LinesRead from Client.received, and ParseErrors /
-// Dropped stay 0 (G1).
+// Dropped stay 0.
 func TestClientSource_Stats_ReportsReceived(t *testing.T) {
 	t.Parallel()
 
@@ -562,7 +562,7 @@ func TestClientSource_Stats_FreshSourceIsZero(t *testing.T) {
 // TestClient_HandleMessage_CountsEvenOnShutdown verifies that a received
 // packet is counted even when the downstream send is interrupted by a
 // cancelled context (the Decision 7 escape hatch). The gauge reflects
-// "received from the broker", not "delivered downstream" (G1).
+// "received from the broker", not "delivered downstream".
 func TestClient_HandleMessage_CountsEvenOnShutdown(t *testing.T) {
 	t.Parallel()
 

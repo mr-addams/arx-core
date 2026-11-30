@@ -349,7 +349,7 @@ func TestMQTTClient_ExternalBroker_PublishProducesEvent(t *testing.T) {
 
 	// Stats contract: Dropped is hard-wired to 0 (Decision 7 — block,
 	// not drop). LinesRead counts PUBLISH packets received from the
-	// broker (G1) — the OnPublishReceived callback now increments
+	// broker — the OnPublishReceived callback now increments
 	// Client.received before emitClientEvent, so after we have
 	// received this one event the source must report LinesRead == 1.
 	// Poll briefly: the increment races the event delivery, so allow
@@ -367,7 +367,7 @@ func TestMQTTClient_ExternalBroker_PublishProducesEvent(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if stats.LinesRead != 1 {
-		t.Errorf("Stats().LinesRead = %d, want 1 (one PUBLISH received, G1)", stats.LinesRead)
+		t.Errorf("Stats().LinesRead = %d, want 1 (one PUBLISH received)", stats.LinesRead)
 	}
 	if stats.ParseErrors != 0 {
 		t.Errorf("Stats().ParseErrors = %d, want 0", stats.ParseErrors)

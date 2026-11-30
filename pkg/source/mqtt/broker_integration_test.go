@@ -417,7 +417,7 @@ func TestMQTTBroker_PublishProducesEvent(t *testing.T) {
 	}
 
 	// Stats contract: LinesRead counts PUBLISH packets received by the
-	// broker (G1). We received exactly one event, so the hook's
+	// broker. We received exactly one event, so the hook's
 	// received counter must report 1. Poll briefly to let the counter
 	// catch up to the delivered event.
 	var stats plugin.SourceStats
@@ -433,7 +433,7 @@ func TestMQTTBroker_PublishProducesEvent(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if stats.LinesRead != 1 {
-		t.Errorf("Stats().LinesRead = %d, want 1 (one PUBLISH received, G1)", stats.LinesRead)
+		t.Errorf("Stats().LinesRead = %d, want 1 (one PUBLISH received)", stats.LinesRead)
 	}
 	if stats.Dropped != 0 {
 		t.Errorf("Stats().Dropped = %d, want 0 (Decision 7: block, not drop)", stats.Dropped)

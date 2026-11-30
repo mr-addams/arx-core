@@ -690,7 +690,7 @@ func TestACLHook_OnPublish_NilContextDefaultsToBackground(t *testing.T) {
 
 // TestACLHook_Received_CountsPublishAndWill verifies that aclHook.received
 // counts every packet that reaches emit — both OnPublish and OnWillSent —
-// so Stats().LinesRead reflects all received packets (G1).
+// so Stats().LinesRead reflects all received packets.
 func TestACLHook_Received_CountsPublishAndWill(t *testing.T) {
 	// Buffer 3: the test does 3 sends (2× OnPublish + 1× OnWillSent)
 	// and never drains, so a smaller buffer would block the 3rd send
@@ -714,7 +714,7 @@ func TestACLHook_Received_CountsPublishAndWill(t *testing.T) {
 
 // TestACLHook_Received_NilOutCountsNothing verifies that a nil out channel
 // counts nothing — the increment is guarded by h.out != nil, so "received"
-// reflects packets that actually reached the send path (G1).
+// reflects packets that actually reached the send path.
 func TestACLHook_Received_NilOutCountsNothing(t *testing.T) {
 	h := newACLHook(nil, nil, 0, nil, context.Background())
 	cl := publishClient("c")
