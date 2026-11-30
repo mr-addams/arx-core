@@ -827,6 +827,10 @@ type ControlHandler interface {
 // would do when the product wires it.
 type noopTelemetryHandler struct{}
 
+// HandleTelemetry is the v0.1.0 no-op telemetry handler: it accepts a
+// frame and returns nil, keeping the stream open without storing or
+// demultiplexing anything. The real router (routerTelemetryHandler)
+// is wired in by the product in a later flow.
 func (noopTelemetryHandler) HandleTelemetry(*pb.Frame) error { return nil }
 
 // routerTelemetryHandler is the Flow 004 C2 receive-side router. It
@@ -863,6 +867,10 @@ type routerTelemetryHandler struct {
 	t *Transport
 }
 
+// HandleTelemetry routes an inbound telemetry frame to the InboundHandler
+// registered for its queue_name (the Flow 004 C2 receive-side router).
+// Unknown queue_name and legacy/heartbeat frames are dropped with nil —
+// never propagated as an error, so one bad frame cannot tear down the stream.
 func (r routerTelemetryHandler) HandleTelemetry(frame *pb.Frame) error {
 	switch body := frame.GetBody().(type) {
 	case *pb.Frame_EventForward:
@@ -894,6 +902,9 @@ func (r routerTelemetryHandler) HandleTelemetry(frame *pb.Frame) error {
 // log). See the noopTelemetryHandler comment for the rationale.
 type noopControlHandler struct{}
 
+// HandleControl is the v0.1.0 no-op ControlHandler: it returns (nil, nil)
+// for every frame — "received, no reply". A Ping gets no Pong; a
+// RuleUpdate gets no Ack. The product supplies the real handler later.
 func (noopControlHandler) HandleControl(*pb.Frame) (*pb.Frame, error) {
 	return nil, nil
 }
@@ -927,6 +938,10 @@ type peerDebugLogger interface {
 // protocol.go's nopLogger but for the peer-package surface.
 type discardPeerDebugLogger struct{}
 
+// Debugf is the default peerDebugLogger: it silently drops every call.
+// The dispatch loop uses Debugf for non-security trace events; the discard
+// default keeps those out of the security-relevant Warnf/Errorf stream.
+// Tests inject a capture variant instead.
 func (discardPeerDebugLogger) Debugf(string, ...any) {}
 
 // DispatchConn is the per-conn dispatch loop (R3 task spec).

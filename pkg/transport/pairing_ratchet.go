@@ -103,3 +103,38 @@ func (kn *KnownNodes) RotatePairingSecret(fingerprint, next string) error {
 	}
 	return nil
 }
+
+// seedPairingSecret commits previous and current DIRECTLY as fingerprint's
+// ratchet slots (Flow 006 Decision 3, first-contact recovery). Unlike
+// RotatePairingSecret — which shifts the prior current into previous — this
+// sets BOTH slots explicitly. It is used on first-contact commit so an
+// interrupted first pairing can still be completed on the next contact: the
+// mesh PairingSecret is stored as previous and its HKDF as current, matching
+// the value the stranded peer additionally accepts as a candidate (see
+// runMutualChallenge). Without this the committed side would hold
+// {previous:"", current:HKDF(mesh)} and neither side could ever accept the
+// other's proof again.
+//
+// Same Lock-for-whole-op + rollback-on-save-failure pattern as Pin and
+// RotatePairingSecret: an unpersisted seed is the same as no seed, so a Save
+// failure restores the prior in-memory state before returning the error.
+func (kn *KnownNodes) seedPairingSecret(fingerprint, previous, current string) error {
+	kn.mu.Lock()
+	defer kn.mu.Unlock()
+
+	rec, ok := kn.entries[fingerprint]
+	if !ok {
+		return fmt.Errorf("transport: seedPairingSecret: fingerprint %s has no pinned record", fingerprint)
+	}
+
+	prior := rec
+	rec.PairingSecretPrevious = previous
+	rec.PairingSecretCurrent = current
+	kn.entries[fingerprint] = rec
+
+	if err := kn.saveLocked(); err != nil {
+		kn.entries[fingerprint] = prior
+		return err
+	}
+	return nil
+}

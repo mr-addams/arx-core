@@ -959,17 +959,43 @@ func (t *Transport) Run(ctx context.Context) error {
 	// would just return ErrPeerUnavailable either way — but it keeps
 	// the startup log ordering sensible for an operator reading it
 	// top to bottom).
-	go t.heartbeatLoop(ctx, roster)
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		t.heartbeatLoop(ctx, roster)
+	}()
 
-	// Block until ctx is cancelled. On cancel, return
-	// nil: the accept loop and peer goroutines will
-	// observe ctx.Done() on their next iteration and
-	// exit cleanly. We do not Wait() for the accept-
-	// loop goroutine because the listener's own
-	// ctx-cancel path closes the underlying socket
-	// and the loop returns; joining would just be
-	// ceremony.
+	// Block until ctx is cancelled. On cancel, wait for every goroutine
+	// Run started to finish before returning nil:
+	//
+	//   - acceptDone closes after acceptLoop returns, and acceptLoop
+	//     defers t.connWG.Wait() — so it only closes after every
+	//     handleAcceptedConn goroutine (which writes the known-nodes file
+	//     through runMutualChallenge) has returned.
+	//   - peerDone receives one value per peer.run goroutine; draining
+	//     len(roster) values means every dial/redial goroutine has
+	//     returned. Each peer.run writes the known-nodes file (via
+	//     Dial → runMutualChallenge → Pin/seedPairingSecret/RotatePairingSecret),
+	//     so "Run returned" must mean "no more writes" — not merely
+	//     "the goroutines observed ctx.Done() on their next iteration".
+	//   - heartbeatDone closes after the shared heartbeat goroutine
+	//     returns.
+	//
+	// A SecurityCallbacks or Logger callback must NOT block waiting for
+	// Run to return: these callbacks fire from inside the goroutines we
+	// are joining here, so a blocking callback would deadlock the join.
+	//
+	// InboundHandler stream goroutines (DispatchConn, started from
+	// handleAcceptedConn and peer.run) are intentionally NOT waited for:
+	// they are bounded by the conn lifecycle and ctx, and joining them
+	// would add a synchronisation point with no correctness benefit for
+	// the known-nodes write guarantee above.
 	<-ctx.Done()
+	<-acceptDone
+	for i := 0; i < len(roster); i++ {
+		<-peerDone
+	}
+	<-heartbeatDone
 	return nil
 }
 
@@ -2377,8 +2403,12 @@ func (t *Transport) Dial(ctx context.Context, peer PeerConfig) (*quic.Conn, erro
 //
 //   - Unrecognised fingerprint, or a recognised one with no ratchet secret
 //     yet (pinned before Flow 006 shipped): Decision 2's mesh-wide
-//     Config.PairingSecret is both the only accepted candidate and our own
-//     proof.
+//     Config.PairingSecret is our own proof. It is also the accepted
+//     candidate — UNLESS a first-contact commit was lost on the peer: the
+//     peer may already have seeded {previous:mesh, current:HKDF(mesh)} via
+//     seedPairingSecret, so we additionally accept HKDF(mesh) as a candidate
+//     (our proof stays the mesh secret). An empty mesh secret keeps today's
+//     behaviour: no value derived from an empty secret is ever accepted.
 //   - Recognised fingerprint with an established ratchet: Decision 3's
 //     ±1 window — we accept the peer's PairingSecretPrevious (peer is one
 //     rotation behind us), PairingSecretCurrent (in sync), or the
@@ -2404,6 +2434,19 @@ func (t *Transport) Dial(ctx context.Context, peer PeerConfig) (*quic.Conn, erro
 // expectedFingerprint (the common case — TOFU on first contact, D24 §5)
 // skips this check entirely.
 func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, role, expectedFingerprint string) (ed25519.PublicKey, error) {
+	// On ctx cancellation, close the conn so a stalled peer's QUIC
+	// keepalive cannot keep it alive forever. The stream reads
+	// below (runChallengeInbound/Outbound) use io.ReadFull without a
+	// ctx deadline, so without this a peer that completes TLS and then
+	// never answers would keep the goroutine blocked on the read until
+	// the idle timeout — and the keepalive would keep that path warm
+	// across the timeout. stop() runs on return (defer) so a later ctx
+	// cancel does NOT close a conn that Dial has already handed back to
+	// its caller: the conn returned by Dial must stay usable after Dial
+	// returns.
+	stop := context.AfterFunc(ctx, func() { _ = conn.CloseWithError(0, "transport: shutting down") })
+	defer stop()
+
 	// Extract the peer's public key from the TLS
 	// cert. This is the key the peer's signed
 	// challenge MUST be verifiable against. We
@@ -2457,10 +2500,34 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 	}
 	var acceptCandidates []string
 	if haveRatchet {
+		// Heal a legacy first-contact state an earlier version of the ratchet seeding could
+		// leave behind: {previous:"", current:HKDF(mesh)}. Such a record
+		// has no previous slot, so a peer that still proves the mesh
+		// secret — a peer whose own first-contact commit was never
+		// persisted (it has no record at all) — matches none of the three
+		// ±1-window candidates and is rejected forever. If current is
+		// exactly HKDF(mesh) and previous is empty, this is that legacy
+		// state: treat the mesh secret as the previous slot so the mesh
+		// proof is accepted. BOTH sides must run this code — the peer
+		// proving the mesh secret heals its own side as a first-contact
+		// seed, and only with both sides healed do the two records
+		// converge (see pairing_first_contact_test.go).
+		if previousSlot == "" && t.pairingSecret != "" && currentSlot == nextPairingSecret(t.pairingSecret, selfFingerprint, peerFingerprint) {
+			previousSlot = t.pairingSecret
+		}
 		acceptCandidates = []string{previousSlot, currentSlot, lookaheadSlot}
 	} else {
+		// First contact: our proof is always the mesh-wide secret. We accept
+		// the mesh secret (today's behaviour) AND HKDF(mesh) as candidates so
+		// a peer whose earlier first-contact commit was lost — it already
+		// seeded {previous:mesh, current:HKDF(mesh)} via seedPairingSecret —
+		// can still be recognised. If the mesh secret is empty we keep today's
+		// behaviour and never accept a value derived from an empty secret.
 		acceptCandidates = []string{t.pairingSecret}
 		ourProof = t.pairingSecret
+		if t.pairingSecret != "" {
+			acceptCandidates = append(acceptCandidates, nextPairingSecret(t.pairingSecret, selfFingerprint, peerFingerprint))
+		}
 	}
 
 	// Two concurrent goroutines: one opens a bi
@@ -2505,6 +2572,15 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 		}
 	}
 	if firstErr != nil {
+		// Our own shutdown (ctx cancelled) is not an operator-
+		// relevant failure: do not log the "signed challenge FAILED"
+		// alert nor fire OnSecurityEvent for it. The conn is
+		// already closed by the AfterFunc at the top of this function,
+		// so just return the error and let the caller
+		// (handleAcceptedConn / Dial) do its own cleanup.
+		if ctx.Err() != nil {
+			return nil, firstErr
+		}
 		// D23 §4 operator alert: the signed-challenge
 		// engine returned a failure. The "what" is the
 		// underlying error (signature verification
@@ -2552,9 +2628,13 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 	switch {
 	case !haveRatchet:
 		// First successful pairing (or first ratchet after a
-		// pre-Flow-006 pin with no ratchet state yet): seed the
-		// ratchet from the mesh-wide secret that just succeeded.
-		if err := t.known.RotatePairingSecret(peerFingerprint, nextPairingSecret(t.pairingSecret, selfFingerprint, peerFingerprint)); err != nil {
+		// pre-Flow-006 pin with no ratchet state yet): seed BOTH ratchet
+		// slots from the mesh-wide secret that just succeeded — previous =
+		// mesh secret, current = HKDF(mesh) — so an interrupted first
+		// pairing can be completed on the next contact (seedPairingSecret).
+		// Either candidate (mesh or HKDF(mesh)) may have matched; the seed is
+		// identical either way.
+		if err := t.known.seedPairingSecret(peerFingerprint, t.pairingSecret, nextPairingSecret(t.pairingSecret, selfFingerprint, peerFingerprint)); err != nil {
 			return nil, fmt.Errorf("transport: %s: signed challenge: seed ratchet fingerprint=%s: %w", role, peerFingerprint, err)
 		}
 	case matched == currentSlot:
@@ -2804,6 +2884,9 @@ type errFingerprintCrossCheck struct {
 	presented string // pinned in known-nodes by TLS callback
 }
 
+// Error returns the human-readable fingerprint cross-check mismatch,
+// including both the config-supplied and pinned fingerprints so the
+// operator can spot a typo or rotation drift without grepping logs.
 func (e errFingerprintCrossCheck) Error() string {
 	return fmt.Sprintf("fingerprint cross-check mismatch for %q: config=%s, pinned=%s",
 		e.host, e.expected, e.presented)

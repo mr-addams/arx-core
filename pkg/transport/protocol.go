@@ -262,7 +262,13 @@ type Logger interface {
 // "no logging" without writing their own no-op implementation.
 type nopLogger struct{}
 
-func (nopLogger) Warnf(string, ...any)  {}
+// Warnf is the nopLogger's discard: it drops every security-relevant
+// warning. nopLogger is the zero-value Logger for callers with nothing
+// to inject (see DiscardLogger).
+func (nopLogger) Warnf(string, ...any) {}
+
+// Errorf is the nopLogger's discard: it drops every security-relevant
+// error. See Warnf for the nopLogger role.
 func (nopLogger) Errorf(string, ...any) {}
 
 // DiscardLogger returns a Logger that drops every Warnf call. Useful for
