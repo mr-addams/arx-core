@@ -183,6 +183,13 @@ with `ssl://` as-is.
 subscriber does not originate Wills), graceful drain beyond `autopaho`'s
 own `Disconnect` (well-tested by the library itself).
 
+## Stats
+
+`LinesRead` counts messages received (PUBLISH, and LWT in broker mode).
+`ParseErrors` and `Dropped` are always 0: the source passes raw bytes and never
+parses them, so the engine's parse-failure warning cannot fire for MQTT.
+Decode failures happen downstream, in processors.
+
 ## TLS
 
 > **TD closed (Flow 009, Task 9.10 / Decision 12).** This section

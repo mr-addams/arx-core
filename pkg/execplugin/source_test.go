@@ -5,6 +5,7 @@ package execplugin
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -191,5 +192,66 @@ func TestExecSource_InvalidExec(t *testing.T) {
 	runErr := src.Run(ctx, out)
 	if runErr == nil {
 		t.Error("Run() should return error for non-existent binary, got nil")
+	}
+}
+
+// ----------------------------------------------------------------------------------------
+// LinesRead counts every line received from the plugin BEFORE parsing: the non-JSON
+// line increments LinesRead and ParseErrors, the valid line increments LinesRead only.
+// Expect LinesRead == 2, ParseErrors == 1.
+// ----------------------------------------------------------------------------------------
+func TestExecSource_LinesReadCountsBeforeParse(t *testing.T) {
+	scriptPath := filepath.Join(t.TempDir(), "source.sh")
+	script := `#!/usr/bin/env bash
+# Test source plugin: emits one non-JSON line and one valid SourceEntry line.
+IFS= read -r _start_line
+
+# Non-JSON line — counted as a line received, but json.Unmarshal fails.
+echo "this is not json"
+
+# Valid SourceEntry JSON line.
+printf '{"entry":{"remote_addr":"9.9.9.9","remote_user":"-","time":"2026-01-01T00:00:00Z","method":"GET","raw_uri":"/x","path":"/x","query":"","protocol":"HTTP/1.1","status":200,"bytes_sent":10,"referer":"-","user_agent":"test","real_ip":"9.9.9.9"}}\n'
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Guarantee the exec bit regardless of umask.
+	if err := os.Chmod(scriptPath, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	src, err := NewSource(scriptPath)
+	if err != nil {
+		t.Fatalf("NewSource failed: %v", err)
+	}
+	defer src.Close()
+
+	out := make(chan *plugin.Event, 256)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var runErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runErr = src.Run(ctx, out)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for Run completion")
+	}
+
+	if runErr != nil {
+		t.Errorf("Run() returned error: %v", runErr)
+	}
+
+	stats := src.Stats()
+	if stats.LinesRead != 2 {
+		t.Errorf("LinesRead = %d, want 2", stats.LinesRead)
+	}
+	if stats.ParseErrors != 1 {
+		t.Errorf("ParseErrors = %d, want 1", stats.ParseErrors)
 	}
 }

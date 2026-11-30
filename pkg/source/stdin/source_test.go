@@ -1,6 +1,7 @@
 // ========================== Tests: pkg/source/stdin ======================================
 //   Unit tests for StdinSource.Run() — covering line parsing, ctx cancellation,
-//   parser errors, empty input, scanner errors, drop policy, and log callback.
+//   parser errors, empty input, scanner errors, drop policy, log callback,
+//   MalformedLineQuoted (control bytes escaped, not raw), MalformedLineTruncated (>80 chars).
 //   All inputs go through strings.NewReader / custom io.Reader — no os.Stdin or os.File.
 
 package stdin_test
@@ -9,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -274,5 +276,88 @@ func TestStdinSource_LogFnCalled(t *testing.T) {
 	}
 	if stats := src.Stats(); stats.ParseErrors != 1 {
 		t.Errorf("ParseErrors = %d, want 1", stats.ParseErrors)
+	}
+}
+
+// ----------------------------------------------------------------------------------------
+// Test 8: a malformed line with a raw ANSI escape (0x1b) is logged quoted —
+// the debug message must contain no raw 0x1b byte and must contain the
+// escaped \x1b[31m text (attacker-controlled input cannot forge log output).
+// ----------------------------------------------------------------------------------------
+func TestStdinSource_MalformedLineQuoted(t *testing.T) {
+	var mu sync.Mutex
+	var msgs []string
+	logFn := func(_, msg, _ string) {
+		mu.Lock()
+		defer mu.Unlock()
+		msgs = append(msgs, msg)
+	}
+
+	src := stdin.NewStdinSourceWithReader(
+		strings.NewReader("\x1b[31mnot a log line\n"),
+		&parser.CombinedParser{},
+		logFn,
+	)
+	out := make(chan *plugin.Event, 8)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := src.Run(ctx, out); err != nil {
+		t.Fatalf("Run returned %v, want nil", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(msgs) == 0 {
+		t.Fatal("expected a malformed-line debug message")
+	}
+	for _, m := range msgs {
+		if strings.Contains(m, "\x1b") {
+			t.Errorf("debug message must not contain a raw 0x1b byte: %q", m)
+		}
+		if !strings.Contains(m, `\x1b[31m`) {
+			t.Errorf("debug message must contain the quoted \\x1b[31m text: %q", m)
+		}
+	}
+}
+
+// ----------------------------------------------------------------------------------------
+// Test 9: a malformed line longer than 80 characters is truncated in the debug message.
+// ----------------------------------------------------------------------------------------
+func TestStdinSource_MalformedLineTruncated(t *testing.T) {
+	var mu sync.Mutex
+	var msgs []string
+	logFn := func(_, msg, _ string) {
+		mu.Lock()
+		defer mu.Unlock()
+		msgs = append(msgs, msg)
+	}
+
+	longLine := strings.Repeat("a", 200) + "\n"
+	src := stdin.NewStdinSourceWithReader(
+		strings.NewReader(longLine),
+		&parser.CombinedParser{},
+		logFn,
+	)
+	out := make(chan *plugin.Event, 8)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := src.Run(ctx, out); err != nil {
+		t.Fatalf("Run returned %v, want nil", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(msgs) == 0 {
+		t.Fatal("expected a malformed-line debug message")
+	}
+	for _, m := range msgs {
+		if !strings.Contains(m, strings.Repeat("a", 80)) {
+			t.Errorf("debug message must keep the first 80 chars: %q", m)
+		}
+		if strings.Contains(m, strings.Repeat("a", 81)) {
+			t.Errorf("debug message must truncate after 80 chars: %q", m)
+		}
 	}
 }

@@ -136,6 +136,7 @@ func (s *ExecSink) Stats() plugin.SinkStats {
 	}
 }
 
+// Manifest describes the exec sink to the plugin registry: role, input/output types, and tags.
 func (s *ExecSink) Manifest() plugin.Manifest {
 	return plugin.Manifest{
 		PluginID:      "exec",

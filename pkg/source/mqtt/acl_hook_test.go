@@ -687,3 +687,43 @@ func TestACLHook_OnPublish_NilContextDefaultsToBackground(t *testing.T) {
 		t.Fatal("OnPublish did not emit with Background ctx")
 	}
 }
+
+// TestACLHook_Received_CountsPublishAndWill verifies that aclHook.received
+// counts every packet that reaches emit — both OnPublish and OnWillSent —
+// so Stats().LinesRead reflects all received packets (G1).
+func TestACLHook_Received_CountsPublishAndWill(t *testing.T) {
+	// Buffer 3: the test does 3 sends (2× OnPublish + 1× OnWillSent)
+	// and never drains, so a smaller buffer would block the 3rd send
+	// forever on a non-cancellable Background ctx.
+	out := make(chan *plugin.Event, 3)
+	h := newACLHook(nil, nil, 0, out, context.Background())
+	cl := publishClient("c")
+
+	if _, err := h.OnPublish(cl, publishPacket("t1", []byte("1"), 0, false, nil)); err != nil {
+		t.Fatalf("OnPublish: %v", err)
+	}
+	if _, err := h.OnPublish(cl, publishPacket("t2", []byte("2"), 0, false, nil)); err != nil {
+		t.Fatalf("OnPublish: %v", err)
+	}
+	h.OnWillSent(cl, publishPacket("will", []byte("w"), 0, false, nil))
+
+	if got := h.received.Load(); got != 3 {
+		t.Errorf("aclHook.received = %d, want 3 (two publishes + one LWT)", got)
+	}
+}
+
+// TestACLHook_Received_NilOutCountsNothing verifies that a nil out channel
+// counts nothing — the increment is guarded by h.out != nil, so "received"
+// reflects packets that actually reached the send path (G1).
+func TestACLHook_Received_NilOutCountsNothing(t *testing.T) {
+	h := newACLHook(nil, nil, 0, nil, context.Background())
+	cl := publishClient("c")
+
+	if _, err := h.OnPublish(cl, publishPacket("t", []byte("p"), 0, false, nil)); err == nil {
+		t.Fatal("OnPublish with nil out should return an error")
+	}
+
+	if got := h.received.Load(); got != 0 {
+		t.Errorf("aclHook.received = %d, want 0 (nil out never reaches the increment)", got)
+	}
+}

@@ -181,12 +181,22 @@ func runPipeline(
 
 	logFn("RUNTIME", fmt.Sprintf("%s: pipeline started (sources=%d sinks=%d)", tag, len(pipe.Sources), len(pipe.Sinks)), "info")
 
-	// 6. Stats goroutine: periodic structured log + UpdateGauges callback (if present).
+	// 6. Stats goroutine: periodic structured log + UpdateGauges/UpdateSourceStats
+	// callbacks (both nil-safe). It does NOT stop on ctx.Done(): it stops when the
+	// pipeline ends (stop closed by the defer below), after which it makes ONE final
+	// report. This matters for short stdin runs that end before the first tick and
+	// would otherwise never report.
 	statsInterval := streamSpec.StatsInterval
 	if statsInterval == 0 {
 		statsInterval = defaultStatsInterval
 	}
-	go runStats(ctx, tag, &processedCount, &eventCount, shared, streamSpec, pipe, statsInterval, logFn)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go runStats(stop, done, tag, &processedCount, &eventCount, shared, streamSpec, pipe, statsInterval, logFn)
+	defer func() {
+		close(stop)
+		<-done
+	}()
 
 	// 7. Main select loop: ctx | reload | entry.
 	for {
@@ -306,14 +316,20 @@ func dispatchEntry(
 
 // ++++++++++++++++++++++++++ runStats — periodic stats ++++++++++++++++++++++++++++++++++++
 
-// runStats — periodic structured-log of counters + UpdateGauges callback (nil-safe).
-// Terminates on ctx.Done(). The tick interval comes from StreamSpec.StatsInterval
-// (0 → defaultStatsInterval).
+// runStats emits periodic structured-log of pipeline counters and per-source
+// parse-failure warnings, then calls UpdateGauges/UpdateSourceStats (both
+// nil-safe).
 //
-// UpdateGauges contract: if Product registers a callback, it is passed
-// processedCount and eventCount (current snapshots). If not — skip it.
+// It does NOT stop on ctx.Done(): it stops when `stop` is closed (by the
+// pipeline's defer, after the drain) and makes ONE final report after the
+// drain. This matters for short stdin runs that end before the first tick and
+// would otherwise never report.
+//
+// UpdateGauges gets processedCount and eventCount only — never IP counts
+// (trackers belong to Product, not core-runtime).
 func runStats(
-	ctx context.Context,
+	stop <-chan struct{},
+	done chan<- struct{},
 	tag string,
 	processedCount, eventCount *atomic.Int64,
 	shared SharedResources,
@@ -322,20 +338,78 @@ func runStats(
 	interval time.Duration,
 	logFn LogFn,
 ) {
+	defer close(done)
+	trackers := make([]sourceStatsTracker, len(pipe.Sources))
+
+	report := func() {
+		var parseErrors, dropped int64
+		type collected struct {
+			name  string
+			total plugin.SourceStats
+		}
+		var collectedSources []collected
+		type warning struct {
+			name string
+			idx  int
+		}
+		var warns []warning
+
+		// Load the pipeline counters ONCE: the STATS line and UpdateGauges must
+		// report the same snapshot even if the dispatcher increments them
+		// between the two calls.
+		processed := processedCount.Load()
+		events := eventCount.Load()
+
+		for i, src := range pipe.Sources {
+			name, st, ok := pollSourceStats(src)
+			if !ok {
+				// Source Stats() panicked this tick — its cumulative total must
+				// not drop out of the [STATS] sums (totals would shrink). Fold
+				// the tracker's running total ParseErrors/Dropped in and skip
+				// the per-source callback and warning for this source.
+				tot := trackers[i].total()
+				parseErrors += tot.ParseErrors
+				dropped += tot.Dropped
+				continue
+			}
+			total := trackers[i].update(st)
+			parseErrors += total.ParseErrors
+			dropped += total.Dropped
+			collectedSources = append(collectedSources, collected{name, total})
+			if trackers[i].shouldWarn() {
+				warns = append(warns, warning{name, i})
+			}
+		}
+
+		logFn("STATS", fmt.Sprintf("%s processed=%d events=%d parse_errors=%d dropped=%d",
+			tag, processed, events, parseErrors, dropped), "info")
+		if cb := shared.MetricsCallbacks; cb != nil && cb.UpdateGauges != nil {
+			cb.UpdateGauges(streamSpec.Name, pipe.Name, processed, events)
+		}
+		for _, c := range collectedSources {
+			if cb := shared.MetricsCallbacks; cb != nil && cb.UpdateSourceStats != nil {
+				cb.UpdateSourceStats(streamSpec.Name, pipe.Name, c.name, c.total)
+			}
+		}
+		for _, w := range warns {
+			logFn("STATS", fmt.Sprintf(
+				"%s: source %q: %d of %d lines failed to parse, check that the input format matches the configured parser",
+				tag, w.name, trackers[w.idx].last.ParseErrors,
+				max(trackers[w.idx].last.LinesRead, trackers[w.idx].last.ParseErrors),
+			), "warning")
+		}
+	}
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-ctx.Done():
-			return
 		case <-ticker.C:
-			processed := processedCount.Load()
-			events := eventCount.Load()
-			logFn("STATS", fmt.Sprintf("%s processed=%d events=%d", tag, processed, events), "info")
-			if cb := shared.MetricsCallbacks; cb != nil && cb.UpdateGauges != nil {
-				cb.UpdateGauges(streamSpec.Name, pipe.Name, processed, events)
-			}
+			report()
+		case <-stop:
+			report()
+			return
 		}
 	}
 }

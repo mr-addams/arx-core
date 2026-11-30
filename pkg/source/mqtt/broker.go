@@ -37,10 +37,14 @@
 //	  the engine restarts the source.
 //
 //	STATS COUNTERS:
-//	  The brief mandates Stats().Dropped == 0 by design (Decision 7 —
-//	  block-on-full, not drop). The counters struct therefore has no
-//	  `dropped` field. If a future requirement adds a drop path, this
-//	  file must escalate to /architect first (Decision 7 consequences).
+//	  LinesRead counts PUBLISH packets received by the broker, sourced
+//	  from the aclHook.received atomic (see acl_hook.go). ParseErrors
+//	  and Dropped stay 0 by design: the transport passes raw bytes and
+//	  never parses them — decoding happens in a downstream
+//	  decode-processor (Phase 8), not here. Dropped is absent because
+//	  Decision 7 mandates block-on-full, not drop. If a future
+//	  requirement adds a drop path, this file must escalate to
+//	  /architect first (Decision 7 consequences).
 package mqtt
 
 import (
@@ -52,26 +56,12 @@ import (
 	"github.com/mr-addams/arx-core/pkg/plugin"
 )
 
-// sourceCounters mirrors the pattern in pkg/source/http/source.go (T5.7
-// brief). We track LinesRead (PUBLISH packets that successfully
-// produced an Event) and ParseErrors (publish events we rejected
-// because of a configuration error, e.g. a nil out channel inside the
-// hook). Dropped is intentionally absent — see Decision 7.
-//
-// Counters use atomic.Int64 for lock-free reads from Stats() on the
-// engine's metrics path. The publish-side increments happen inside
-// OnPublish, which runs in a publisher goroutine; the atomic is
-// required for the Stats() snapshot to be race-free under the -race
-// detector.
-type sourceCounters struct {
-	linesRead   atomic.Int64
-	parseErrors atomic.Int64
-}
-
 // BrokerSource is the plugin.Source adapter for mode="broker". It owns
 // the validated parsed config, an atomic-initialised *Broker instance,
-// the Authenticator and ACLChecker (captured by the hook at NewBroker
-// time), and the atomic counters.
+// and the Authenticator and ACLChecker (captured by the hook at
+// NewBroker time). Operational counters live on the hook (see
+// aclHook.received), not here — the broker is built lazily inside Run,
+// so the source cannot own a counter the hook did not create.
 type BrokerSource struct {
 	cfg *parsedConfig
 
@@ -99,10 +89,6 @@ type BrokerSource struct {
 	brokerOnce sync.Once
 	broker     atomic.Pointer[Broker]
 	brokerErr  error
-
-	// counters holds operational counters for Stats(). See the
-	// sourceCounters comment for the Dropped-by-design note.
-	counters sourceCounters
 }
 
 // newBrokerSource builds the source for a broker-mode parsed config.
@@ -136,12 +122,24 @@ func (s *BrokerSource) Manifest() plugin.Manifest {
 
 // Stats returns a point-in-time snapshot of the operational counters.
 // It is safe to call concurrently with Run; the atomic loads give a
-// race-free read. Dropped is hard-wired to 0 (Decision 7) — see the
-// sourceCounters comment for the rationale.
+// race-free read.
+//
+// LinesRead is sourced from the broker's aclHook.received atomic — the
+// count of PUBLISH packets the broker has received. The broker is
+// stored only after NewBroker returns, so we read s.broker.Load()
+// (0 if nil); packets counted before the broker is stored are still
+// counted on the hook, so nothing is lost. ParseErrors and Dropped
+// stay 0 by design: the transport passes raw bytes and never parses
+// them (decoding happens downstream), and Decision 7 mandates
+// block-on-full rather than drop.
 func (s *BrokerSource) Stats() plugin.SourceStats {
+	b := s.broker.Load()
+	if b == nil {
+		return plugin.SourceStats{}
+	}
 	return plugin.SourceStats{
-		LinesRead:   s.counters.linesRead.Load(),
-		ParseErrors: s.counters.parseErrors.Load(),
+		LinesRead:   b.received(),
+		ParseErrors: 0,
 		Dropped:     0,
 	}
 }

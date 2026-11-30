@@ -98,47 +98,57 @@ type ThreatEventJSON struct {
 // DetectRequest is sent to a detector plugin stdin.
 // The plugin should read this, run detection logic, and return DetectResponse.
 type DetectRequest struct {
-	V      string       `json:"v"`      // protocol version
-	Action string       `json:"action"` // always "detect"
-	Entry  LogEntryJSON `json:"entry"`
-	State  IPViewJSON   `json:"state"`
+	V      string `json:"v"`      // protocol version
+	Action string `json:"action"` // always "detect"
+	// Entry is the log entry the detector should analyze.
+	Entry LogEntryJSON `json:"entry"`
+	// State is the current per-IP view passed as detection context.
+	State IPViewJSON `json:"state"`
 }
 
 // DetectResponse is read from detector plugin stdout.
 // Returned only when Score > 0. Zero score = clean.
 type DetectResponse struct {
-	Score  int    `json:"score"`
+	// Score is the threat score returned by the detector; zero means clean.
+	Score int `json:"score"`
+	// Module is the name of the detector that produced the response.
 	Module string `json:"module"`
+	// Reason is a human-readable explanation of the detection.
 	Reason string `json:"reason"`
 }
 
 // WriteRequest is sent to a sink plugin stdin.
 // The plugin writes the event to its configured destination and optionally returns WriteAck.
 type WriteRequest struct {
-	V      string          `json:"v"`      // protocol version
-	Action string          `json:"action"` // always "write"
-	Event  ThreatEventJSON `json:"event"`
+	V      string `json:"v"`      // protocol version
+	Action string `json:"action"` // always "write"
+	// Event is the threat event the sink should write to its destination.
+	Event ThreatEventJSON `json:"event"`
 }
 
 // WriteAck is optionally returned by sink plugins after writing.
 // If absent, the write is assumed to have succeeded.
 type WriteAck struct {
+	// OK reports whether the plugin wrote the event. ExecSink does not read acks today (fire-and-forget).
 	OK bool `json:"ok"`
 }
 
 // ExecuteRequest is sent to an executor plugin stdin.
 // The plugin executes the action and returns ExecuteResponse.
 type ExecuteRequest struct {
-	V      string          `json:"v"`      // protocol version
-	Action string          `json:"action"` // always "execute"
-	Event  ThreatEventJSON `json:"event"`
+	V      string `json:"v"`      // protocol version
+	Action string `json:"action"` // always "execute"
+	// Event is the threat event the executor should act on.
+	Event ThreatEventJSON `json:"event"`
 }
 
 // ExecuteResponse is read from executor plugin stdout.
 // OK indicates whether the action was successfully executed.
 // Error contains details when OK is false. If Error is empty, the execution succeeded.
 type ExecuteResponse struct {
-	OK    bool   `json:"ok"`
+	// OK is the plugin's success flag. The host does not check it: it decides by Error alone.
+	OK bool `json:"ok"`
+	// Error contains details when OK is false. If Error is empty, the execution succeeded.
 	Error string `json:"error,omitempty"`
 }
 
@@ -159,6 +169,7 @@ type StopRequest struct {
 // SourceEntry is one log line emitted by a source plugin stdout.
 // Sent as NDJSON after StartRequest. Plugin closes stdout when done.
 type SourceEntry struct {
+	// Entry is one log line emitted by a source plugin.
 	Entry LogEntryJSON `json:"entry"`
 }
 
