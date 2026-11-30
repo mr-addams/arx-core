@@ -19,6 +19,7 @@ import (
 
 	"github.com/mr-addams/arx-core/pkg/parser"
 	"github.com/mr-addams/arx-core/pkg/plugin"
+	stdin "github.com/mr-addams/arx-core/pkg/source/stdin"
 )
 
 // ++++++++++++++++++++++++++ Mocks ++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -248,6 +249,51 @@ func makeEntry(ip string) *plugin.Event {
 		SourceType: "test",
 		Timestamp:  le.Time,
 	})
+}
+
+// ++++++++++++++++++++++++++ Stats-driven mocks ++++++++++++++++++++++++++++++++++++++++++
+
+// blockingStatsSource — reports fixed Stats() on every poll AND blocks Run until
+// ctx is cancelled, so tests can drive the stats loop (and its parse-failure
+// warning heuristic) for an arbitrary duration. (The package already ships a
+// non-blocking statsSource and a panicStatsSource in source_stats_test.go.)
+type blockingStatsSource struct {
+	name  string
+	stats plugin.SourceStats
+}
+
+func (s *blockingStatsSource) Name() string              { return s.name }
+func (s *blockingStatsSource) Manifest() plugin.Manifest { return plugin.Manifest{} }
+func (s *blockingStatsSource) Close() error              { return nil }
+func (s *blockingStatsSource) Stats() plugin.SourceStats { return s.stats }
+func (s *blockingStatsSource) Run(ctx context.Context, out chan<- *plugin.Event) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// statsOncePanicSource — Stats() returns a fixed value on the FIRST call and
+// panics on every subsequent call. The call counter is atomic because Stats()
+// is polled from the stats goroutine while the test goroutine may also touch
+// it. Used to prove that a source whose Stats() panics still contributes its
+// cumulative total to the [STATS] sums (parse_errors / dropped never shrink).
+type statsOncePanicSource struct {
+	name  string
+	first plugin.SourceStats
+	calls atomic.Int32
+}
+
+func (s *statsOncePanicSource) Name() string              { return s.name }
+func (s *statsOncePanicSource) Manifest() plugin.Manifest { return plugin.Manifest{} }
+func (s *statsOncePanicSource) Close() error              { return nil }
+func (s *statsOncePanicSource) Stats() plugin.SourceStats {
+	if s.calls.Add(1) == 1 {
+		return s.first
+	}
+	panic("Stats: intentional panic after first call")
+}
+func (s *statsOncePanicSource) Run(ctx context.Context, out chan<- *plugin.Event) error {
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 // ++++++++++++++++++++++++++ Tests +++++++++++++++++++++++++++++++++++++++++++++++++++++++++
@@ -600,5 +646,410 @@ func TestRun_SkipAction(t *testing.T) {
 	}
 	if got := len(sink.Events()); got != 0 {
 		t.Errorf("sink should have 0 events for non-evil entry, got %d", got)
+	}
+}
+
+// TestRun_UpdateGaugesReceivesProcessedAndEvents — UpdateGauges must receive the
+// pipeline's cumulative processed count and the THREAT-event count, with the
+// stream/pipeline names in the correct positions.
+//
+// 3 entries, one "evil.x". mockFactory emits an event only for evil entries and
+// copies the entry's envelope.Level into the action. So the evil entry is built
+// with envelope.Level = "THREAT" → exactly one THREAT event; the two benign
+// entries produce no payload. processed = 3, events = 1.
+//
+// processed and events are asserted separately (3 != 1), so swapping the two
+// arguments in the engine call makes the test fail.
+func TestRun_UpdateGaugesReceivesProcessedAndEvents(t *testing.T) {
+	t.Parallel()
+
+	entry1 := makeEntry("1.1.1.1")
+	entry2 := makeEntry("2.2.2.2")
+	evil := &parser.LogEntry{RealIP: "evil.x", Time: time.Now()}
+	entry3 := parser.WrapLogEntry(evil, plugin.Envelope{
+		Source:     "evil.x",
+		SourceType: "test",
+		Timestamp:  evil.Time,
+		Level:      "THREAT", // engine counts this as a THREAT event
+	})
+
+	src := &mockSource{name: "s1", entries: []*plugin.Event{entry1, entry2, entry3}}
+	sink := &mockSink{name: "out"}
+	factory := &mockFactory{}
+
+	var mu sync.Mutex
+	var gotStream, gotPipe string
+	var gotProcessed, gotEvents int64
+	calls := 0
+
+	cb := &MetricsCallbacks{
+		UpdateGauges: func(streamName, pipelineName string, processed, events int64) {
+			mu.Lock()
+			defer mu.Unlock()
+			gotStream, gotPipe = streamName, pipelineName
+			gotProcessed, gotEvents = processed, events
+			calls++
+		},
+	}
+
+	stream := StreamSpec{
+		Name:            "gauges-stream",
+		BufferSize:      8,
+		StatsInterval:   time.Hour, // only the final (shutdown) report fires
+		ShutdownTimeout: time.Second,
+		Pipelines: []PipelineSpec{
+			{Name: "main", Idx: 0, Sources: []plugin.Source{src}, Sinks: []plugin.Sink{sink}},
+		},
+	}
+
+	if err := Run(context.Background(), stream, factory, SharedResources{MetricsCallbacks: cb}, nil, nil); err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if calls == 0 {
+		t.Fatal("UpdateGauges was never called")
+	}
+	if gotStream != "gauges-stream" {
+		t.Errorf("UpdateGauges stream: want %q, got %q", "gauges-stream", gotStream)
+	}
+	if gotPipe != "main" {
+		t.Errorf("UpdateGauges pipeline: want %q, got %q", "main", gotPipe)
+	}
+	if gotProcessed != 3 {
+		t.Errorf("UpdateGauges processed: want 3, got %d", gotProcessed)
+	}
+	if gotEvents != 1 {
+		t.Errorf("UpdateGauges events: want 1, got %d", gotEvents)
+	}
+}
+
+// TestRun_ParseFailuresWarnOnShortRun — a short stdin run over lines the parser
+// rejects must warn exactly once, with a "N of N" message that names the source
+// (not the raw offending IP), emit parse_errors in the STATS line, and report
+// per-source stats via UpdateSourceStats.
+func TestRun_ParseFailuresWarnOnShortRun(t *testing.T) {
+	t.Parallel()
+
+	// This line has TWO trailing quoted fields (referer + user-agent) but no third
+	// quoted field (real_ip). CombinedParser requires three quoted fields
+	// (referer, user-agent, real_ip), so every line is rejected → ParseErrors == LinesRead.
+	badLine := `203.0.113.7 - - [10/Oct/2026:13:55:36 +0000] "GET / HTTP/1.1" 200 612 "-" "curl/8.5.0"`
+	body := strings.Builder{}
+	for i := 0; i < 25; i++ {
+		body.WriteString(badLine)
+		body.WriteByte('\n')
+	}
+	src := stdin.NewStdinSourceWithReader(strings.NewReader(body.String()), &parser.CombinedParser{}, nil)
+	sink := &mockSink{name: "out"}
+
+	var mu sync.Mutex
+	var warnings, statLines []string
+	var ssName string
+	var ssRead, ssParse int64
+	ssSeen := false
+
+	cb := &MetricsCallbacks{
+		UpdateSourceStats: func(_, _, name string, st plugin.SourceStats) {
+			mu.Lock()
+			defer mu.Unlock()
+			ssName = name
+			ssRead, ssParse = st.LinesRead, st.ParseErrors
+			ssSeen = true
+		},
+	}
+	logFn := func(tag, msg, level string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if level == "warning" {
+			warnings = append(warnings, msg)
+		}
+		if tag == "STATS" {
+			statLines = append(statLines, msg)
+		}
+	}
+
+	stream := StreamSpec{
+		Name:            "parse-fail-stream",
+		BufferSize:      8,
+		StatsInterval:   time.Hour, // only the final (shutdown) report fires
+		ShutdownTimeout: time.Second,
+		Pipelines: []PipelineSpec{
+			{Name: "main", Idx: 0, Sources: []plugin.Source{src}, Sinks: []plugin.Sink{sink}},
+		},
+	}
+
+	if err := Run(context.Background(), stream, &mockFactory{}, SharedResources{MetricsCallbacks: cb}, nil, logFn); err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if len(warnings) != 1 {
+		t.Fatalf("expected exactly 1 warning, got %d: %v", len(warnings), warnings)
+	}
+	if !strings.Contains(warnings[0], "25 of 25") {
+		t.Errorf("warning should contain '25 of 25', got: %q", warnings[0])
+	}
+	if strings.Contains(warnings[0], "203.0.113.7") {
+		t.Errorf("warning must name the source, not the raw IP; got: %q", warnings[0])
+	}
+	if strings.Contains(warnings[0], "curl/8.5.0") {
+		t.Errorf("warning must not contain the raw user-agent; got: %q", warnings[0])
+	}
+
+	hasParseErrors := false
+	for _, sl := range statLines {
+		if strings.Contains(sl, "parse_errors=25") {
+			hasParseErrors = true
+		}
+	}
+	if !hasParseErrors {
+		t.Errorf("expected a STATS line with parse_errors=25, got: %v", statLines)
+	}
+
+	if !ssSeen {
+		t.Fatal("UpdateSourceStats was never called")
+	}
+	if ssName != "stdin" {
+		t.Errorf("UpdateSourceStats name: want %q, got %q", "stdin", ssName)
+	}
+	if ssRead != 25 {
+		t.Errorf("UpdateSourceStats LinesRead: want 25, got %d", ssRead)
+	}
+	if ssParse != 25 {
+		t.Errorf("UpdateSourceStats ParseErrors: want 25, got %d", ssParse)
+	}
+}
+
+// TestRun_NoWarningForHealthySource — a source with a low absolute parse-failure
+// count must NOT warn.
+func TestRun_NoWarningForHealthySource(t *testing.T) {
+	t.Parallel()
+
+	src := &statsSource{name: "stdin", st: plugin.SourceStats{LinesRead: 100, ParseErrors: 5}}
+
+	var mu sync.Mutex
+	var warnings int
+
+	logFn := func(_, _, level string) {
+		if level == "warning" {
+			mu.Lock()
+			warnings++
+			mu.Unlock()
+		}
+	}
+
+	stream := StreamSpec{
+		Name:            "healthy-stream",
+		BufferSize:      8,
+		StatsInterval:   time.Hour, // only the final (shutdown) report fires
+		ShutdownTimeout: time.Second,
+		Pipelines: []PipelineSpec{
+			{Name: "main", Idx: 0, Sources: []plugin.Source{src}, Sinks: []plugin.Sink{&mockSink{name: "out"}}},
+		},
+	}
+
+	if err := Run(context.Background(), stream, &mockFactory{}, SharedResources{}, nil, logFn); err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if warnings != 0 {
+		t.Errorf("healthy source must not warn, got %d warning(s)", warnings)
+	}
+}
+
+// TestRun_WarnsOncePerThreshold — a source with a persistently high parse-failure
+// rate must warn exactly once even across many STATS reports: shouldWarn records
+// the last warned count and re-warns only when failures grow by the repeat factor.
+func TestRun_WarnsOncePerThreshold(t *testing.T) {
+	t.Parallel()
+
+	src := &blockingStatsSource{name: "stdin", stats: plugin.SourceStats{LinesRead: 50, ParseErrors: 50}}
+
+	var mu sync.Mutex
+	var warnings, statLines int
+
+	logFn := func(tag, _, level string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if level == "warning" {
+			warnings++
+		}
+		if tag == "STATS" {
+			statLines++
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- Run(ctx, StreamSpec{
+			Name:            "warn-once-stream",
+			BufferSize:      8,
+			StatsInterval:   10 * time.Millisecond,
+			ShutdownTimeout: time.Second,
+			Pipelines: []PipelineSpec{
+				{Name: "main", Idx: 0, Sources: []plugin.Source{src}, Sinks: []plugin.Sink{&mockSink{name: "out"}}},
+			},
+		}, &mockFactory{}, SharedResources{}, nil, logFn)
+	}()
+
+	// Poll (not a fixed sleep): wait until several STATS reports have fired and
+	// ~150ms of running have elapsed, so many ticks are provably observed.
+	start := time.Now()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := statLines
+		mu.Unlock()
+		if n >= 5 && time.Now().Sub(start) >= 150*time.Millisecond {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for STATS reports")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("Run returned unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if warnings != 1 {
+		t.Errorf("expected exactly 1 warning across %d STATS reports, got %d", statLines, warnings)
+	}
+}
+
+// TestRun_PanickingStatsDoesNotCrash — a source whose Stats() panics must be
+// skipped for that report (pollSourceStats recovers); a neighbouring healthy
+// source is still reported and Run returns nil.
+func TestRun_PanickingStatsDoesNotCrash(t *testing.T) {
+	t.Parallel()
+
+	panicking := &panicStatsSource{name: "panicky"}
+	healthy := &statsSource{name: "stdin", st: plugin.SourceStats{LinesRead: 100, ParseErrors: 0}}
+
+	var mu sync.Mutex
+	var reportedNames []string
+
+	cb := &MetricsCallbacks{
+		UpdateSourceStats: func(_, _, name string, _ plugin.SourceStats) {
+			mu.Lock()
+			defer mu.Unlock()
+			reportedNames = append(reportedNames, name)
+		},
+	}
+
+	stream := StreamSpec{
+		Name:            "panic-stats-stream",
+		BufferSize:      8,
+		StatsInterval:   time.Hour, // only the final (shutdown) report fires
+		ShutdownTimeout: time.Second,
+		Pipelines: []PipelineSpec{
+			{Name: "main", Idx: 0, Sources: []plugin.Source{panicking, healthy}, Sinks: []plugin.Sink{&mockSink{name: "out"}}},
+		},
+	}
+
+	if err := Run(context.Background(), stream, &mockFactory{}, SharedResources{MetricsCallbacks: cb}, nil, nil); err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reportedNames) != 1 {
+		t.Fatalf("expected exactly 1 reported source, got %d: %v", len(reportedNames), reportedNames)
+	}
+	if reportedNames[0] != "stdin" {
+		t.Errorf("expected healthy source %q reported, got %q", "stdin", reportedNames[0])
+	}
+}
+
+// TestRun_PanickingSourceStaysInSums — a source whose Stats() succeeds once
+// ({LinesRead:30,ParseErrors:30,Dropped:2}) and panics afterwards must NOT drop
+// out of the [STATS] sums: every STATS line still reports parse_errors=30
+// dropped=2, because the tracker's running total is folded in on the panic tick
+// (total() instead of skipping the source).
+func TestRun_PanickingSourceStaysInSums(t *testing.T) {
+	t.Parallel()
+
+	src := &statsOncePanicSource{name: "stdin", first: plugin.SourceStats{LinesRead: 30, ParseErrors: 30, Dropped: 2}}
+
+	var mu sync.Mutex
+	var statLines []string
+
+	logFn := func(tag, msg, level string) {
+		// Only the main STATS line is "info"; the parse-failure warning is
+		// also tagged "STATS" but level "warning" — filter it out.
+		if tag == "STATS" && level == "info" {
+			mu.Lock()
+			statLines = append(statLines, msg)
+			mu.Unlock()
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- Run(ctx, StreamSpec{
+			Name:            "panic-stays-in-sums",
+			BufferSize:      8,
+			StatsInterval:   10 * time.Millisecond,
+			ShutdownTimeout: time.Second,
+			Pipelines: []PipelineSpec{
+				{Name: "main", Idx: 0, Sources: []plugin.Source{src}, Sinks: []plugin.Sink{&mockSink{name: "out"}}},
+			},
+		}, &mockFactory{}, SharedResources{}, nil, logFn)
+	}()
+
+	// Poll (not a fixed sleep): wait until several STATS lines have fired.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(statLines)
+		mu.Unlock()
+		if n >= 5 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for STATS lines")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("Run returned unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(statLines) < 2 {
+		t.Fatalf("expected multiple STATS lines, got %d", len(statLines))
+	}
+	for _, sl := range statLines {
+		if !strings.Contains(sl, "parse_errors=30") {
+			t.Errorf("STATS line missing parse_errors=30: %q", sl)
+		}
+		if !strings.Contains(sl, "dropped=2") {
+			t.Errorf("STATS line missing dropped=2: %q", sl)
+		}
 	}
 }

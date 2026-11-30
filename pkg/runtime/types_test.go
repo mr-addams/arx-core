@@ -240,6 +240,9 @@ func TestMetricsCallbacksNilSafe(t *testing.T) {
 	if cb.UpdateGauges != nil {
 		t.Fatalf("UpdateGauges must be nil for zero-value MetricsCallbacks")
 	}
+	if cb.UpdateSourceStats != nil {
+		t.Fatalf("UpdateSourceStats must be nil for zero-value MetricsCallbacks")
+	}
 
 	// 3. Имитируем Core-runtime: call-site проверяет nil перед вызовом.
 	//    Это и есть документированный контракт — здесь мы фиксируем что

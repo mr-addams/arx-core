@@ -718,13 +718,25 @@ drop; return an error only on processing failure.
 
 ### 6.6 Stats
 
-Every plugin exposes a `Stats() ...Stats` method. The engine pulls these
-counters periodically (the `STATS` log tag in `runtime.Run`); product
-implementations may also publish them via Prometheus.
+Every plugin exposes a `Stats() ...Stats` method; product implementations
+may also publish them via Prometheus.
+
+The engine polls `Stats()` of **Sources only** — it does **not** poll sinks
+or executors. Sink and executor counters are still available to Product via
+their own `Stats()` methods, but the runtime engine never calls them.
 
 `SourceStats` carries `LinesRead`, `ParseErrors`, `Dropped`.
 `SinkStats` carries `EventsWritten`, `Dropped`, `Errors`.
 `ExecutorStats` carries `Executed`, `Skipped`, `Errors`, `Swept`.
+
+`LinesRead` counts **every** line the source received, parsed or not — a line
+that fails to parse still increments `LinesRead` and also `ParseErrors`.
+
+`Stats()` must **not block**: the engine calls it from the stats goroutine on
+a fixed tick. A blocking `Stats()` does **not** stall line processing — the
+main dispatch loop keeps running — but it stalls the stats goroutine, and then
+pipeline shutdown, which waits for the stats goroutine's final report before it
+can return. Keep it to a cheap atomic snapshot.
 
 All counters are incremented via `sync/atomic` and are safe to read
 concurrently from a metrics endpoint without taking a lock.

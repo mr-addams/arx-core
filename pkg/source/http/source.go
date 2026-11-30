@@ -32,6 +32,8 @@ type HTTPSource struct {
 	counters sourceCounters
 }
 
+// New creates an HTTPSource. It returns an error if the parser is nil or the
+// configuration cannot be parsed.
 func New(cfg pkgsource.InputConfig, par pkgsource.LineParser, logFn func(string, string, string)) (*HTTPSource, error) {
 	if par == nil {
 		return nil, fmt.Errorf("http source: parser is required")
@@ -48,14 +50,17 @@ func New(cfg pkgsource.InputConfig, par pkgsource.LineParser, logFn func(string,
 	}, nil
 }
 
+// Name returns the source name ("http").
 func (s *HTTPSource) Name() string {
 	return "http"
 }
 
+// Close is a no-op for the HTTP source.
 func (s *HTTPSource) Close() error {
 	return nil
 }
 
+// Stats returns operational counters for this source: lines read, parse errors, and dropped events.
 func (s *HTTPSource) Stats() plugin.SourceStats {
 	return plugin.SourceStats{
 		LinesRead:   atomic.LoadInt64(&s.counters.linesRead),
@@ -64,6 +69,8 @@ func (s *HTTPSource) Stats() plugin.SourceStats {
 	}
 }
 
+// Manifest describes the HTTP source to the plugin registry: role, input/output types, and the
+// Envelope fields it guarantees to populate (Flow 083 P1).
 func (s *HTTPSource) Manifest() plugin.Manifest {
 	return plugin.Manifest{
 		PluginID:      "http",
@@ -88,6 +95,8 @@ func (s *HTTPSource) Manifest() plugin.Manifest {
 	}
 }
 
+// Run ingests log events over HTTP. It builds the protocol adapter and dispatches to either
+// pull (polling) or push (webhook) mode depending on the configured mode.
 func (s *HTTPSource) Run(ctx context.Context, out chan<- *plugin.Event) error {
 	adapter, err := adapters.Build(s.cfg.proto, adapters.AdapterConfig{EnvelopeField: s.cfg.envelopeField})
 	if err != nil {

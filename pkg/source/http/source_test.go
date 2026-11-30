@@ -364,6 +364,9 @@ func TestHTTPSourceMalformedInputParseError(t *testing.T) {
 	}
 
 	stats := src.Stats()
+	if stats.LinesRead != 1 {
+		t.Errorf("expected LinesRead=1, got %d", stats.LinesRead)
+	}
 	if stats.ParseErrors != 1 {
 		t.Errorf("expected ParseErrors=1, got %d", stats.ParseErrors)
 	}
@@ -436,8 +439,8 @@ func TestHTTPSourceDropCounter(t *testing.T) {
 	}
 
 	stats := src.Stats()
-	if total := stats.LinesRead + stats.Dropped; total != 5 {
-		t.Errorf("expected LinesRead + Dropped = 5, got %d (LinesRead=%d, Dropped=%d)", total, stats.LinesRead, stats.Dropped)
+	if stats.LinesRead != 5 {
+		t.Errorf("expected LinesRead=5, got %d", stats.LinesRead)
 	}
 	if stats.Dropped != 3 {
 		t.Errorf("expected Dropped=3, got %d", stats.Dropped)
@@ -491,6 +494,62 @@ func TestHTTPSourcePull(t *testing.T) {
 	stats := src.Stats()
 	if stats.LinesRead == 0 {
 		t.Error("expected LinesRead > 0 for pull mode")
+	}
+}
+
+// ----------------------------------------------------------------------------------------
+// Pull mode: server returns 2 lines, parser rejects all. LinesRead counts both
+// records (before parsing), so ParseErrors == LinesRead and both are > 0.
+// ----------------------------------------------------------------------------------------
+func TestHTTPSourcePullParseErrors(t *testing.T) {
+	mux := nethttp.NewServeMux()
+	mux.HandleFunc("/logs", func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		w.Write([]byte("line1\nline2\n"))
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	server := &nethttp.Server{Addr: "127.0.0.1:" + fmt.Sprintf("%d", port), Handler: mux}
+	go server.Serve(ln)
+	defer server.Close()
+
+	failParser := &testParser{parseFn: func(line string) (*parser.LogEntry, bool) {
+		return nil, false
+	}}
+
+	src, err := New(pkgsource.InputConfig{
+		Mode:         "pull",
+		URL:          fmt.Sprintf("http://127.0.0.1:%d/logs", port),
+		Protocol:     "plain",
+		PullInterval: "50ms",
+	}, failParser, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := make(chan *plugin.Event, 100)
+
+	done := make(chan error, 1)
+	go func() { done <- src.Run(ctx, out) }()
+
+	time.Sleep(250 * time.Millisecond)
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, nethttp.ErrServerClosed) {
+		t.Fatalf("Run() returned unexpected error: %v", err)
+	}
+
+	stats := src.Stats()
+	if stats.LinesRead == 0 {
+		t.Fatalf("expected LinesRead > 0, got %d", stats.LinesRead)
+	}
+	if stats.ParseErrors != stats.LinesRead {
+		t.Errorf("expected ParseErrors(%d) == LinesRead(%d), every line rejected", stats.ParseErrors, stats.LinesRead)
 	}
 }
 

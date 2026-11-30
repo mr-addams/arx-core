@@ -367,7 +367,7 @@ func TestMQTTBroker_PublishProducesEvent(t *testing.T) {
 	// Use generous TD-07 defaults — this test does not exercise the
 	// limits. The DoS-limit test (broker_dos_test.go) sets tight
 	// limits and verifies the broker actually enforces them.
-	_, out, shutdown := startBrokerSource(t, ctx, addr, brokerTestOptions{})
+	src, out, shutdown := startBrokerSource(t, ctx, addr, brokerTestOptions{})
 	defer shutdown()
 
 	const (
@@ -414,6 +414,29 @@ func TestMQTTBroker_PublishProducesEvent(t *testing.T) {
 	}
 	if string(gotBytes) != payload {
 		t.Errorf("Event.Payload = %q, want %q", gotBytes, payload)
+	}
+
+	// Stats contract: LinesRead counts PUBLISH packets received by the
+	// broker. We received exactly one event, so the hook's
+	// received counter must report 1. Poll briefly to let the counter
+	// catch up to the delivered event.
+	var stats plugin.SourceStats
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		stats = src.Stats()
+		if stats.LinesRead >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if stats.LinesRead != 1 {
+		t.Errorf("Stats().LinesRead = %d, want 1 (one PUBLISH received)", stats.LinesRead)
+	}
+	if stats.Dropped != 0 {
+		t.Errorf("Stats().Dropped = %d, want 0 (Decision 7: block, not drop)", stats.Dropped)
 	}
 }
 

@@ -87,8 +87,10 @@ type ACLChecker interface {
 // directly (dependency rule), so Extra any is the escape hatch, and this
 // struct is the mqtt-owned shape on the other side of that type assertion.
 type BrokerHooks struct {
+	// Auth verifies credentials at CONNECT; nil means no credential check.
 	Auth Authenticator
-	ACL  ACLChecker
+	// ACL authorizes publish/subscribe; nil means DefaultIngestOnlyACL.
+	ACL ACLChecker
 }
 
 // DefaultIngestOnlyACL is the arx-core-shipped ACLChecker that realizes
