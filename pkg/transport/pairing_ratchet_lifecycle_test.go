@@ -55,30 +55,35 @@ func newRatchetTestPair(t *testing.T) *ratchetTestPair {
 }
 
 // dial runs one full session (Dial + mutual challenge) and closes the
-// resulting conn immediately — each call is a fresh QUIC connection, so
-// each call exercises exactly one Decision 3 "successful session" ratchet
-// commit on both sides.
+// resulting conn after the server has committed — each call is a fresh QUIC
+// connection, so each call exercises exactly one Decision 3 "successful
+// session" ratchet commit on both sides.
 //
 // The server's own runMutualChallenge (handleAcceptedConn, spawned by
 // acceptLoop on its own goroutine) commits its side of the ratchet
 // asynchronously relative to Dial returning — Dial only proves the
-// CLIENT's half of the session completed. dial() polls briefly for the
-// server's record to converge with the client's before returning, so
-// every caller can read server-side state immediately afterward without
-// its own race-guard (matching the same async-commit race found and
-// fixed in TestListenDialLoopbackHandshake).
+// CLIENT's half of the session completed. So we poll for convergence FIRST
+// (leaving the conn open so the server has time to commit), then close via
+// defer. With first-contact seeding both slots must converge, so the poll
+// compares current AND previous.
 func (p *ratchetTestPair) dial(t *testing.T) error {
 	t.Helper()
 	conn, err := p.clientTr.Dial(context.Background(), PeerConfig{Host: p.target})
 	if err != nil {
 		return err
 	}
-	_ = conn.CloseWithError(0, "test session done")
+	// Close after the caller is done — defer so the conn is torn down even
+	// if a later assertion fails.
+	defer func() { _ = conn.CloseWithError(0, "test session done") }()
 
-	wantCurrent := p.clientViewOfServer(t).PairingSecretCurrent
+	want := p.clientViewOfServer(t)
+	wantCurrent := want.PairingSecretCurrent
+	wantPrevious := want.PairingSecretPrevious
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if rec, ok := p.serverTr.KnownNodes().lookupRecord(p.clientFP); ok && rec.PairingSecretCurrent == wantCurrent {
+		if rec, ok := p.serverTr.KnownNodes().lookupRecord(p.clientFP); ok &&
+			rec.PairingSecretCurrent == wantCurrent &&
+			rec.PairingSecretPrevious == wantPrevious {
 			return nil
 		}
 		time.Sleep(5 * time.Millisecond)
