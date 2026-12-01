@@ -9,7 +9,6 @@
 package transport
 
 import (
-	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -60,17 +59,6 @@ func sortedPairSalt(fingerprintA, fingerprintB string) []byte {
 	pair := []string{fingerprintA, fingerprintB}
 	sort.Strings(pair)
 	return []byte(pair[0] + "|" + pair[1])
-}
-
-// pairingHMAC computes the wire tag a peer sends to prove knowledge of
-// secret without revealing it: HMAC-SHA256(secret, nonce). Used on both the
-// mesh-wide bootstrap secret (Decision 2, first contact) and the per-
-// fingerprint ratchet secrets (Decision 3, returning peer) — the caller
-// decides which secret(s) to try.
-func pairingHMAC(secret string, nonce []byte) []byte {
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(nonce)
-	return mac.Sum(nil)
 }
 
 // RotatePairingSecret commits next as fingerprint's new
