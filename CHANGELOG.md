@@ -19,6 +19,9 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
 
 ### Removed
 
+- pkg/transport: `KnownNodes.RotatePairingSecret` (breaking) — the
+  pairing-secret ratchet mechanism is removed (see Decision S3 of Flow 004).
+
 ### Fixed
 
 ### Security
