@@ -93,7 +93,7 @@ func TestKnownNodesSaveLoadRoundTrip(t *testing.T) {
 	// path is awkward from a test; instead, we exercise the full path by
 	// using Load to read a file the test writes by hand, then Save to
 	// re-emit it, and re-read. This catches both directions.
-	// Format is now: fingerprint|host|current|previous
+	// Format is now: fingerprint|host
 	contents := "# operator header — preserved on load (skipped, not stored)\n" +
 		"sha256:1111111111111111111111111111111111111111111111111111111111111111|alpha.example.com||\n" +
 		"sha256:2222222222222222222222222222222222222222222222222222222222222222|beta.example.com||\n" +
@@ -137,7 +137,7 @@ func TestKnownNodesSaveLoadRoundTrip(t *testing.T) {
 // they enter the in-memory store).
 func TestKnownNodesLoadIgnoresCommentsAndBlanks(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "known-nodes")
-	// Format is now: fingerprint|host|current|previous
+	// Format is now: fingerprint|host
 	contents := "# header comment, ignored\n" +
 		"\n" + // blank line
 		"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|host-a.example||\n" +
@@ -188,7 +188,7 @@ func TestKnownNodesLoadMalformedLineErrors(t *testing.T) {
 	// with a malformed version and re-Load (failure path). The
 	// all-or-nothing check at the end then has a meaningful previous
 	// state to compare against.
-	// Format is now: fingerprint|host|current|previous
+	// Format is now: fingerprint|host
 	wellFormed := "# header\n" +
 		"sha256:1111111111111111111111111111111111111111111111111111111111111111|good.example||\n" +
 		"sha256:2222222222222222222222222222222222222222222222222222222222222222|another-good.example||\n"
@@ -229,15 +229,11 @@ func TestKnownNodesLoadMalformedLineErrors(t *testing.T) {
 		"lines past the malformed one must not leak into the store on failed Load")
 }
 
-// TestKnownNodesLoadTwoFieldFormat locks down the current 2-field on-disk
-// format (DECISIONS Decision S4): a "sha256:<fp>|host" line must Load
-// cleanly and produce exactly one entry keyed by the fingerprint with the
-// correct host.
-//
-// Note: in RA6 Save still writes the 4-field "fp|host||" format (empty
-// secret slots, ignored on read); the 2-field on-disk format becomes the
-// norm only after RA7 deletes the secret fields. This test pins the load()
-// contract for the 2-field format regardless of what Save emits.
+// TestKnownNodesLoadTwoFieldFormat locks down the canonical 2-field on-disk
+// format (DECISIONS Decision S4, post-RA7): a "sha256:<fp>|host" line must
+// Load cleanly and produce exactly one entry keyed by the fingerprint with the
+// correct host. Save writes this same 2-field format (RA7 removed the empty
+// secret slots that RA6 still emitted as "fp|host||").
 func TestKnownNodesLoadTwoFieldFormat(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "known-nodes")
 	contents := "sha256:9999999999999999999999999999999999999999999999999999999999999999|some.host:1234\n"
@@ -256,9 +252,9 @@ func TestKnownNodesLoadTwoFieldFormat(t *testing.T) {
 
 // TestKnownNodesLoadFlow006FourFieldFormatIgnoresSecrets verifies the legacy
 // Flow 006 4-field format still Loads (backward compatibility) and that the
-// two pairing-secret slots are IGNORED — they are not written into the
-// nodeRecord. The ratchet is gone (RA3-RA5); RA7 will delete the fields
-// entirely, but until then a legacy line must not resurrect the secrets.
+// two pairing-secret slots are IGNORED — they are not stored anywhere. RA7
+// deleted the secret fields from nodeRecord entirely; a legacy line must not
+// resurrect them, and only the host field is retained.
 func TestKnownNodesLoadFlow006FourFieldFormatIgnoresSecrets(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "known-nodes")
 	contents := "sha256:8888888888888888888888888888888888888888888888888888888888888888|legacy.example|secret-current-value|secret-previous-value\n"
@@ -273,10 +269,6 @@ func TestKnownNodesLoadFlow006FourFieldFormatIgnoresSecrets(t *testing.T) {
 	require.True(t, ok, "the fingerprint must be present as the map key")
 	assert.Equal(t, "legacy.example", rec.Host,
 		"the host field must be stored verbatim from a legacy line")
-	assert.Empty(t, rec.PairingSecretCurrent,
-		"the current pairing-secret slot must be empty (secrets ignored on read)")
-	assert.Empty(t, rec.PairingSecretPrevious,
-		"the previous pairing-secret slot must be empty (secrets ignored on read)")
 }
 
 // TestKnownNodesLoadRejectsPreFlow006HostFirstFormat is the security-critical
@@ -316,12 +308,11 @@ func TestKnownNodesLoadRejectsThreeFields(t *testing.T) {
 }
 
 // TestKnownNodesLoadAbsorbsExtraFieldsWithSplitN4 documents the SplitN(4)
-// behavior mandated by the brief (DECISIONS Decision S4): a line with more
-// than 4 "|"-separated fields is absorbed into the 4th substring (parts[3])
-// rather than rejected, because SplitN caps the result at 4 substrings. A
-// stray "|" inside a value must not split further and corrupt the parse.
-// Since the secret slots are ignored on read, the absorbed tail is harmless —
-// only the fingerprint (parts[0], sha256:-gated) and host (parts[1]) matter.
+// behavior: a line with more than 4 "|"-separated fields is absorbed into the
+// 4th substring (parts[3]) rather than rejected, because SplitN caps the
+// result at 4 substrings. A stray "|" inside a value must not split further
+// and corrupt the parse. Only the fingerprint (parts[0], sha256:-gated) and
+// host (parts[1]) matter; the absorbed tail is ignored.
 func TestKnownNodesLoadAbsorbsExtraFieldsWithSplitN4(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "known-nodes")
 	contents := "sha256:5555555555555555555555555555555555555555555555555555555555555555|absorb.example|cur|prev|extra|more\n"
@@ -331,15 +322,65 @@ func TestKnownNodesLoadAbsorbsExtraFieldsWithSplitN4(t *testing.T) {
 	kn := NewKnownNodes(path)
 	require.NotNil(t, kn)
 	assert.Len(t, kn.entries, 1,
-		"a 6-field line must be absorbed into a single 4-substring entry, not rejected")
+		"a 6-field line must be absorbed into a single entry, not rejected")
 	rec, ok := kn.entries["sha256:5555555555555555555555555555555555555555555555555555555555555555"]
 	require.True(t, ok, "the fingerprint must be present as the map key")
 	assert.Equal(t, "absorb.example", rec.Host,
 		"the host field must be stored verbatim; the absorbed tail is ignored")
-	assert.Empty(t, rec.PairingSecretCurrent,
-		"the current pairing-secret slot must be empty (secrets ignored on read)")
-	assert.Empty(t, rec.PairingSecretPrevious,
-		"the previous pairing-secret slot must be empty (secrets ignored on read)")
+}
+
+// TestKnownNodesMigratesFlow006FileOnFirstPin verifies that a legacy Flow 006
+// 4-field known-nodes file is transparently rewritten in the canonical 2-field
+// format on the first Pin (migration-on-first-pin). The legacy record is
+// preserved (fingerprint + host) but its pairing-secret slots are dropped —
+// RA7 removed the secret fields and Save never writes them again.
+//
+// The migration is a side effect of saveLocked now emitting only 2 fields:
+// loading a legacy line keeps fp+host in memory, and the next Pin's save
+// re-serializes every entry in the 2-field format, so the legacy line leaves
+// the 4-field shape behind without any explicit migration code.
+func TestKnownNodesMigratesFlow006FileOnFirstPin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "known-nodes")
+	// Legacy 4-field line: fingerprint|host|current|previous.
+	legacy := "sha256:1111111111111111111111111111111111111111111111111111111111111111|legacy.example|deadbeef|cafe\n"
+	require.NoError(t, os.WriteFile(path, []byte(legacy), 0o600),
+		"sanity: legacy precondition file must be written")
+
+	kn := NewKnownNodes(path)
+	require.NotNil(t, kn)
+	require.NoError(t, kn.Load(), "Load of a legacy file must succeed")
+	require.Len(t, kn.entries, 1, "legacy file must load as one entry")
+
+	// First Pin of a NEW fingerprint triggers a save, which must rewrite the
+	// whole file in the canonical 2-field format.
+	newFP := "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	require.NoError(t, kn.Pin("new.example", newFP, nil),
+		"Pin of a new fingerprint must succeed")
+
+	// Re-read the file: every non-empty line must now have exactly 2 fields.
+	data, err := os.ReadFile(path)
+	require.NoError(t, err, "post-Pin read must succeed")
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		require.Len(t, parts, 2,
+			"every non-empty line must be exactly 2 fields (fp|host), got %d: %q", len(parts), line)
+	}
+
+	// The legacy record must be preserved (fingerprint + host), without secrets.
+	legacyRec, ok := kn.entries["sha256:1111111111111111111111111111111111111111111111111111111111111111"]
+	require.True(t, ok, "legacy fingerprint must survive migration")
+	assert.Equal(t, "legacy.example", legacyRec.Host,
+		"legacy host must survive migration")
+
+	// And the re-read file must contain both records as 2-field fp|host lines.
+	assert.Contains(t, string(data),
+		"sha256:1111111111111111111111111111111111111111111111111111111111111111|legacy.example",
+		"legacy record must be rewritten as 2-field fp|host")
+	assert.Contains(t, string(data), "sha256:2222222222222222222222222222222222222222222222222222222222222222|new.example",
+		"new pin must be written as 2-field fp|host")
 }
 
 // TestKnownNodesSaveEmptyWritesEmptyFile locks down the documented

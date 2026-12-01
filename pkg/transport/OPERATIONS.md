@@ -397,12 +397,12 @@ To manually edit the known-nodes file:
 Configurable via `Config.KnownNodesPath`. Required when `Enabled` is `true`.
 No default and no env var in v0.1.0 (the path must be explicitly supplied).
 
-### Format (Flow 006 — breaking change from v0.6.x)
+### Format (canonical — 2 fields; Flow 006 4-field is legacy read-only)
 
 One entry per line, **keyed by fingerprint**:
 
 ```
-<fingerprint>|<host>|<pairing-secret-current>|<pairing-secret-previous>
+<fingerprint>|<host>
 ```
 
 - **fingerprint (the key):** the canonical `sha256:<hex>` fingerprint — the
@@ -411,38 +411,41 @@ One entry per line, **keyed by fingerprint**:
 - **host:** the peer's last-seen dial address. Diagnostic only — never
   gates a trust decision; do not hand-edit this expecting it to enforce
   anything.
-- **pairing-secret-current / -previous:** hex-encoded HKDF output, the
-  Decision 3 ratchet state. Empty for a peer pinned before its first
-  successful pairing round completed. Do not hand-edit these — an
-  incorrect value here causes a spurious ratchet-desync hard-reject on the
-  next session, not a security improvement.
-- **Separator:** `|` (pipe), 4 fields (`strings.SplitN(line, "|", 4)`).
+- **Separator:** `|` (pipe), 2 fields (`strings.SplitN(line, "|", 4)`).
 - **Comments:** lines starting with `#` are ignored.
 - **Blank lines:** ignored.
 - **Permissions:** `0600` (owner read/write only).
 - **Atomic save:** the transport writes via temp-file-then-rename. A crash
   during save leaves the old file intact.
-- **Not compatible with pre-Flow-006 files.** No automatic migration
-  (arx-core is pre-1.0) — delete the old file and re-pin on next contact.
+- **Legacy 4-field files:** a pre-RA7 file with the
+  `<fingerprint>|<host>|<pairing-secret-current>|<pairing-secret-previous>`
+  format still Loads (the two secret slots are ignored on read). The first
+  Pin after upgrade transparently rewrites the whole file in the 2-field
+  format — no manual migration needed.
+- **Not compatible with pre-Flow-006 host-first files.** No automatic
+  migration (arx-core is pre-1.0) — delete the old file and re-pin on next
+  contact.
 
 ### Example
 
 ```
 # hub
-sha256:4f8a2b3c1d9e7f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a|hub.example.net:4097|a1b2c3d4e5f6...|
-# spoke-1 (has completed at least one ratchet rotation)
-sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789|spoke-1.example.net:4097|f6e5d4c3b2a1...|a1b2c3d4e5f6...
+sha256:4f8a2b3c1d9e7f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a|hub.example.net:4097
+# spoke-1
+sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789|spoke-1.example.net:4097
 ```
 
 ### Manual Editing Procedure
 
 1. Open the file in a text editor.
-2. Add or remove whole lines (fingerprint + all 4 fields together). Do NOT
-   hand-craft a pairing-secret field — those are only ever produced by the
-   HKDF ratchet; an operator-invented value will fail the next session's
-   verification.
+2. Add or remove whole lines (fingerprint + host together). Each data line
+   is exactly `fingerprint|host`.
 3. Save the file.
 4. Restart the node for changes to take effect (no live reload).
+
+> If you open a pre-RA7 file that still has 4 fields, you can leave it as is
+> — the first Pin rewrites it to the 2-field format automatically. Or edit
+> each line down to `fingerprint|host` by hand.
 
 The transport's `KnownNodes.Load()` method can re-read the file at runtime,
 but SIGHUP wiring is a future-flow task (DECISION D25 forbids live

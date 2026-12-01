@@ -16,11 +16,22 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
 - pkg/transport: removed the pairing-secret ratchet mechanism; a pinned
   fingerprint no longer re-proves the pairing secret on reconnect (see
   .opencode/flows/004_2026-12-01_hot-peer-reload/DECISIONS.md, Decision S3).
+- pkg/transport: known-nodes now writes the canonical 2-field
+  `<fingerprint>|<host>` format; the legacy Flow 006 4-field format
+  (`fingerprint|host|current|previous`) is read-only and transparently
+  rewritten on the first Pin (Decision S4, RA7).
 
 ### Removed
 
 - pkg/transport: `KnownNodes.RotatePairingSecret` (breaking) — the
   pairing-secret ratchet mechanism is removed (see Decision S3 of Flow 004).
+- pkg/transport: `KnownNodes.lookupRecord` (internal) — the unexported
+  ratchet accessor is removed (RA7); test helpers now read
+  `KnownNodes.Check` / the in-memory map directly.
+- pkg/transport: `nodeRecord.PairingSecretCurrent` /
+  `nodeRecord.PairingSecretPrevious` (internal) — the persisted
+  pairing-secret fields are removed; the known-nodes store now carries only
+  the diagnostic host (Decision S4, RA7).
 
 ### Fixed
 

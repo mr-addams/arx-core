@@ -152,22 +152,23 @@ fingerprint = "sha256:" + hex(SHA256(ed25519_public_key))
 - Prefix `sha256:` makes the fingerprint self-describing in logs and config.
 - Example: `sha256:4f8a2b3c1d9e7f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a`
 
-### Known-Nodes File Format (Flow 006 — breaking change from v0.6.x)
+### Known-Nodes File Format (canonical — 2 fields; Flow 006 4-field is legacy read-only)
 
 Line-oriented, human-editable, **keyed by fingerprint, not host**:
 
 ```
 # comments start with '#' and are ignored
 # blank lines are ignored
-fingerprint|host|pairing-secret-current|pairing-secret-previous
-fingerprint|host|pairing-secret-current|pairing-secret-previous
+fingerprint|host
+fingerprint|host
 ```
 
-- Separator: `|` (pipe), 4 fields. `host` is diagnostic (last-seen address)
+- Separator: `|` (pipe), 2 fields. `host` is diagnostic (last-seen address)
   only — it never gates trust (see "Fingerprint-keyed storage" below).
-  `pairing-secret-current`/`-previous` are hex-encoded HKDF output (Flow 006
-  Decision 3's ratchet, below) and are empty for a peer that has not
-  completed a pairing round yet.
+- Legacy 4-field files (`fingerprint|host|pairing-secret-current|pairing-secret-previous`,
+  Flow 006 Decision 3's ratchet) still Load — the two secret slots are
+  ignored on read. The first Pin after upgrade rewrites the file to the
+  2-field format automatically.
 - File permissions: `0600` (owner read/write only).
 - Atomic save: temp-file-then-rename pattern prevents half-written files.
 - Manual editing: edit the file, save, restart the node (no live reload).

@@ -62,12 +62,12 @@ func newHandshakeTestPair(t *testing.T) *handshakeTestPair {
 // each call exercises exactly one successful handshake.
 //
 // The server's own runMutualChallenge (handleAcceptedConn, spawned by
-// acceptLoop on its own goroutine) commits its side of the session
-// asynchronously relative to Dial returning — Dial only proves the
-// CLIENT's half of the session completed. dial() polls briefly for the
-// server's record to converge with the client's before returning, so
-// every caller can read server-side state immediately afterward without
-// its own race-guard.
+// acceptLoop on its own goroutine) commits the client's fingerprint to the
+// server's KnownNodes store asynchronously relative to Dial returning —
+// Dial only proves the CLIENT's half of the session completed. dial() polls
+// Check() briefly for the server's record of the client fingerprint to
+// converge before returning, so every caller can read server-side state
+// immediately afterward without its own race-guard.
 func (p *handshakeTestPair) dial(t *testing.T) error {
 	t.Helper()
 	conn, err := p.clientTr.Dial(context.Background(), PeerConfig{Host: p.target})
@@ -76,21 +76,17 @@ func (p *handshakeTestPair) dial(t *testing.T) error {
 	}
 	_ = conn.CloseWithError(0, "test session done")
 
-	// Inline of the old clientViewOfServer helper: read the client's own
-	// record of the server fingerprint so we can wait for the server's
-	// side to converge to the same derived secret.
-	clientRec, ok := p.clientTr.KnownNodes().lookupRecord(p.serverFP)
-	require.True(t, ok, "client has no record of server fingerprint")
-	wantCurrent := clientRec.PairingSecretCurrent
-
+	// Poll the server's KnownNodes until it has pinned the client's
+	// fingerprint (Check is the boolean pin accessor; RA7 removed the
+	// ratchet-secret convergence this helper used to wait for).
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if rec, ok := p.serverTr.KnownNodes().lookupRecord(p.clientFP); ok && rec.PairingSecretCurrent == wantCurrent {
+		if p.serverTr.KnownNodes().Check(p.clientFP) {
 			return nil
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("server-side ratchet commit did not converge with client within 2s")
+	t.Fatalf("server-side pin of client fingerprint did not converge within 2s")
 	return nil
 }
 

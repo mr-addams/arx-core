@@ -1149,23 +1149,17 @@ func peerFingerprint(t *testing.T, pub ed25519.PublicKey) string {
 	return "sha256:" + hexEncodeToString(sha256Of(pub))
 }
 
-// findHostPinnedTo scans the known-nodes store for a
-// host pinned to the given fingerprint. Returns the
-// host string on match, "" on no match.
+// findHostPinnedTo returns the host pinned to the given fingerprint, or ""
+// on no match.
 //
-// The KnownNodes type's entries map is unexported, so a
-// full-enumeration accessor doesn't exist. We read the
-// store's on-disk file (its only public read surface for
-// "all entries") and parse it. This is a test-only
-// round-trip; the production code never goes through
-// this path.
+// KnownNodes.entries is unexported but this test is in the same package, so
+// it reads the map directly under the store's RLock — no internal accessor
+// needed (RA7 removed the old one).
 func findHostPinnedTo(t *testing.T, kn *KnownNodes, fingerprint string) string {
 	t.Helper()
-	// KnownNodes is now keyed by fingerprint (Flow 006 Decision 1);
-	// the public Check method returns a bool. The unexported
-	// lookupRecord method returns the full nodeRecord, which includes
-	// the Host field. Since we are in the same package, we can use it.
-	rec, ok := kn.lookupRecord(fingerprint)
+	kn.mu.RLock()
+	defer kn.mu.RUnlock()
+	rec, ok := kn.entries[fingerprint]
 	if !ok {
 		return ""
 	}

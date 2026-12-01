@@ -2,9 +2,8 @@
 //
 // Implements the fingerprint pin/check side of the handshake (DECISION D24,
 // revised by Flow 006 Decision 1): each peer's Ed25519 fingerprint is the
-// store's primary key, with a per-fingerprint record carrying the last-seen
-// network address (diagnostic only) and the Flow 006 pairing-secret ratchet
-// state (Decision 3).
+// store's primary key, with a per-fingerprint record carrying only the
+// last-seen network address (diagnostic only).
 //
 // Flow 006 Decision 1 migrated this store from host-keyed to fingerprint-
 // keyed. The original design keyed by host string on the theory that "host →
@@ -21,12 +20,12 @@
 // One consequence: the OLD "TOFU mismatch" concept (same host, different
 // fingerprint → hard-reject) is structurally impossible once keyed by
 // fingerprint — a map lookup by fingerprint cannot return a stored value
-// that differs from the key you looked it up by. That attack class is
-// superseded by two Flow 006 additions that are strictly stronger: an
-// unrecognised fingerprint must pass the pairing-secret gate (Decision 2)
-// before it is ever pinned, and a recognised fingerprint whose presented
-// pairing-secret matches neither ratchet slot is a "ratchet desync" reject
-// (Decision 3) — that is the new hard-reject signal, replacing the old one.
+// that differs from the key you looked it up by. That attack class is now
+// superseded by the Flow 006 pairing-secret gate (Decision 2): an
+// unrecognised fingerprint must prove knowledge of the mesh pairing secret
+// before it is ever pinned. (The Flow 006 Decision 3 ratchet and its
+// persisted pairing-secret fields were removed in RA3-RA5 and RA7 — this
+// known-nodes store now carries only the diagnostic host, no secrets.)
 //
 // The host field is kept as a NON-trust-affecting diagnostic: when a known
 // fingerprint reconnects from a different IP than last recorded, Pin fires
@@ -58,15 +57,10 @@ import (
 // or the configured peer.Host on the dial side). It is diagnostic only —
 // see the file header for why it must never gate a trust decision.
 //
-// PairingSecretCurrent / PairingSecretPrevious are the Decision 3 ratchet
-// slots. Both are empty for a fingerprint pinned before Flow 006 shipped, or
-// for a peer whose pairing handshake has not yet completed a first
-// rotation; the caller (Group B/C wiring) treats an empty current slot as
-// "no ratchet state yet, fall back to the pairing-secret gate."
+// The two Decision 3 ratchet slots were removed by RA7 — the known-nodes
+// store now carries only the diagnostic host.
 type nodeRecord struct {
-	Host                  string
-	PairingSecretCurrent  string
-	PairingSecretPrevious string
+	Host string
 }
 
 // KnownNodes is an in-memory map of fingerprint → nodeRecord, plus the path
@@ -75,11 +69,11 @@ type nodeRecord struct {
 // Concurrency: a sync.RWMutex guards the entries map. Read paths (Check
 // reads by fingerprint; Save's internal iteration under RLock) take RLock
 // and can run in parallel with each other. Write paths (Load replaces the
-// whole map; Pin/RotatePairingSecret mutate one entry under Lock-for-the-
-// whole-op so that the in-memory update and the on-disk persist are a
-// single atomic step) take the write lock. The map is never returned to
-// callers — all access goes through methods that hold the lock — so no
-// caller can bypass synchronization by holding a reference.
+// whole map; Pin mutates one entry under Lock-for-the-whole-op so that the
+// in-memory update and the on-disk persist are a single atomic step) take
+// the write lock. The map is never returned to callers — all access goes
+// through methods that hold the lock — so no caller can bypass
+// synchronization by holding a reference.
 type KnownNodes struct {
 	mu      sync.RWMutex
 	entries map[string]nodeRecord
@@ -139,25 +133,30 @@ func NewKnownNodes(path string) *KnownNodes {
 // also does the mutation itself under Lock. Keeping load side-effect-free
 // makes it easy to test in isolation.
 //
-// Two on-disk formats are accepted (DECISIONS Decision S4, post-ratchet):
+// Two on-disk formats are accepted:
 //
 //	# comments start with '#' and are ignored
 //	# blank lines are ignored
-//	fingerprint|host                          // current format (2 fields)
-//	fingerprint|host|current-secret|previous  // legacy Flow 006 (4 fields)
+//	fingerprint|host                          // canonical format (2 fields)
+//	fingerprint|host|current-secret|previous  // legacy Flow 006 (4 fields, read-only)
+//
+// The canonical format is 2 fields (DECISIONS Decision S4, post-RA7). The
+// legacy Flow 006 4-field format is accepted on READ only, for backward
+// compatibility with files written before RA7 deleted the pairing-secret
+// fields; those two secret slots are ignored on read (the ratchet was
+// removed in RA3-RA5, the fields in RA7). Only the host field (parts[1])
+// is stored. A legacy file is transparently rewritten in the 2-field format
+// on the next save (e.g. Pin's migration-on-first-pin).
 //
 // "fingerprint" is "sha256:" + lowercase hex and is the map key. "host" is a
-// network identifier (diagnostic only — see the file header). The legacy
-// Flow 006 4-field format also carries two pairing-secret slots; those are
-// ignored on read (the ratchet was removed in RA3-RA5, RA7 deletes the
-// fields). Only the host field (parts[1]) is stored.
+// network identifier (diagnostic only — see the file header).
 //
 // Parsing order per data line:
 //
 //  1. SplitN(trimmed, "|", 4) — the field-count gate runs first.
 //  2. Field count (len(parts)) must be 2 or 4; 1 or 3 is malformed. SplitN
 //     caps len(parts) at 4, so a line with 5+ fields is absorbed into
-//     parts[3] and accepted (the secret slots are ignored on read).
+//     parts[3] and accepted (the legacy secret slots are ignored on read).
 //  3. parts[0] must start with "sha256:"; a pre-Flow-006 "host|fingerprint"
 //     line (host in parts[0]) is rejected — see OPERATIONS.md §6.
 //
@@ -260,11 +259,11 @@ func (kn *KnownNodes) Load() error {
 
 // Save atomically writes the current entries map to kn.path.
 //
-// The on-disk format is the same line-oriented
-// <fingerprint>|<host>|<current>|<previous> that load() reads. Comments are
-// NOT written by Save — same rationale as the pre-Flow-006 format: the
-// in-memory store does not carry comments, and operators who want a header
-// edit the file by hand after Save (OPERATIONS.md).
+// The on-disk format is the canonical 2-field line-oriented
+// <fingerprint>|<host> that load() reads. Comments are NOT written by Save
+// — same rationale as the pre-Flow-006 format: the in-memory store does not
+// carry comments, and operators who want a header edit the file by hand
+// after Save (OPERATIONS.md).
 //
 // Atomicity is the temp-file-then-rename pattern: a crash mid-write must
 // not leave a half-written known-nodes file. 0600 matches the identity-file
@@ -312,9 +311,8 @@ func (kn *KnownNodes) Check(fingerprint string) (known bool) {
 // Three cases:
 //
 //   - fingerprint is NOT in the store → first-contact pin. A fresh
-//     nodeRecord is written (both ratchet secrets empty; Decision 3's
-//     rotation logic fills PairingSecretCurrent on the first successful
-//     post-pairing session). Persisted; return nil.
+//     nodeRecord is written (host only — RA7 removed the ratchet secret
+//     slots). Persisted; return nil.
 //   - fingerprint IS in the store and host's IP matches the recorded IP
 //     (net.SplitHostPort; a parse failure falls back to comparing the raw
 //     string) → idempotent no-op. No disk write — this is the common path
@@ -383,35 +381,21 @@ func sameIP(a, b string) bool {
 	return aHost == bHost
 }
 
-// lookupRecord returns the currently-stored nodeRecord for fingerprint, or
-// the zero value and false if the fingerprint is not pinned.
-//
-// Unexported: this is the Group C ratchet accessor (RotatePairingSecret and
-// its callers need the current/previous secret slots) and the Q2 verifier's
-// diagnostic-message accessor. Pin/Check remain the only public write/read
-// surface.
-func (kn *KnownNodes) lookupRecord(fingerprint string) (nodeRecord, bool) {
-	kn.mu.RLock()
-	defer kn.mu.RUnlock()
-	rec, ok := kn.entries[fingerprint]
-	return rec, ok
-}
-
-// saveLocked is the on-disk persistence primitive used by both Save and Pin.
+// saveLocked is the on-disk persistence primitive used by Save and Pin.
 // It must be called with mu already held: by RLock from Save (read-locked
 // iterators are safe because nothing mutates the map during the call), and
-// by Lock from Pin / RotatePairingSecret (both mutate the map under the
-// write lock, and the persist step is part of the same atomic operation).
+// by Lock from Pin (which mutates the map under the write lock, and the
+// persist step is part of the same atomic operation).
+//
+// Writes the canonical 2-field format: <fingerprint>|<host>\n. The legacy
+// Flow 006 4-field format is never written by saveLocked (RA7 removed the
+// secret fields); a legacy file is rewritten in this format on the next save.
 func (kn *KnownNodes) saveLocked() error {
 	var buf bytes.Buffer
 	for fp, rec := range kn.entries {
 		buf.WriteString(fp)
 		buf.WriteByte('|')
 		buf.WriteString(rec.Host)
-		buf.WriteByte('|')
-		buf.WriteString(rec.PairingSecretCurrent)
-		buf.WriteByte('|')
-		buf.WriteString(rec.PairingSecretPrevious)
 		buf.WriteByte('\n')
 	}
 
