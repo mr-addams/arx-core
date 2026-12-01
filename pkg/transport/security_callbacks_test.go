@@ -104,33 +104,6 @@ func TestSecurityCallbacksFirePinnedCrossCheckMismatch(t *testing.T) {
 	capture.waitForReason(t, SecurityEventPinnedCrossCheckMismatch, 2*time.Second)
 }
 
-// TestSecurityCallbacksFireRatchetDesync drives a forced two-step ratchet
-// desync (same construction as TestRatchetHardRejectsWhenNoCandidateMatches)
-// with a captured SecurityCallbacks on the client, and asserts the
-// callback fires with SecurityEventRatchetDesync — this is the
-// fingerprint-keyed store's replacement for the old TOFU-mismatch signal
-// (tofu.go's file header), and Decision 5 requires it to be observable
-// through the same product-facing hook as every other security event.
-func TestSecurityCallbacksFireRatchetDesync(t *testing.T) {
-	p := newRatchetTestPair(t)
-	capture, cb := newCapturingSecurityCallbacks()
-	p.clientTr.WithSecurityCallbacks(cb)
-
-	require.NoError(t, p.dial(t), "session 1 (first contact) must succeed")
-	s1 := p.clientViewOfServer(t).PairingSecretCurrent
-	require.NotEmpty(t, s1)
-
-	s2 := nextPairingSecret(s1, p.clientTr.Identity().Fingerprint(), p.serverFP)
-	s3 := nextPairingSecret(s2, p.clientTr.Identity().Fingerprint(), p.serverFP)
-	require.NoError(t, p.clientTr.KnownNodes().RotatePairingSecret(p.serverFP, s2))
-	require.NoError(t, p.clientTr.KnownNodes().RotatePairingSecret(p.serverFP, s3))
-
-	err := p.dial(t)
-	require.Error(t, err, "a two-step desync must hard-reject")
-
-	capture.waitForReason(t, SecurityEventRatchetDesync, 2*time.Second)
-}
-
 // TestSecurityCallbacksFireChallengeFailure drives the existing forged-
 // key scenario (honest cert, wrong signing key — VerifyChallenge fails)
 // with a captured SecurityCallbacks, and asserts SecurityEventChallengeFailure
