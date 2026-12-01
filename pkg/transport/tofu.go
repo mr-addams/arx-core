@@ -90,8 +90,9 @@ type KnownNodes struct {
 // file is present, an internal load() is invoked; a parse error from load
 // (malformed line) is intentionally swallowed here — surfacing it as a
 // constructor return value would force every caller to handle errors they
-// would almost always ignore. The "broken file" case is detected at the
-// point of use (T3's Check) with a hard-reject, not at construction time.
+// would almost always ignore. Callers that must not silently lose existing
+// pins call Load() immediately after construction (as New() now does,
+// Decision H1 of Flow 004) to surface a malformed file at construction time.
 //
 // path may point to a file that does not exist yet; that is the first-run
 // case and is the common path, not an error. path is stored verbatim for

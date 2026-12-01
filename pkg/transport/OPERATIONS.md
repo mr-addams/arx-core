@@ -363,6 +363,37 @@ ownership of the corresponding private key. Possible causes:
 **Operator action:** investigate the peer's identity file. If the file is
 corrupted, restore from backup or generate a new key and re-pin on all peers.
 
+### Node Fails to Start: Malformed Known-Nodes File
+
+If the known-nodes file is malformed (a line without the expected `|`
+separator, or a pre-Flow-006 host-first line), `transport.New` fails at
+construction time instead of silently starting with an empty trust store:
+
+```
+transport: load known-nodes: malformed line 3: expected 2 or 4 '|'-separated fields (fingerprint|host[|current|previous]), got 1
+```
+
+The error is surfaced by `New` calling `KnownNodes.Load()` immediately after
+construction (Decision H1 of Flow 004). A missing file is NOT an error — that
+is the normal first-start case and `New` succeeds. Only a present-but-broken
+file fails.
+
+What it means: the file exists but a line does not match the canonical
+`<fingerprint>|<host>` format (see §6). This happens when the file is
+hand-edited incorrectly, corrupted on disk, or written in a pre-Flow-006
+format that the store no longer accepts.
+
+What to do:
+
+1. Inspect the file (see §6 for the canonical format). Find the line the
+   error names and check its `|` separators and `sha256:` prefix.
+2. If the file is recoverable, fix the offending line(s) by hand and
+   restart the node.
+3. If the file is unrecoverable, restore it from backup and restart.
+4. If the file is truly gone and no critical peer pins depend on it, delete
+   it and let the node restart with a fresh, empty known-nodes — every peer
+   will then re-pin on first contact (see §1 / §2).
+
 ### Log Lines to Grep
 
 | What to look for | Log pattern | Severity |

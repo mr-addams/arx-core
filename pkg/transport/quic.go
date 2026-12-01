@@ -567,11 +567,15 @@ func New(cfg Config) (*Transport, error) {
 		return nil, fmt.Errorf("transport: load identity: %w", err)
 	}
 
-	// TOFU store. NewKnownNodes does not return an error by
-	// design (T1) — a missing file is first-start, a malformed
-	// file is detected at the point of use by Check. We just
-	// hold the resulting *KnownNodes.
+	// TOFU store. NewKnownNodes itself swallows a parse error
+	// (see its godoc); New() immediately calls Load() to surface
+	// it here instead, so a malformed file fails fast at
+	// construction rather than silently running with an empty
+	// trust store (Decision H1 of Flow 004).
 	known := NewKnownNodes(resolved.KnownNodesPath)
+	if err := known.Load(); err != nil {
+		return nil, fmt.Errorf("transport: load known-nodes: %w", err)
+	}
 
 	return &Transport{
 		enabled:       resolved.Enabled,

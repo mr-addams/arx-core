@@ -469,6 +469,81 @@ func TestNewUnwritableIdentityPathErrors(t *testing.T) {
 	}
 }
 
+// TestNewFailsOnMalformedKnownNodesAndLeavesFileUntouched verifies the H1
+// contract: New() must fail fast when the known-nodes file is malformed, and
+// must NOT rewrite the file — a failed construction leaves the operator's
+// broken file intact so it can be inspected or restored from backup.
+//
+// Setup: a temp dir with a known-nodes file containing a line that has no
+// '|' separator — load() rejects it as "malformed line ... got 1".
+// Action: New(cfg) with KnownNodesPath pointing at that file.
+// Expect:
+//
+//   - err is non-nil (New surfaces the parse error via Load()).
+//   - The on-disk file is byte-identical to what we wrote (New did not
+//     rewrite or truncate the broken file).
+func TestNewFailsOnMalformedKnownNodesAndLeavesFileUntouched(t *testing.T) {
+	dir := t.TempDir()
+	malformedPath := filepath.Join(dir, "known-nodes")
+
+	// A line with no '|' separator: load() rejects it as a malformed line
+	// (expected 2 or 4 '|'-separated fields, got 1).
+	const malformed = "this-line-has-no-separator\n"
+	if err := os.WriteFile(malformedPath, []byte(malformed), 0o600); err != nil {
+		t.Fatalf("write malformed known-nodes: %v", err)
+	}
+
+	cfg := validConfig(t, dir)
+
+	_, err := New(cfg)
+	if err == nil {
+		t.Fatal("New on malformed known-nodes returned nil error; want failure")
+	}
+
+	// The file must be untouched: New's failed Load() mutates only the
+	// in-memory map (and even then it returns before the swap on error),
+	// never the on-disk bytes.
+	postBytes, err := os.ReadFile(malformedPath)
+	if err != nil {
+		t.Fatalf("read known-nodes after failed New: %v", err)
+	}
+	if !bytesEqual([]byte(malformed), postBytes) {
+		t.Error("New modified the malformed known-nodes file on the failure path")
+	}
+}
+
+// TestNewSucceedsWithMissingKnownNodes verifies the first-start contract:
+// a KnownNodesPath that points at a non-existent file is the common path
+// (empty trust store), and New must succeed — the malformed-file fast-fail
+// from H1 must not turn a missing file into an error.
+//
+// Setup: a temp dir with NO known-nodes file.
+// Action: New(cfg).
+// Expect:
+//
+//   - err is nil.
+//   - The returned *Transport is non-nil with a non-nil known-nodes store.
+func TestNewSucceedsWithMissingKnownNodes(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+
+	// Sanity: the known-nodes file must not exist before New.
+	if _, err := os.Stat(cfg.KnownNodesPath); !os.IsNotExist(err) {
+		t.Fatalf("pre-condition: known-nodes file should not exist, stat err = %v", err)
+	}
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New on missing known-nodes returned error: %v", err)
+	}
+	if tr == nil {
+		t.Fatal("New on missing known-nodes returned nil *Transport")
+	}
+	if tr.KnownNodes() == nil {
+		t.Error("New returned Transport with nil KnownNodes")
+	}
+}
+
 // bytesEqual is a tiny helper to keep the test body readable.
 // We could use bytes.Equal from the standard library, but that
 // would require an additional import for a single use; a local
