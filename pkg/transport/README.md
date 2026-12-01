@@ -264,9 +264,12 @@ The transport does **NOT** protect against:
 - **Peer compromise after pinning** — an attacker who steals a peer's private
   key after the fingerprint was pinned will pass the TOFU check. Key rotation
   (see [OPERATIONS.md](OPERATIONS.md)) is the mitigation.
-- **Stolen `PairingSecret` with live config access** — the Decision 3 ratchet
-  narrows the blast radius of a STALE leaked secret, not a live one; an
-  attacker who can currently read the config sees the current secret too.
+- **Stolen `PairingSecret` with config access** — whoever reads the
+  config sees the mesh secret, live or historical; there is no rotation
+  that narrows this (Flow 004 removed the per-peer ratchet that
+  previously did, at the cost of fragile two-sided commit state — see
+  DECISIONS S3 of Flow 004). Treat `PairingSecret` with the same
+  access-control posture as the identity key.
 - **Distributed / high-volume UDP flood** — the rate limiter caps a SINGLE
   source IP; it is not a distributed-flood defense, and its counters are
   in-process (reset on restart, not shared across nodes). Rate-limit UDP at

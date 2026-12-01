@@ -51,10 +51,13 @@ where any node that could reach the listener was auto-trusted.
 2. Copy the SAME value into every node's `Config.PairingSecret` in the mesh.
 3. `Config.Validate()` rejects `Enabled=true` with a non-empty `Peers` and
    an empty `PairingSecret` — the gate cannot be silently skipped.
-4. After first contact, the secret is superseded per-peer by an
-   automatically-rotating derived value (see "Key Rotation," §3) — the
-   original `PairingSecret` value only matters for a NODE'S FIRST EVER
-   contact with each peer, not every reconnect.
+4. After first contact, the fingerprint is pinned and the pairing secret
+   is never re-checked again for that peer (TLS plus the per-session
+   Ed25519 signature authenticate every reconnect) — the `PairingSecret`
+   value only matters for a NODE'S FIRST EVER contact with each peer, not
+   every reconnect. Flow 004 removed the automatically-rotating per-peer
+   secret ("ratchet") that an earlier version of this document described
+   here; see PROTOCOL.md §4 for the current (first-contact-only) model.
 
 **This is coarser than per-peer identity pinning.** It answers "does this
 caller know our mesh's bootstrap secret," not "is this specifically node
@@ -69,6 +72,8 @@ by 64 lowercase hex characters (SHA-256 of the Ed25519 public key).
 - File permissions are `0600` automatically.
 - Back up the key file. Losing it forces a key rotation across all peers.
 - On-disk encryption is the operator's responsibility.
+
+**Replacing the mesh secret** (e.g. suspected compromise, routine rotation policy): generate a new `PairingSecret`, distribute it to every node, restart each node. Already-pinned peers are unaffected — the pairing secret only gates a fingerprint's FIRST contact, so replacing it does not disconnect or re-challenge any peer that is already known on either side. Only a brand-new node (or a node whose known-nodes file was reset) needs the new secret to complete its first contact.
 
 ### Fingerprint Exchange Procedure
 
@@ -151,12 +156,6 @@ who lands the first connection will be pinned as the legitimate peer.
 > (the new key just needs the mesh's `PairingSecret`, not a pre-share dance
 > with every peer) but the pre-share sequence below is still the safer,
 > zero-downtime-guaranteed procedure and remains the recommendation.
->
-> Separately, do not confuse identity-key rotation (this section, a manual,
-> operator-initiated action) with the Flow 006 pairing-secret RATCHET
-> (PROTOCOL.md §4), which is automatic, silent, and rotates a DIFFERENT
-> secret (the per-peer pairing tag, not the Ed25519 identity) after every
-> successful session — no operator action, no restart, nothing to do here.
 
 Key rotation is the most safety-critical operation. The transport uses TOFU
 with hard-reject on mismatch (DECISION D24), so a key change on one node

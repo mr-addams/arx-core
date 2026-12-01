@@ -168,7 +168,9 @@ fingerprint|host
 - Legacy 4-field files (`fingerprint|host|pairing-secret-current|pairing-secret-previous`,
   Flow 006 Decision 3's ratchet) still Load — the two secret slots are
   ignored on read. The first Pin after upgrade rewrites the file to the
-  2-field format automatically.
+  2-field format automatically. (the ratchet mechanism itself was removed
+  in Flow 004, DECISIONS S3 — this is read-compatibility for files written
+  before that flow, nothing more.)
 - File permissions: `0600` (owner read/write only).
 - Atomic save: temp-file-then-rename pattern prevents half-written files.
 - Manual editing: edit the file, save, restart the node (no live reload).
@@ -226,7 +228,7 @@ commit state (see Flow 004 DECISIONS Decision H1/H2 for why).
 
 An operator-declared expectation of a SPECIFIC peer identity, independent
 of the pairing secret. Checked first, inside the mutual challenge, BEFORE
-any pin or ratchet commit — a mismatch here rejects a caller who knows the
+any pin commit — a mismatch here rejects a caller who knows the
 mesh's `PairingSecret` but is not the declared identity, without ever
 recording its fingerprint as trusted. Empty (the default) means TOFU on
 first contact, per Decision 2/3 above.
@@ -282,7 +284,6 @@ without overlap. Bit 0 (client- vs server-initiated) is not used for dispatch.
 |------|------|-------|-----------------|
 | `0x01` | Signed challenge failed | Peer presented a valid cert (TLS passed) but could not sign the nonce with the matching private key, OR (Flow 006) its pairing-secret HMAC tag matched no accepted candidate. The peer may have a corrupted identity file, a wrong/missing `PairingSecret`, or an attacker is spoofing the cert without the private key. | Investigate the peer's identity file and `PairingSecret` configuration. Check logs for `signature verification FAILED` or the pairing-secret error. |
 | — (Flow 006) | Fingerprint cross-check mismatch | `PeerConfig.Fingerprint` was set (an operator-declared expectation) and the presented fingerprint does not match. Rejected BEFORE any pin. | Confirm the configured `Fingerprint` is current; if the peer legitimately rotated its identity, update the config. |
-| — (Flow 006) | Ratchet desync | A recognised (already-pinned) fingerprint's pairing tag matched none of the previous/current/lookahead candidates — more than a one-session gap between the two sides' ratchet state, or a genuine secret compromise. | Investigate both nodes' known-nodes files. A gap this size (not the ordinary one-session recovery, which is silent) usually means one node was offline across multiple would-be sessions, or its known-nodes file was reset/corrupted. |
 | — (frame-level) | Version mismatch | A frame with `protocol_version != 1` was received and dropped. Logged at WARN. | Confirm both peers run the same arx-core version. Expected during a rolling upgrade. |
 
 ---
@@ -295,7 +296,7 @@ without overlap. Bit 0 (client- vs server-initiated) is not used for dispatch.
 |--------|------------|
 | **Passive DPI** | Traffic uses QUIC + TLS 1.3 over UDP with ALPN `arx-core/1`. To a passive observer the traffic is indistinguishable from HTTP/3. Note: ALPN `arx-core/1` is distinguishable from real HTTP/3 ALPNs (`h3`, `h3-XX`) to a determined observer who inspects the TLS handshake. |
 | **In-flight tampering** | QUIC + TLS 1.3 provides AEAD encryption and integrity for every packet. Tampered packets are rejected at the QUIC layer. |
-| **MITM with a rotated/spoofed key** | A recognised fingerprint's ratchet-desync hard-reject (Flow 006 Decision 3) drops any connection whose pairing tag matches none of the accepted candidates. |
+| **MITM with a rotated/spoofed key** | A recognised (pinned) fingerprint is authenticated by TLS plus a per-session Ed25519 signature check on every reconnect — the signature check is never skipped, even for a known peer (Decision S3 of Flow 004). |
 | **Forged-key attack** | The mutual signed challenge (DECISION D23 §4) is defence-in-depth: even if a future quic-go bug bypasses the TLS cert check, an attacker who has the cert but not the private key cannot sign the nonce. |
 | **Unauthorized node joining the mesh** | Flow 006 Decision 2: an unrecognised fingerprint must prove knowledge of `Config.PairingSecret` before it is ever pinned. Closes the pre-Flow-006 gap where any node that could reach the listener and complete a self-signed-cert handshake was auto-trusted on first contact. Scope: proves "knows the mesh secret," not "is specifically node X" — see PROTOCOL.md §4's Pairing-Secret section for the narrower `PeerConfig.Fingerprint` cross-check if that stronger guarantee is needed. |
 | **UDP/handshake flood (partial)** | Flow 006 Decision 4: `quic.Transport.VerifySourceAddress` forces a Retry round trip on a per-IP attempt threshold (cheap for us, costly for the flooder, no handshake crypto spent); a second per-IP completed-handshake threshold puts repeat sources in cooldown, closed immediately with no challenge/dispatch cost. See "Does NOT Protect Against" below for what this does not cover. |
@@ -306,7 +307,7 @@ without overlap. Bit 0 (client- vs server-initiated) is not used for dispatch.
 |--------|-----------|----------------------|
 | **Traffic analysis** | Packet size, timing, and flow patterns are observable at the UDP layer. The transport does not pad packets or add cover traffic. | Overlay with WireGuard or a similar VPN for traffic-analysis resistance. |
 | **Peer compromise after pinning** | An attacker who steals a peer's private key after the fingerprint was pinned will pass the TOFU check. The pinned fingerprint is the ground truth; the attacker's key matches it. | Follow the key rotation procedure in [OPERATIONS.md](OPERATIONS.md) to re-pin all peers after a compromise. |
-| **Stolen `PairingSecret`, live config access** | The Decision 3 ratchet narrows the blast radius of a STALE leaked secret (old backup, git-history leak) but does not help against an attacker with CURRENT read access to the config — they see the live secret same as the identity key. | Treat `PairingSecret` and the identity file with the same access-control posture; rotate the mesh secret and re-pair if a live compromise is suspected. |
+| **Stolen `PairingSecret`, any config access** | Whoever reads the config sees the mesh secret — there is no rotation mechanism that narrows this (Flow 004 removed the per-peer ratchet that previously did; see DECISIONS S3 of Flow 004 for why). | Treat `PairingSecret` and the identity file with the same access-control posture; replace the mesh secret and re-pair new nodes if a compromise is suspected (already-pinned peers are unaffected, see OPERATIONS.md §1). |
 | **Distributed / high-volume UDP flood** | Flow 006's two-tier rate limiting caps abuse from a SINGLE source IP; it is not a distributed-flood defense (many source IPs, each under the per-IP threshold, are unaffected) and both tiers use in-process, non-persistent counters (reset on restart, not shared across nodes). | Rate-limit UDP at the firewall/upstream DDoS mitigation for volumetric attacks. Use `iptables`/`nftables` for source-IP allowlisting where the peer set is static. |
 | **Fingerprint cross-check is host-based, not a real peer roster** | `PeerConfig.Fingerprint` matching (both the admission-time cross-check and the pre-Flow-006 `crossCheckPinned`) matches by configured `Host` string against the connecting address — an R1 stub, not a proper peer state machine (see PROTOCOL.md §4). | None needed for the common case (static peer list); a future flow may formalize this. |
 
