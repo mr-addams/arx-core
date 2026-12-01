@@ -139,32 +139,43 @@ func NewKnownNodes(path string) *KnownNodes {
 // also does the mutation itself under Lock. Keeping load side-effect-free
 // makes it easy to test in isolation.
 //
-// File format (Flow 006 Decision 1 — fingerprint-keyed):
+// Two on-disk formats are accepted (DECISIONS Decision S4, post-ratchet):
 //
 //	# comments start with '#' and are ignored
 //	# blank lines are ignored
-//	fingerprint|host|current-secret|previous-secret
-//	fingerprint|host|current-secret|previous-secret
+//	fingerprint|host                          // current format (2 fields)
+//	fingerprint|host|current-secret|previous  // legacy Flow 006 (4 fields)
 //
-// "|" is the separator; fingerprint is "sha256:" + lowercase hex, host is a
-// network identifier, and both ratchet secrets (when present) are hex-
-// encoded HKDF output — none of the four fields can contain "|" in
-// practice, but SplitN(4) is the conservative choice so a future field
-// value with a stray "|" cannot silently corrupt the parse.
+// "fingerprint" is "sha256:" + lowercase hex and is the map key. "host" is a
+// network identifier (diagnostic only — see the file header). The legacy
+// Flow 006 4-field format also carries two pairing-secret slots; those are
+// ignored on read (the ratchet was removed in RA3-RA5, RA7 deletes the
+// fields). Only the host field (parts[1]) is stored.
 //
-// This is a breaking format change from the pre-Flow-006 host-keyed
-// "host|fingerprint" layout (Flow 006 Decision 1 — arx-core is pre-1.0, no
-// automatic migration is provided; see the flow's CHANGELOG entry).
+// Parsing order per data line:
 //
-// A line with fewer than 4 "|"-separated fields is malformed and returns an
-// error that includes the 1-based line number. On any error, the partially-
-// parsed map is discarded; Load is all-or-nothing.
+//  1. SplitN(trimmed, "|", 4) — the field-count gate runs first.
+//  2. Field count (len(parts)) must be 2 or 4; 1 or 3 is malformed. SplitN
+//     caps len(parts) at 4, so a line with 5+ fields is absorbed into
+//     parts[3] and accepted (the secret slots are ignored on read).
+//  3. parts[0] must start with "sha256:"; a pre-Flow-006 "host|fingerprint"
+//     line (host in parts[0]) is rejected — see OPERATIONS.md §6.
+//
+// "|" is the separator; none of the fields can contain "|" in practice, but
+// SplitN(4) is the conservative choice so a stray "|" in a value cannot
+// silently corrupt the parse.
+//
+// A malformed line (bad field count, or a pre-Flow-006 host-first line)
+// returns an error that includes the 1-based line number. On any error the
+// partially-parsed map is discarded; Load is all-or-nothing.
 func (kn *KnownNodes) load() (map[string]nodeRecord, error) {
 	f, err := os.Open(kn.path)
 	if err != nil {
 		return nil, fmt.Errorf("open known-nodes file: %w", err)
 	}
-	defer f.Close()
+	// read-only file: a Close error after a successful read cannot change
+	// the already-scanned bytes, so the error is discarded (errcheck-clean).
+	defer func() { _ = f.Close() }()
 
 	entries := make(map[string]nodeRecord)
 	scanner := bufio.NewScanner(f)
@@ -178,15 +189,33 @@ func (kn *KnownNodes) load() (map[string]nodeRecord, error) {
 			continue
 		}
 
-		parts := strings.SplitN(line, "|", 4)
-		if len(parts) < 4 {
-			return nil, fmt.Errorf("malformed line %d: expected 4 '|'-separated fields (fingerprint|host|current|previous), got %d", lineNum, len(parts))
+		// Use `trimmed` (not `line`) so the split operates on the
+		// whitespace-stripped line — consistent with the blank/comment
+		// check above. SplitN(4) keeps a stray "|" inside a value from
+		// corrupting the parse.
+		parts := strings.SplitN(trimmed, "|", 4)
+
+		// Field-count gate runs first: only the current 2-field format and
+		// the legacy Flow 006 4-field format are accepted. SplitN caps the
+		// result at 4 substrings, so a stray "|" inside a value is absorbed
+		// into parts[3] instead of splitting further; the only malformed
+		// counts are 1 (no "|") and 3 (two "|").
+		if len(parts) != 2 && len(parts) != 4 {
+			return nil, fmt.Errorf("malformed line %d: expected 2 or 4 '|'-separated fields (fingerprint|host[|current|previous]), got %d", lineNum, len(parts))
 		}
-		entries[parts[0]] = nodeRecord{
-			Host:                  parts[1],
-			PairingSecretCurrent:  parts[2],
-			PairingSecretPrevious: parts[3],
+
+		// Fingerprint gate: parts[0] must be a post-Flow-006 fingerprint
+		// ("sha256:" + hex). A pre-Flow-006 "host|fingerprint" line has the
+		// host in parts[0] and is rejected outright — see OPERATIONS.md §6.
+		if !strings.HasPrefix(parts[0], "sha256:") {
+			return nil, fmt.Errorf("malformed line %d: pre-Flow-006 \"host|fingerprint\" format is not supported, see OPERATIONS.md §6", lineNum)
 		}
+
+		// Both accepted formats carry the host in parts[1]. The Flow 006
+		// 4-field format also carries two pairing-secret slots; those are
+		// ignored here (the ratchet is gone, RA3-RA5; RA7 deletes the
+		// fields). The nodeRecord secret slots stay zero-value.
+		entries[parts[0]] = nodeRecord{Host: parts[1]}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("read known-nodes file: %w", err)
