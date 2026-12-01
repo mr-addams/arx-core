@@ -13,6 +13,10 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
 
 ### Changed
 
+- pkg/transport: removed the pairing-secret ratchet mechanism; a pinned
+  fingerprint no longer re-proves the pairing secret on reconnect (see
+  .opencode/flows/004_2026-12-01_hot-peer-reload/DECISIONS.md, Decision S3).
+
 ### Removed
 
 ### Fixed

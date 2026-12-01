@@ -244,12 +244,13 @@ The transport protects against:
   HTTP/3 without deeper inspection.
 - **In-flight tampering** — QUIC + TLS 1.3 AEAD provides integrity and
   confidentiality for every packet.
-- **MITM with a rotated/spoofed key** — a recognised fingerprint's
-  ratchet-desync hard-reject drops any connection whose pairing tag matches
-  none of the accepted candidates (Flow 006 Decision 3).
+- **MITM with a rotated/spoofed key** — a recognised (pinned) fingerprint is
+  authenticated by TLS plus a per-session Ed25519 signature; pairing-secret
+  re-verification is not part of this (Decision S3 of Flow 004 — see
+  PROTOCOL.md §4).
 - **Unauthorized node joining the mesh** — an unrecognised fingerprint must
-  prove knowledge of `PairingSecret` before it is ever pinned (Flow 006
-  Decision 2) — closes the pre-Flow-006 gap where any node that could reach
+  prove knowledge of `PairingSecret` before it is ever pinned (Decision S3
+  of Flow 004) — closes the pre-Flow-006 gap where any node that could reach
   the listener was auto-trusted on first contact.
 - **UDP/handshake flood (partial)** — optional two-tier per-IP rate limiting
   (Flow 006 Decision 4): a pre-handshake Retry-forcing tier and a

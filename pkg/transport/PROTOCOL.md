@@ -190,7 +190,7 @@ hard-reject is now structurally impossible (a fingerprint cannot mismatch
 itself once it is the map key). That security property is superseded by two
 strictly stronger mechanisms, below.
 
-### Pairing-Secret Admission Gate (Flow 006 Decision 2)
+### Pairing-Secret Admission Gate (Decision S3 of Flow 004)
 
 TOFU alone answers "is this the same key as last time," never "did anyone
 authorize this key to join." `Config.PairingSecret` — one shared secret
@@ -212,24 +212,14 @@ the operator (the same trust model as a WireGuard PSK or an SSH
 - Required whenever `Enabled` and `len(Peers) > 0` — `Config.Validate()`
   rejects a config with peers and no `PairingSecret`.
 
-### Pairing-Secret Ratchet (Flow 006 Decision 3)
-
-After every successful session, both sides independently derive
-`next = HKDF-SHA256(current, salt=sorted(fpA,fpB), info="arx-core/pairing-rotate/v1")`
-and commit it — a leaked historical copy of the secret (old backup,
-git-history leak) no longer matches the live value. **Honest scope:** this
-does NOT protect against a live/current config read — an attacker with
-present access to the config sees the current secret too, same as they'd
-see the identity key.
-
-Recovery window: each side accepts three candidates from the peer —
-`previous` (peer one rotation behind), `current` (in sync), and
-`HKDF(current)` (**we** are one rotation behind, because our own earlier
-commit was lost) — a plain 2-slot lookback window fails exactly this last
-case, since the side that is behind never learns the peer's advanced value
-on its own. A recognised fingerprint whose tag matches none of the three is
-a **ratchet-desync hard-reject** — the fingerprint-keyed replacement for the
-old host-keyed TOFU mismatch signal.
+As of Flow 004 (Decision S3), this check runs ONLY on first contact with
+an unrecognised fingerprint. A fingerprint already pinned in known-nodes
+reconnects without re-proving the pairing secret — TLS plus the per-session
+signature check are the ongoing authentication. The ratchet mechanism that
+previously re-derived a per-pair secret after every session has been
+removed: it protected only against a narrow threat (an attacker with
+historical-but-not-current config access) at the cost of fragile two-sided
+commit state (see Flow 004 DECISIONS Decision H1/H2 for why).
 
 ### Fingerprint Cross-Check (`PeerConfig.Fingerprint`)
 
