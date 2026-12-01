@@ -14,6 +14,12 @@ package transport
 // hard-reject: the connection was refused and no state was pinned/rotated.
 // SecurityEventPeerAddressChanged is informational only — see Pin's doc
 // comment (tofu.go) for why an address change is never a rejection.
+//
+// Numeric values are not part of the contract — a product MUST compare
+// against the named constants, never against the underlying int. Removing a
+// constant (as this flow does for the former ratchet-desync value) shifts the
+// numeric value of every constant declared after it; this is intentional and
+// does not break a caller that follows the contract.
 type SecurityEventReason int
 
 const (
@@ -29,13 +35,6 @@ const (
 	// and the actually-presented fingerprint disagrees (crossCheckPinned).
 	// Hard-reject.
 	SecurityEventPinnedCrossCheckMismatch
-
-	// SecurityEventRatchetDesync fires when a known (already-pinned)
-	// fingerprint's presented pairing secret matches neither the current
-	// nor the previous ratchet slot (Decision 3). This is the fingerprint-
-	// keyed store's replacement for the old host-keyed "TOFU mismatch"
-	// hard-reject — see tofu.go's file header for the full rationale.
-	SecurityEventRatchetDesync
 
 	// SecurityEventPeerAddressChanged fires when a known fingerprint
 	// reconnects from a different IP than last recorded (Pin, tofu.go).
@@ -55,8 +54,6 @@ func (r SecurityEventReason) String() string {
 		return "challenge_failure"
 	case SecurityEventPinnedCrossCheckMismatch:
 		return "pinned_cross_check_mismatch"
-	case SecurityEventRatchetDesync:
-		return "ratchet_desync"
 	case SecurityEventPeerAddressChanged:
 		return "peer_address_changed"
 	default:
