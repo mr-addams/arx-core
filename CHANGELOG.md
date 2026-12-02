@@ -11,6 +11,15 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
 
 ### Added
 
+- pkg/transport: `SecurityEventRateLimited` (Decision S8, EV3) — the
+  Tier 2 cooldown branch of `acceptLoop` now reports the rejection it
+  performs through `emitSecurityEvent` before closing the connection.
+  Previously the rate limiter silently closed the connection with no
+  event, so a product that escalates security conditions into scoring
+  could never see that a source was hard-rejected. The event carries the
+  fingerprint the peer presented: the rejection happens after the
+  handshake is already complete, so the certificate is available.
+
 ### Changed
 
 - pkg/transport: `Run` now waits for all peer goroutines to exit before returning (previously returned immediately on ctx cancellation) — a visible shutdown-latency change, not a breaking API change (Decision 2 of Flow 004).

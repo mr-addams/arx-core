@@ -266,6 +266,84 @@ func TestSecurityEventCarriesFingerprint(t *testing.T) {
 		"the event must carry the presented fingerprint, not a configured expected one")
 }
 
+// TestRateLimitedConnectionFiresEvent is the NEG case for Decision S8: the
+// Tier 2 cooldown branch in acceptLoop must report the rejection it performs
+// to a configured SecurityCallbacks as SecurityEventRateLimited. Without the
+// event, a product that escalates security conditions into scoring only sees
+// connections — it never learns that a source was hard-rejected by rate
+// limiting, which is exactly the signal scoring needs.
+//
+// Setup mirrors the Tier 2 unit tests (one handshake allowed, the next trips
+// cooldown) but through a real Run/Dial pair, because the emission point
+// lives in acceptLoop and the rateLimiter alone cannot exercise it. The
+// callback is attached to the SERVER side: the cooldown decision is made on
+// the accept side, not by the dialing peer. Run (not Listen) is what the test
+// drives: Tier 2 is wired into acceptLoop, which Run owns, while Listen's own
+// accept loop does not call checkCooldown — a Listen-based test would never
+// reach the emission point.
+func TestRateLimitedConnectionFiresEvent(t *testing.T) {
+	serverDir, clientDir := t.TempDir(), t.TempDir()
+
+	serverCfg := validConfig(t, serverDir)
+	// MaxAttemptsPerWindow = 1: the first completed handshake is within the
+	// threshold, the second is over it and trips the cooldown. Window and
+	// CooldownDuration must both be > 0 when MaxAttemptsPerWindow > 0 —
+	// Validate rejects either zero (Decision H9 of Flow 004).
+	serverCfg.RateLimit = RateLimitConfig{
+		MaxAttemptsPerWindow: 1,
+		Window:               time.Second,
+		CooldownDuration:     5 * time.Second,
+	}
+
+	serverTr, err := New(serverCfg)
+	require.NoError(t, err)
+	capture, cb := newCapturingSecurityCallbacks()
+	serverTr.WithSecurityCallbacks(cb)
+
+	clientTr, err := New(validConfig(t, clientDir))
+	require.NoError(t, err)
+
+	// t.Cleanup waits for Run to actually return — the same reason the other
+	// end-to-end tests here wait for the listener goroutine: TempDir's own
+	// cleanup must not race an in-flight listener teardown.
+	runCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() { defer close(runDone); _ = serverTr.Run(runCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-runDone
+	})
+	addr := waitForListenerBind(t, serverTr, 2*time.Second)
+	target := addr.String()
+
+	// Handshake 1 is inside the threshold, so it must be accepted normally.
+	// The test needs this baseline: without an accepted first handshake the
+	// cooldown could never trip, and the test would only prove that a
+	// rejection happens, not that the event describes the right one.
+	first, err := clientTr.Dial(context.Background(), PeerConfig{Host: target})
+	require.NoError(t, err, "first handshake must be accepted — cooldown can only trip after an allowed one")
+	t.Cleanup(func() { _ = first.CloseWithError(0, "test cleanup") })
+
+	// Handshake 2 is over the threshold: acceptLoop closes it immediately,
+	// before handleAcceptedConn spends a challenge on it. That close is the
+	// rejection the event must report — the client side sees it as an error.
+	_, err = clientTr.Dial(context.Background(), PeerConfig{Host: target})
+	require.Error(t, err, "second handshake must be hard-rejected by the Tier 2 cooldown")
+	assert.Contains(t, err.Error(), "source in cooldown",
+		"the client must be told the rejection is a rate-limit close, not an unrelated handshake failure")
+
+	capture.waitForReason(t, SecurityEventRateLimited, 2*time.Second)
+
+	// The handshake was already complete when the rejection happened, so the
+	// event must carry the fingerprint the peer presented — the same property
+	// TestSecurityEventCarriesFingerprint asserts on the challenge path.
+	rec := capture.lastRecord()
+	assert.Contains(t, rec.sourceAddr, "127.0.0.1",
+		"the event must carry the source address the cooldown rejection was made against")
+	assert.Equal(t, clientTr.Identity().Fingerprint(), rec.fingerprint,
+		"a rate-limited connection still has a presented certificate, so the event must carry its fingerprint")
+}
+
 // TestSecurityCallbacksNilIsSafe proves a Transport that never calls
 // WithSecurityCallbacks (the zero-value / default state every production
 // Transport starts in) does not panic on a security-relevant failure

@@ -1545,6 +1545,23 @@ func (t *Transport) acceptLoop(ctx context.Context, listener *quic.Listener) err
 		// before handleAcceptedConn spends a challenge round trip or a
 		// goroutine on it.
 		if t.rateLimiter.checkCooldown(conn.RemoteAddr()) {
+			// EV3 (Decision S8): fingerprint is read directly from the
+			// already-completed TLS handshake (Accept only returns
+			// established conns) — best-effort, since a future QUIC config
+			// change could in principle produce a conn with no peer
+			// certificate; emitSecurityEvent is called either way with
+			// whatever fingerprint (possibly empty) is available.
+			var fp string
+			if state := conn.ConnectionState(); len(state.TLS.PeerCertificates) > 0 {
+				if pub, ok := state.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey); ok {
+					fp = fingerprintOf(pub)
+				}
+			}
+			t.emitSecurityEvent(SecurityEvent{
+				SourceAddr:  conn.RemoteAddr().String(),
+				Fingerprint: fp,
+				Reason:      SecurityEventRateLimited,
+			})
 			_ = conn.CloseWithError(0, "transport: rate limit: source in cooldown")
 			continue
 		}

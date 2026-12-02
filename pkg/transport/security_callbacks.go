@@ -56,6 +56,13 @@ const (
 	// (not full host:port) avoids firing on the ordinary ephemeral-port
 	// churn every accept-side reconnect exhibits.
 	SecurityEventPeerAddressChanged
+
+	// SecurityEventRateLimited fires when Tier 2 (acceptLoop's cooldown
+	// check) closes a connection because its source address exceeded
+	// MaxAttemptsPerWindow full handshakes within Window — the source is
+	// in CooldownDuration. Hard-reject (the connection never reaches
+	// handleAcceptedConn / runMutualChallenge).
+	SecurityEventRateLimited
 )
 
 // String returns a human-readable label for logging. Never returns an
@@ -70,6 +77,8 @@ func (r SecurityEventReason) String() string {
 		return "pinned_cross_check_mismatch"
 	case SecurityEventPeerAddressChanged:
 		return "peer_address_changed"
+	case SecurityEventRateLimited:
+		return "rate_limited"
 	default:
 		return "unknown"
 	}
