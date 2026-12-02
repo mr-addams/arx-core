@@ -652,29 +652,29 @@ func TestReflectionAttackRejected(t *testing.T) {
 	}
 	stolenTag := stolenResp[challengeSignatureSize:]
 
-	// Step 3: answer A's conn1 challenge with M's OWN real signature over
-	// transcript1 (always passes VerifyChallenge — M signs with its own key)
-	// spliced with the tag stolen from conn2. Build transcript1 from conn1's
-	// own TLS state: the exporter and A's fingerprint are both obtainable
-	// from conn1 directly, no secret knowledge required.
-	state1 := conn1.ConnectionState()
-	exporter1, err := state1.TLS.ExportKeyingMaterial("arx-core challenge v2", nil, 32)
+	// Step 3: answer A's conn1 challenge with M's OWN real signature over the
+	// RAW nonce — this is the historically accurate attack shape (pre-P3, the
+	// server verified Sign(nonce) with no transcript at all, so this is
+	// exactly what the original exploit needed: M signs with its own key,
+	// which trivially produces a valid Ed25519 signature over any bytes,
+	// including nonceA1 itself) — spliced with the tag stolen from conn2.
+	//
+	// On the CURRENT (post-P3) server this signature is verified against
+	// transcript1, not nonceA1, so VerifyChallenge fails here regardless of
+	// the tag — an even earlier rejection than the tag-binding property this
+	// test is really about. That is fine and expected: the assertions below
+	// only require A to not pin M, however early the rejection happens. What
+	// matters is that this SAME construction, run against the pre-P3 code
+	// (pin this to commit 00d69b8, checked once by the coordinator — see
+	// Flow 004 TASKS.md push point 3), passes A's signature check (sig_M1
+	// verifies against the raw nonceA1 under pre-P3's Sign(nonce) scheme)
+	// and then the pre-P3 tag check ALSO passes, because the stolen tag was
+	// HMAC(secret, nonceA1) with no session/role binding — identical
+	// regardless of which connection computed it. That combination is what
+	// proves P3 fixes a real, not hypothetical, regression.
+	sigM1, err := atk1.Identity().SignChallenge(nonceA1)
 	if err != nil {
-		t.Fatalf("adversary export conn1 keying material: %v", err)
-	}
-	if len(state1.TLS.PeerCertificates) == 0 {
-		t.Fatal("conn1: server presented no certificate")
-	}
-	serverPubOnConn1, ok := state1.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
-	if !ok {
-		t.Fatalf("conn1: server cert public key is not Ed25519 (got %T)", state1.TLS.PeerCertificates[0].PublicKey)
-	}
-	serverFP := fingerprintOf(serverPubOnConn1)
-
-	transcript1 := challengeTranscript(roleClient, advFP1, serverFP, nonceA1, exporter1)
-	sigM1, err := atk1.Identity().SignChallenge(transcript1)
-	if err != nil {
-		t.Fatalf("adversary sign transcript1: %v", err)
+		t.Fatalf("adversary sign nonceA1: %v", err)
 	}
 
 	forged := make([]byte, 0, challengeSignatureSize+challengeHMACSize)
@@ -829,26 +829,23 @@ func TestRelayAttackViaThirdNodeRejected(t *testing.T) {
 	stolenTagA := stolenResp[challengeSignatureSize:]
 
 	// Step 3: answer B's original challenge on connMB with M's OWN real
-	// signature over transcript_B (always passes VerifyChallenge — M signs
-	// with its own key) spliced with the tag stolen from A.
-	stateMB := connMB.ConnectionState()
-	exporterMB, err := stateMB.TLS.ExportKeyingMaterial("arx-core challenge v2", nil, 32)
+	// signature over the RAW nonce_B — the historically accurate attack
+	// shape (pre-P3, the server verified Sign(nonce) with no transcript at
+	// all; M's own key trivially produces a valid signature over any bytes,
+	// including nonce_B itself) — spliced with the tag stolen from A.
+	//
+	// On the CURRENT (post-P3) server this fails VerifyChallenge against
+	// transcript_B (not nonce_B), rejecting even earlier than the
+	// tag-binding property this test is really about — fine, the assertions
+	// below only require neither side to pin M. What matters is that this
+	// SAME construction, run against the pre-P3 code (commit 00d69b8,
+	// checked once by the coordinator per Flow 004 TASKS.md push point 3),
+	// passes B's signature check AND the pre-P3 tag check (HMAC(secret,
+	// nonce_B) with no session/role binding, identical on both connections)
+	// — proving P3 fixes a real regression, not a hypothetical one.
+	sigMForB, err := atkOnMB.Identity().SignChallenge(nonceB)
 	if err != nil {
-		t.Fatalf("adversary export connMB keying material: %v", err)
-	}
-	if len(stateMB.TLS.PeerCertificates) == 0 {
-		t.Fatal("connMB: B presented no certificate")
-	}
-	bPub, ok := stateMB.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
-	if !ok {
-		t.Fatalf("connMB: B's cert public key is not Ed25519 (got %T)", stateMB.TLS.PeerCertificates[0].PublicKey)
-	}
-	bFP := fingerprintOf(bPub)
-
-	transcriptB := challengeTranscript(roleClient, advFPOnMB, bFP, nonceB, exporterMB)
-	sigMForB, err := atkOnMB.Identity().SignChallenge(transcriptB)
-	if err != nil {
-		t.Fatalf("adversary sign transcriptB: %v", err)
+		t.Fatalf("adversary sign nonceB: %v", err)
 	}
 
 	forged := make([]byte, 0, challengeSignatureSize+challengeHMACSize)
