@@ -713,3 +713,196 @@ func TestReflectionAttackRejected(t *testing.T) {
 	}
 	capture.waitForReason(t, SecurityEventChallengeFailure, 2*time.Second)
 }
+
+// TestRelayAttackViaThirdNodeRejected is P5's NEG test for Decision S1 of
+// Flow 004: a transparent man-in-the-middle M sits between two HONEST peers
+// A and B who share the same pairing secret, with two real connections —
+// connAM (M dials A) and connMB (M dials B) — but no direct A-B link.
+//
+// Analysis (Flow 004 TASKS.md P5): a literal signature-substitution variant
+// of this attack — forwarding B's signature to A as if it were M's own — is
+// structurally impossible regardless of P3, because A always verifies a
+// signature against the public key M ACTUALLY presented on connAM; Ed25519
+// cannot verify B's signature against M's key. The surface that WAS
+// exploitable pre-P3 is the pairing TAG: it was bound only to the raw
+// nonce, not to which TLS session produced it, so a nonce relayed from one
+// honest peer's challenge to the other honest peer could come back with a
+// tag that was also valid on the original connection.
+//
+// This test realizes that tag-relay attack in the direction where M tries
+// to get B to pin it: M relays the nonce from B's own outbound challenge
+// (read on connMB) over to A's inbound half (fed on connAM), lets A
+// honestly sign+tag it, and splices A's stolen tag onto M's own
+// (self-signed, always-valid) response to B's challenge. Before P3 this
+// worked — the tag depended only on the nonce, identical on both
+// connections. After P3, A's tag is pairingTagV2(secret, transcript_A),
+// where transcript_A embeds connAM's own TLS exporter value —
+// cryptographically distinct from connMB's exporter — so the stolen tag can
+// never equal pairingTagV2(secret, transcript_B) that B's check requires.
+func TestRelayAttackViaThirdNodeRejected(t *testing.T) {
+	orig := handshakeTimeout
+	handshakeTimeout = 2 * time.Second
+	t.Cleanup(func() { handshakeTimeout = orig })
+
+	aDir, bDir := t.TempDir(), t.TempDir()
+	aCfg, bCfg := validConfig(t, aDir), validConfig(t, bDir)
+	aCfg.Listen, bCfg.Listen = "127.0.0.1:0", "127.0.0.1:0"
+	aTr, err := New(aCfg)
+	if err != nil {
+		t.Fatalf("New(A): %v", err)
+	}
+	bTr, err := New(bCfg)
+	if err != nil {
+		t.Fatalf("New(B): %v", err)
+	}
+	_, cbA := newCapturingSecurityCallbacks()
+	aTr.WithSecurityCallbacks(cbA)
+	captureB, cbB := newCapturingSecurityCallbacks()
+	bTr.WithSecurityCallbacks(cbB)
+
+	startListener := func(tr *Transport) string {
+		listenCtx, cancelListen := context.WithCancel(context.Background())
+		listenErrCh := make(chan error, 1)
+		go func() {
+			listenErrCh <- tr.Listen(listenCtx)
+		}()
+		t.Cleanup(func() {
+			cancelListen()
+			if err := <-listenErrCh; err != nil {
+				t.Errorf("Listen returned error on cancel: %v", err)
+			}
+		})
+		var addr string
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			tr.listenerMu.Lock()
+			ln := tr.listener
+			tr.listenerMu.Unlock()
+			if ln != nil {
+				if udp, ok := ln.Addr().(*net.UDPAddr); ok {
+					addr = udp.String()
+					break
+				}
+				t.Fatalf("listener.Addr() is %T, want *net.UDPAddr", ln.Addr())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if addr == "" {
+			t.Fatal("listener did not bind within 2s")
+		}
+		return addr
+	}
+	addrA := startListener(aTr)
+	addrB := startListener(bTr)
+
+	// M dials both A and B with two independent real adversary identities —
+	// the attack does not depend on M reusing one key across connections.
+	connAM, atkOnAM := dialRawAdversary(t, addrA)
+	connMB, atkOnMB := dialRawAdversary(t, addrB)
+	advFPOnAM := atkOnAM.Identity().Fingerprint()
+	advFPOnMB := atkOnMB.Identity().Fingerprint()
+
+	// Step 1: accept B's outbound challenge on connMB — B opens a stream and
+	// writes nonce_B first.
+	bStream, err := connMB.AcceptStream(context.Background())
+	if err != nil {
+		t.Fatalf("adversary accept B's challenge stream on connMB: %v", err)
+	}
+	nonceB := make([]byte, challengeNonceSize)
+	if _, err := io.ReadFull(bStream, nonceB); err != nil {
+		t.Fatalf("adversary read nonce_B on connMB: %v", err)
+	}
+
+	// Step 2: relay nonce_B to A via connAM, feeding A's inbound half — A
+	// accepts the stream M opens and treats nonce_B as the nonce to sign.
+	relayStream, err := connAM.OpenStreamSync(context.Background())
+	if err != nil {
+		t.Fatalf("adversary open relay stream on connAM: %v", err)
+	}
+	if _, err := writeAll(relayStream, nonceB); err != nil {
+		t.Fatalf("adversary relay nonce_B on connAM: %v", err)
+	}
+	stolenResp := make([]byte, challengeSignatureSize+challengeHMACSize)
+	if _, err := io.ReadFull(relayStream, stolenResp); err != nil {
+		t.Fatalf("adversary read stolen sig+tag from connAM: %v", err)
+	}
+	stolenTagA := stolenResp[challengeSignatureSize:]
+
+	// Step 3: answer B's original challenge on connMB with M's OWN real
+	// signature over transcript_B (always passes VerifyChallenge — M signs
+	// with its own key) spliced with the tag stolen from A.
+	stateMB := connMB.ConnectionState()
+	exporterMB, err := stateMB.TLS.ExportKeyingMaterial("arx-core challenge v2", nil, 32)
+	if err != nil {
+		t.Fatalf("adversary export connMB keying material: %v", err)
+	}
+	if len(stateMB.TLS.PeerCertificates) == 0 {
+		t.Fatal("connMB: B presented no certificate")
+	}
+	bPub, ok := stateMB.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+	if !ok {
+		t.Fatalf("connMB: B's cert public key is not Ed25519 (got %T)", stateMB.TLS.PeerCertificates[0].PublicKey)
+	}
+	bFP := fingerprintOf(bPub)
+
+	transcriptB := challengeTranscript(roleClient, advFPOnMB, bFP, nonceB, exporterMB)
+	sigMForB, err := atkOnMB.Identity().SignChallenge(transcriptB)
+	if err != nil {
+		t.Fatalf("adversary sign transcriptB: %v", err)
+	}
+
+	forged := make([]byte, 0, challengeSignatureSize+challengeHMACSize)
+	forged = append(forged, sigMForB...)
+	forged = append(forged, stolenTagA...)
+	if _, err := writeAll(bStream, forged); err != nil {
+		t.Fatalf("adversary write forged response on connMB: %v", err)
+	}
+
+	// Step 4: feed the two remaining honest halves so neither handshake
+	// stalls for the full handshakeTimeout waiting on M — content is
+	// irrelevant to the attack, only completion matters.
+	//
+	// 4a: A's outbound half on connAM — a stream separate from the one used
+	// to relay nonce_B in Step 2 (A independently challenges M too).
+	aOutboundStream, err := connAM.AcceptStream(context.Background())
+	if err != nil {
+		t.Fatalf("adversary accept A's own challenge stream on connAM: %v", err)
+	}
+	nonceA2 := make([]byte, challengeNonceSize)
+	if _, err := io.ReadFull(aOutboundStream, nonceA2); err != nil {
+		t.Fatalf("adversary read A's own nonce on connAM: %v", err)
+	}
+	junkResp := make([]byte, challengeSignatureSize+challengeHMACSize)
+	_, _ = writeAll(aOutboundStream, junkResp) // content irrelevant; this half's outcome does not matter to the attack.
+
+	// 4b: B's inbound half on connMB — separate stream from the one used in
+	// Steps 1/3.
+	feedStream, err := connMB.OpenStreamSync(context.Background())
+	if err != nil {
+		t.Fatalf("adversary open feed stream on connMB: %v", err)
+	}
+	feedNonce := make([]byte, challengeNonceSize)
+	if _, err := io.ReadFull(rand.Reader, feedNonce); err != nil {
+		t.Fatalf("adversary generate feed nonce: %v", err)
+	}
+	if _, err := writeAll(feedStream, feedNonce); err != nil {
+		t.Fatalf("adversary write feed nonce on connMB: %v", err)
+	}
+	feedResp := make([]byte, challengeSignatureSize+challengeHMACSize)
+	_, _ = io.ReadFull(feedStream, feedResp) // best-effort; B's reply content is not needed.
+
+	// B must not pin M: the forged response's tag doesn't match what B's
+	// own transcript (bound to connMB's exporter) requires. A must not pin
+	// M either (A's own half was fed junk regardless of the attack).
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitDeadline) && !bTr.KnownNodes().Check(advFPOnMB) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if bTr.KnownNodes().Check(advFPOnMB) {
+		t.Fatal("relay-via-third-node attack must not result in B pinning the adversary")
+	}
+	if aTr.KnownNodes().Check(advFPOnAM) {
+		t.Fatal("relay-via-third-node attack must not result in A pinning the adversary")
+	}
+	captureB.waitForReason(t, SecurityEventChallengeFailure, 2*time.Second)
+}
