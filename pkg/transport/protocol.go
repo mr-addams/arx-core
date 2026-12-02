@@ -120,6 +120,14 @@ func EncodeFrame(f *pb.Frame) ([]byte, error) {
 // framed its input (e.g. a varint-prefixed QUIC read, or a contiguous
 // in-memory buffer containing exactly one frame for testing).
 //
+// Bytes in b beyond the declared frame length (lengthPrefixSize + the
+// length-prefix value) are silently ignored — DecodeFrame checks only
+// that b is AT LEAST that long, not that it is EXACTLY that long. The
+// caller is responsible for passing exactly one frame's worth of
+// bytes; a caller that accidentally concatenates two frames into one
+// buffer will silently lose the second frame rather than getting an
+// error.
+//
 // Errors:
 //   - truncated length prefix        (b has fewer than 4 bytes)
 //   - truncated payload              (b is shorter than 4 + N)

@@ -23,6 +23,13 @@ Every on-wire message is a **length-prefixed Protobuf frame**:
 - **Maximum frame body size:** 1 MiB (`MaxFrameSize = 1 << 20`). A length prefix
   declaring a larger body is rejected before allocation (DECISION D27 §3).
 
+Note: `DecodeFrame` only verifies that the input is *at least* as long
+as the declared frame (4-byte length prefix + N bytes). Any bytes
+beyond that boundary are silently ignored, not rejected. A caller must
+hand `DecodeFrame` exactly one frame's worth of bytes — concatenating
+two frames into one buffer loses the second one silently rather than
+producing an error.
+
 The schema lives in `pkg/transport/proto/transport.proto`; the generated
 `.pb.go` is committed to the repo so a clean checkout builds without `protoc`.
 
