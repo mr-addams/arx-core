@@ -367,5 +367,25 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("transport: Config.PairingSecret is required when Enabled=true and Peers is non-empty (Flow 006 admission control)")
 	}
 
+	// RateLimit (Flow 006 Decision 4): guard against the silent no-op
+	// misconfiguration where MaxAttemptsPerWindow > 0 but Window or
+	// CooldownDuration are left at their zero value. With a zero Window
+	// the fixed window "expires" on every call and with a zero
+	// CooldownDuration the penalty lapses instantly — both tiers look
+	// enabled in the config but do nothing. Validate rejects that shape
+	// so the operator gets a loud error at config load instead of a
+	// false sense of protection (Decision H9 of Flow 004).
+	if c.RateLimit.MaxAttemptsPerWindow < 0 {
+		return fmt.Errorf("transport: Config.RateLimit.MaxAttemptsPerWindow must be >= 0, got %d", c.RateLimit.MaxAttemptsPerWindow)
+	}
+	if c.RateLimit.MaxAttemptsPerWindow > 0 {
+		if c.RateLimit.Window <= 0 {
+			return fmt.Errorf("transport: Config.RateLimit.Window must be > 0 when MaxAttemptsPerWindow > 0 (got %v)", c.RateLimit.Window)
+		}
+		if c.RateLimit.CooldownDuration <= 0 {
+			return fmt.Errorf("transport: Config.RateLimit.CooldownDuration must be > 0 when MaxAttemptsPerWindow > 0 (got %v)", c.RateLimit.CooldownDuration)
+		}
+	}
+
 	return nil
 }

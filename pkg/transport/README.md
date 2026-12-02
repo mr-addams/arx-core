@@ -231,6 +231,8 @@ chain and the transport package. Key fields:
 | `PairingSecret` | `string` | when `Peers` non-empty | — | Flow 006 mesh-wide admission secret. Required by `Validate()` once any peer is configured. See [OPERATIONS.md §1](OPERATIONS.md#pairing-secret-provisioning-flow-006). |
 | `RateLimit` | `RateLimitConfig` | — | zero value (off) | Flow 006 two-tier connection-rate limiting. See [OPERATIONS.md §7](OPERATIONS.md#7-connection-rate-limiting-flow-006-decision-4). |
 
+`MaxAttemptsPerWindow > 0` requires both `Window` and `CooldownDuration` to be set (> 0) — `Config.Validate()` rejects a config that enables rate limiting without them (Decision H9 of Flow 004).
+
 **Precedence chain for `Listen`:** explicit `cfg.Listen` > env var
 `ARXSENTINEL_TRANSPORT_LISTEN` > built-in default `127.0.0.1:4097`.
 

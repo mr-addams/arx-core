@@ -66,6 +66,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestConfigZeroValueIsDisabled is the D21 promise at the
@@ -437,5 +438,103 @@ func TestNewDisabledZeroValueSucceeds(t *testing.T) {
 	}
 	if tr.enabled {
 		t.Error("Transport.enabled = true on zero-value Config; D21 promise says it must be false")
+	}
+}
+
+// TestValidateRejectsRateLimitZeroWindow: Enabled=true with
+// MaxAttemptsPerWindow > 0 but a zero Window is a validation
+// error. This is the silent no-op guard (Decision H9 of Flow
+// 004): a zero Window makes the fixed window expire on every
+// call, so both rate-limiting tiers do nothing despite the
+// config looking enabled.
+func TestValidateRejectsRateLimitZeroWindow(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(dir, "node.key"),
+		KnownNodesPath: filepath.Join(dir, "known-nodes"),
+		Listen:         "127.0.0.1:0",
+		RateLimit: RateLimitConfig{
+			MaxAttemptsPerWindow: 5,
+			Window:               0, // missing — the misconfiguration under test
+			CooldownDuration:     time.Minute,
+		},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on Enabled=true with MaxAttemptsPerWindow>0 and zero Window returned nil; expected error")
+	}
+	if !strings.Contains(err.Error(), "Window") {
+		t.Errorf("error %q does not mention Window", err.Error())
+	}
+}
+
+// TestValidateRejectsRateLimitZeroCooldown: Enabled=true with
+// MaxAttemptsPerWindow > 0 but a zero CooldownDuration is a
+// validation error. A zero CooldownDuration makes the Tier 2
+// penalty lapse instantly, so the cooldown tier does nothing
+// (Decision H9 of Flow 004).
+func TestValidateRejectsRateLimitZeroCooldown(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(dir, "node.key"),
+		KnownNodesPath: filepath.Join(dir, "known-nodes"),
+		Listen:         "127.0.0.1:0",
+		RateLimit: RateLimitConfig{
+			MaxAttemptsPerWindow: 5,
+			Window:               time.Minute,
+			CooldownDuration:     0, // missing — the misconfiguration under test
+		},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on Enabled=true with MaxAttemptsPerWindow>0 and zero CooldownDuration returned nil; expected error")
+	}
+	if !strings.Contains(err.Error(), "CooldownDuration") {
+		t.Errorf("error %q does not mention CooldownDuration", err.Error())
+	}
+}
+
+// TestValidateRejectsRateLimitNegativeMax: a negative
+// MaxAttemptsPerWindow is a validation error regardless of the
+// other RateLimit fields (Decision H9 of Flow 004).
+func TestValidateRejectsRateLimitNegativeMax(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(dir, "node.key"),
+		KnownNodesPath: filepath.Join(dir, "known-nodes"),
+		Listen:         "127.0.0.1:0",
+		RateLimit: RateLimitConfig{
+			MaxAttemptsPerWindow: -1, // invalid — must be >= 0
+			Window:               time.Minute,
+			CooldownDuration:     time.Minute,
+		},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on Enabled=true with negative MaxAttemptsPerWindow returned nil; expected error")
+	}
+	if !strings.Contains(err.Error(), "MaxAttemptsPerWindow") {
+		t.Errorf("error %q does not mention MaxAttemptsPerWindow", err.Error())
+	}
+}
+
+// TestValidateAcceptsDisabledRateLimit: a zero-value RateLimit
+// (MaxAttemptsPerWindow == 0) is valid — rate limiting is off
+// by default and the zero Window/CooldownDuration are not
+// checked in that state (Decision H9 of Flow 004).
+func TestValidateAcceptsDisabledRateLimit(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(dir, "node.key"),
+		KnownNodesPath: filepath.Join(dir, "known-nodes"),
+		Listen:         "127.0.0.1:0",
+		RateLimit:      RateLimitConfig{}, // zero value — disabled
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate on Enabled=true with zero-value RateLimit returned %v; disabled rate limiting is valid", err)
 	}
 }

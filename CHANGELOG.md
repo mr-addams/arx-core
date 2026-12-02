@@ -13,6 +13,10 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
 
 ### Changed
 
+- pkg/transport: `Config.Validate` now rejects a `RateLimit` config
+  with `MaxAttemptsPerWindow > 0` but a zero `Window` or
+  `CooldownDuration` — previously this silently disabled both rate-
+  limiting tiers (Decision H9 of Flow 004).
 - pkg/transport: `New` now fails fast with an error if `KnownNodesPath`
   points at a malformed file, instead of silently running with an empty
   trust store (Decision H1 of Flow 004 — see OPERATIONS.md §5).
