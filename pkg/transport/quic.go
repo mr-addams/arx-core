@@ -2627,6 +2627,14 @@ func runChallengeOutbound(
 	if err != nil {
 		return fmt.Errorf("transport: %s: challenge outbound: open stream: %w", role, err)
 	}
+	// Bound this stream with an absolute deadline (H4 of Flow 004). The
+	// mutual-challenge ctx in runMutualChallenge is cut by handshakeTimeout,
+	// but quic-go derives stream reads/writes from the connection's internal
+	// ctx, not the ctx passed to OpenStreamSync — so on a silent peer the
+	// deadline here is what actually tears the blocking Read down. The error
+	// is ignored: SetDeadline on a QUIC stream almost never fails, and the
+	// ctx deadline in runMutualChallenge is a backstop that fires anyway.
+	_ = stream.SetDeadline(time.Now().Add(handshakeTimeout))
 	// Best-effort cleanup on any error path. We
 	// close the stream for write (CancelWrite) so
 	// the peer's read returns an error promptly
@@ -2732,6 +2740,14 @@ func runChallengeInbound(
 	if err != nil {
 		return fmt.Errorf("transport: %s: challenge inbound: accept stream: %w", role, err)
 	}
+	// Bound this stream with an absolute deadline (H4 of Flow 004). The
+	// mutual-challenge ctx in runMutualChallenge is cut by handshakeTimeout,
+	// but quic-go derives stream reads/writes from the connection's internal
+	// ctx, not the ctx passed to AcceptStream — so on a silent peer the
+	// deadline here is what actually tears the blocking Read down. The error
+	// is ignored: SetDeadline on a QUIC stream almost never fails, and the
+	// ctx deadline in runMutualChallenge is a backstop that fires anyway.
+	_ = stream.SetDeadline(time.Now().Add(handshakeTimeout))
 	defer func() {
 		if err != nil {
 			stream.CancelWrite(0)

@@ -16,7 +16,11 @@ package transport
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"net"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,5 +207,241 @@ func TestHandshakeTimeoutClosesSilentAdversary(t *testing.T) {
 	// The adversary must NOT be pinned — the handshake never completed.
 	if serverTr.KnownNodes().Check(advFP) {
 		t.Fatal("silent adversary was pinned in known-nodes; handshake should have failed before Pin")
+	}
+}
+
+// TestHandshakePartialNonceStallRejected verifies that a peer which completes
+// the TLS handshake, opens a challenge stream, and writes only PART of the
+// expected nonce (challengeNonceSize bytes) before going silent is closed by
+// the server well within the deadline (H4 of Flow 004).
+//
+// This is the "partial nonce stall" variant of TestHandshakeTimeoutClosesSilentAdversary:
+// the peer speaks enough to open a stream but never finishes the nonce, so the
+// server's runChallengeInbound blocks on io.ReadFull waiting for the remaining
+// bytes. H4's SetDeadline on the accepted stream is what tears that blocking
+// Read down — the ctx alone does not, because quic-go derives stream reads from
+// the connection's internal ctx, not the ctx passed to AcceptStream.
+func TestHandshakePartialNonceStallRejected(t *testing.T) {
+	// Shrink the deadline so the test runs fast; restore afterwards.
+	orig := handshakeTimeout
+	handshakeTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { handshakeTimeout = orig })
+
+	// Stand up a real listening Transport (same loopback pattern as
+	// TestDialRawAdversaryCompletesTLSOnly and TestHandshakeTimeoutClosesSilentAdversary)
+	// so the server runs handleAcceptedConn -> runMutualChallenge on the accepted conn.
+	serverDir := t.TempDir()
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.Listen = "127.0.0.1:0"
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New(server): %v", err)
+	}
+
+	listenCtx, cancelListen := context.WithCancel(context.Background())
+	listenErrCh := make(chan error, 1)
+	go func() {
+		listenErrCh <- serverTr.Listen(listenCtx)
+	}()
+	t.Cleanup(func() {
+		cancelListen()
+		// Drain the listen error channel AND check the error: a plain
+		// <-listenErrCh would silently swallow a fatal Listen failure
+		// (e.g. accept/ListenAddr error) that was queued before cancel,
+		// hiding it behind the later dialRawAdversary error. errcheck
+		// requires the returned error to be handled.
+		if err := <-listenErrCh; err != nil {
+			t.Errorf("server Listen returned error on cancel: %v", err)
+		}
+	})
+
+	// Poll for the bound address, mirroring the Q3 loopback helper.
+	var addr string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		serverTr.listenerMu.Lock()
+		ln := serverTr.listener
+		serverTr.listenerMu.Unlock()
+		if ln != nil {
+			if udp, ok := ln.Addr().(*net.UDPAddr); ok {
+				addr = udp.String()
+				break
+			}
+			t.Fatalf("listener.Addr() is %T, want *net.UDPAddr", ln.Addr())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatal("server listener did not bind within 2s")
+	}
+
+	// Adversary completes TLS, opens a bi stream, writes only PART of the
+	// expected nonce, then goes silent (no close, no rest of nonce). The
+	// server expects the peer to open a bi stream on the challenge protocol,
+	// so this is exactly the connection the server's runChallengeInbound
+	// accepts.
+	conn, atk := dialRawAdversary(t, addr)
+
+	atkStream, err := conn.OpenStreamSync(context.Background())
+	if err != nil {
+		t.Fatalf("adversary open stream: %v", err)
+	}
+	// 10 bytes < challengeNonceSize (32): enough to open the stream and start
+	// the nonce, not enough to satisfy io.ReadFull(stream, nonce).
+	if _, err := atkStream.Write(make([]byte, 10)); err != nil {
+		t.Fatalf("adversary write partial nonce: %v", err)
+	}
+	// Deliberately stay silent: do not write the remaining bytes, do not close
+	// the stream. This is the stall the H4 stream deadline must break.
+
+	advFP := atk.Identity().Fingerprint()
+
+	// The server must close the conn well within 2s (the 300ms deadline fires
+	// on the server's accepted-stream Read well before this). Detect the close
+	// by watching the connection's own ctx: quic-go cancels conn.Context()
+	// when CONNECTION_CLOSE is processed — which happens when the honest
+	// server drops the stalled peer after the stream deadline. If the
+	// deadline did not actually tear the conn down, conn.Context().Done()
+	// never fires and this times out at 2s.
+	select {
+	case <-conn.Context().Done():
+		// closed, as expected
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not close the stalled adversary conn within 2s of the 300ms stream deadline")
+	}
+
+	// The adversary must NOT be pinned — the handshake never completed.
+	if serverTr.KnownNodes().Check(advFP) {
+		t.Fatal("stalled adversary was pinned in known-nodes; handshake should have failed before Pin")
+	}
+}
+
+// TestRunChallengeInboundStreamDeadlineExceeded verifies that H4's SetDeadline
+// on the accepted challenge stream is what actually tears the blocking
+// io.ReadFull down with os.ErrDeadlineExceeded — isolated from H3.
+//
+// This is the low-level counterpart to TestHandshakePartialNonceStallRejected.
+// The latter drives the full Transport (Dial -> runMutualChallenge), where H3's
+// ctx timeout + closeWithChallengeErr ALSO close the conn, so it cannot prove
+// that the stream deadline specifically is what fires — it passes on baseline
+// (HEAD without the two SetDeadline lines). Here we call runChallengeInbound
+// directly on a raw accepted *quic.Conn with a ctx that has NO deadline, so the
+// ONLY thing that can end the blocked Read is the H4 stream deadline. Remove
+// SetDeadline and this test times out and fails — which is exactly the
+// regression it must catch.
+//
+// Setup replicates peer_test.go's setupSendHalfLoopback accept wiring (raw
+// quic.ListenAddr + manual Accept) so handleAcceptedConn / runMutualChallenge
+// never run — there is no H3 conn-close backstop. The adversary dials, opens a
+// stream, writes only 10 < challengeNonceSize bytes, then goes silent.
+func TestRunChallengeInboundStreamDeadlineExceeded(t *testing.T) {
+	// Shrink the deadline so the test runs fast; restore afterwards.
+	orig := handshakeTimeout
+	handshakeTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { handshakeTimeout = orig })
+
+	// Server side: a real Transport identity + TLS config, but we accept the
+	// conn ourselves (raw quic.ListenAddr) instead of routing through
+	// Transport.Listen -> handleAcceptedConn -> runMutualChallenge. That is the
+	// whole point: no H3 conn-close backstop, so the stream deadline is the
+	// sole thing that can end the blocked Read.
+	serverDir := t.TempDir()
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.Listen = "127.0.0.1:0"
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New(server): %v", err)
+	}
+	self := serverTr.Identity()
+	if self == nil {
+		t.Fatal("server Identity is nil")
+	}
+
+	tlsConf := serverTr.buildTLSConfig("")
+	// Mirror production's per-host GetConfigForClient wiring (peer_test.go
+	// setupSendHalfLoopback) so the handshake behaves identically to Dial.
+	tlsConf.GetConfigForClient = func(info *tls.ClientHelloInfo) (*tls.Config, error) {
+		host := ""
+		if info.Conn != nil {
+			host = info.Conn.RemoteAddr().String()
+		}
+		return serverTr.buildTLSConfig(host), nil
+	}
+	listener, err := quic.ListenAddr(serverCfg.Listen, tlsConf, serverTr.buildQUICConfig())
+	if err != nil {
+		t.Fatalf("quic.ListenAddr: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	// Accept the conn and run runChallengeInbound directly. ctx is
+	// context.Background() — NO deadline — so the only thing that can end the
+	// blocked io.ReadFull is the H4 stream deadline set inside
+	// runChallengeInbound.
+	acceptCtx, cancelAccept := context.WithCancel(context.Background())
+	t.Cleanup(cancelAccept)
+	acceptedCh := make(chan *quic.Conn, 1)
+	go func() {
+		conn, err := listener.Accept(acceptCtx)
+		if err != nil {
+			return
+		}
+		acceptedCh <- conn
+	}()
+
+	// Adversary dials the raw listener (completes TLS; InsecureSkipVerify).
+	atkDir := t.TempDir()
+	atk, err := New(validConfig(t, atkDir))
+	if err != nil {
+		t.Fatalf("New(adversary): %v", err)
+	}
+	atkTLS := atk.buildTLSConfig("")
+	atkConn, err := quic.DialAddr(context.Background(), listener.Addr().String(), atkTLS, atk.buildQUICConfig())
+	if err != nil {
+		t.Fatalf("adversary quic.DialAddr: %v", err)
+	}
+	t.Cleanup(func() { _ = atkConn.CloseWithError(0, "adversary test cleanup") })
+
+	// Drive the challenge: open a stream, write only PART of the nonce, then
+	// go silent. This is exactly the stall runChallengeInbound's io.ReadFull
+	// blocks on.
+	var serverConn *quic.Conn
+	select {
+	case serverConn = <-acceptedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not accept the adversary conn within 2s")
+	}
+	t.Cleanup(func() { _ = serverConn.CloseWithError(0, "test cleanup") })
+
+	stream, err := atkConn.OpenStreamSync(context.Background())
+	if err != nil {
+		t.Fatalf("adversary open stream: %v", err)
+	}
+	// 10 bytes < challengeNonceSize (32): enough to open the stream and start
+	// the nonce, not enough to satisfy io.ReadFull(stream, nonce).
+	if _, err := stream.Write(make([]byte, 10)); err != nil {
+		t.Fatalf("adversary write partial nonce: %v", err)
+	}
+	// Deliberately stay silent: no more bytes, no close. The H4 stream deadline
+	// must break the server's blocking Read.
+
+	// Run runChallengeInbound on the accepted conn. It must return with an
+	// error wrapping os.ErrDeadlineExceeded within the deadline + margin.
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runChallengeInbound(context.Background(), serverConn, self, "", "server")
+	}()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("runChallengeInbound error = %v, want wrapping os.ErrDeadlineExceeded", err)
+		}
+		// Confirm it failed at the blocked Read (not somewhere else) — the
+		// exact place H4's SetDeadline is placed.
+		if !strings.Contains(err.Error(), "read nonce") {
+			t.Fatalf("runChallengeInbound error %q does not reference the nonce read", err.Error())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runChallengeInbound did not return within 2s — the H4 stream deadline did not tear the blocking Read down (this test FAILS on baseline without SetDeadline)")
 	}
 }
