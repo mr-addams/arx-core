@@ -86,7 +86,14 @@ func TestDialRawAdversaryCompletesTLSOnly(t *testing.T) {
 	}()
 	t.Cleanup(func() {
 		cancelListen()
-		<-listenErrCh
+		// Drain the listen error channel AND check the error: a plain
+		// <-listenErrCh would silently swallow a fatal Listen failure
+		// (e.g. accept/ListenAddr error) that was queued before cancel,
+		// hiding it behind the later dialRawAdversary error. errcheck
+		// requires the returned error to be handled.
+		if err := <-listenErrCh; err != nil {
+			t.Errorf("server Listen returned error on cancel: %v", err)
+		}
 	})
 
 	// Poll for the bound address, mirroring the Q3 loopback helper. quic-go's
@@ -115,5 +122,86 @@ func TestDialRawAdversaryCompletesTLSOnly(t *testing.T) {
 
 	if !conn.ConnectionState().TLS.HandshakeComplete {
 		t.Fatal("dialRawAdversary: TLS handshake did not complete (HandshakeComplete == false)")
+	}
+}
+
+// TestHandshakeTimeoutClosesSilentAdversary verifies that a peer which
+// completes the TLS handshake but never speaks the signed-challenge
+// protocol is closed by the server within handshakeTimeout (H3 of Flow
+// 004, DECISION H3). The deadline is enforced on the server side: the
+// honest server's runMutualChallenge ctx is bounded, so a silent peer's
+// challenge fails and the server closes the conn — the peer is never
+// pinned (the handshake never completed successfully).
+func TestHandshakeTimeoutClosesSilentAdversary(t *testing.T) {
+	// Shrink the deadline so the test runs fast; restore afterwards.
+	orig := handshakeTimeout
+	handshakeTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { handshakeTimeout = orig })
+
+	// Stand up a real listening Transport (same loopback pattern as
+	// TestDialRawAdversaryCompletesTLSOnly) so the server runs
+	// handleAcceptedConn -> runMutualChallenge on the accepted conn.
+	serverDir := t.TempDir()
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.Listen = "127.0.0.1:0"
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New(server): %v", err)
+	}
+
+	listenCtx, cancelListen := context.WithCancel(context.Background())
+	listenErrCh := make(chan error, 1)
+	go func() {
+		listenErrCh <- serverTr.Listen(listenCtx)
+	}()
+	t.Cleanup(func() {
+		cancelListen()
+		<-listenErrCh
+	})
+
+	// Poll for the bound address, mirroring the Q3 loopback helper.
+	var addr string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		serverTr.listenerMu.Lock()
+		ln := serverTr.listener
+		serverTr.listenerMu.Unlock()
+		if ln != nil {
+			if udp, ok := ln.Addr().(*net.UDPAddr); ok {
+				addr = udp.String()
+				break
+			}
+			t.Fatalf("listener.Addr() is %T, want *net.UDPAddr", ln.Addr())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatal("server listener did not bind within 2s")
+	}
+
+	// Adversary completes TLS but does nothing else — no stream open,
+	// no nonce, no signature. It just waits, exercising the exact
+	// "completed TLS but never speaks the challenge protocol" case.
+	conn, atk := dialRawAdversary(t, addr)
+
+	advFP := atk.Identity().Fingerprint()
+
+	// The server must close the conn within 2s (the 300ms deadline fires
+	// on the server side well before this). Detect the close by watching
+	// the connection's own ctx: quic-go cancels conn.Context() when the
+	// CONNECTION_CLOSE is processed — which happens when the honest
+	// server drops the silent peer after the handshake deadline. This is
+	// a real assertion: if the deadline did not actually tear the conn
+	// down, conn.Context().Done() never fires and this times out at 2s.
+	select {
+	case <-conn.Context().Done():
+		// closed, as expected
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not close the silent adversary conn within 2s of the 300ms handshake deadline")
+	}
+
+	// The adversary must NOT be pinned — the handshake never completed.
+	if serverTr.KnownNodes().Check(advFP) {
+		t.Fatal("silent adversary was pinned in known-nodes; handshake should have failed before Pin")
 	}
 }

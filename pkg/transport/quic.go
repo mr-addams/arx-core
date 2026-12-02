@@ -135,6 +135,15 @@ const challengeSignatureSize = 64
 // consumes exactly challengeSignatureSize+challengeHMACSize bytes.
 const challengeHMACSize = 32
 
+// handshakeTimeout bounds the entire mutual-challenge exchange
+// (runMutualChallenge). Without a deadline an unauthenticated
+// connection can stay open indefinitely: our own KeepAlivePeriod
+// (10s) keeps acking the peer's keepalive traffic, which prevents
+// quic-go's MaxIdleTimeout from ever firing on a peer that completed
+// TLS but never speaks the challenge protocol. A package-level var
+// (not a const) so a test can shrink it (H3 of Flow 004).
+var handshakeTimeout = 10 * time.Second
+
 // ========================== Transport ==========================
 
 // Transport is the public sentinel-transport handle: the single object
@@ -2404,6 +2413,47 @@ func (t *Transport) Dial(ctx context.Context, peer PeerConfig) (*quic.Conn, erro
 // expectedFingerprint (the common case — TOFU on first contact, D24 §5)
 // skips this check entirely.
 func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, role, expectedFingerprint string) (ed25519.PublicKey, error) {
+	// Bound the entire mutual-challenge exchange by a deadline (H3 of
+	// Flow 004). Without this, a peer that completes TLS but never
+	// speaks the challenge protocol can stay open indefinitely: our own
+	// KeepAlivePeriod acks the peer's keepalive traffic, which prevents
+	// quic-go's MaxIdleTimeout from ever firing. The wrapped ctx is the
+	// SAME variable as the function parameter (Go reuses it via := in
+	// this scope, no shadowing), so it is the ctx passed to both
+	// runChallengeOutbound / runChallengeInbound below.
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+
+	// The deadline must actually tear the connection DOWN, not just
+	// cancel this ctx. runChallengeInbound's AcceptStream(ctx) is cut by
+	// this ctx, but runChallengeOutbound's io.ReadFull is bound to the
+	// connection's INTERNAL ctx (quic-go derives stream reads from the
+	// conn ctx, not the ctx passed to OpenStreamSync) — so on a silent
+	// peer the outbound goroutine keeps blocking and runMutualChallenge
+	// (which waits for BOTH goroutines) hangs forever. Closing the conn
+	// cancels that internal ctx and aborts the read, making the deadline
+	// real. The done channel is closed when the handshake finishes
+	// (success or failure); close(done) is registered AFTER cancel() in
+	// defer order, so it fires FIRST on return and the inner select
+	// double-checks done is closed before honoring ctx.Done() — a
+	// handshake that completes right at the deadline is never torn down.
+	done := make(chan struct{})
+	defer close(done)
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			select {
+			case <-done:
+				// Handshake finished — leave the conn to the caller.
+			default:
+				// Deadline fired before completion — drop the conn.
+				closeWithChallengeErr(conn, errHandshakeTimeout)
+			}
+		case <-done:
+		}
+	}()
+
 	// Extract the peer's public key from the TLS
 	// cert. This is the key the peer's signed
 	// challenge MUST be verifiable against. We
@@ -2530,6 +2580,13 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 // is wrong — the fingerprint was never pinned, so the session is rejected
 // with SecurityEventChallengeFailure.
 var errPairingSecretMismatch = fmt.Errorf("transport: pairing secret verification FAILED")
+
+// errHandshakeTimeout is the sentinel returned by runMutualChallenge when
+// the entire mutual-challenge exchange exceeds handshakeTimeout (H3 of
+// Flow 004). It is also the reason the deadline goroutine closes the
+// connection: a peer that completes TLS but never speaks the challenge
+// protocol must be dropped, not left open.
+var errHandshakeTimeout = errors.New("transport: mutual-challenge handshake timed out")
 
 // runChallengeOutbound is the "we challenge the peer"
 // half of the mutual handshake. We open a bi stream,

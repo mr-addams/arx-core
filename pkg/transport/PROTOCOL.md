@@ -134,6 +134,15 @@ bidirectional QUIC stream and accepts one from the peer:
 Both directions run in parallel (two goroutines). A signature verification
 failure drops the connection with error code `0x01` and logs an ERROR.
 
+The entire mutual-challenge exchange is bounded by a 10-second deadline
+(`handshakeTimeout`, Decision H3 of Flow 004) — a connection that completes
+TLS but never speaks the challenge protocol (or speaks it too slowly) is
+closed, not left open indefinitely. The deadline is enforced by closing the
+connection when it fires: `runChallengeInbound`'s `AcceptStream` is cut by the
+deadline ctx, but `runChallengeOutbound`'s read is bound to the connection's
+internal ctx, so the deadline goroutine closes the QUIC conn outright to abort
+that read and make the deadline real.
+
 **Step 5 — Established.** Frames flow on unidirectional (telemetry) and
 bidirectional (control) streams per the stream-type convention (§6).
 
