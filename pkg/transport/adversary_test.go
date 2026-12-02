@@ -429,7 +429,10 @@ func TestRunChallengeInboundStreamDeadlineExceeded(t *testing.T) {
 	// error wrapping os.ErrDeadlineExceeded within the deadline + margin.
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- runChallengeInbound(context.Background(), serverConn, self, "", "server")
+		// Stall happens at io.ReadFull(stream, nonce), before the transcript
+		// is ever built — these values never reach that path, so any
+		// placeholder satisfies the signature.
+		errCh <- runChallengeInbound(context.Background(), serverConn, self, "", "server", "", "", 's', nil)
 	}()
 
 	select {

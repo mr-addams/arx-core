@@ -249,7 +249,7 @@ chain and the transport package. Key fields:
 
 The transport protects against:
 - **Passive DPI** — traffic looks like HTTP/3 (QUIC + TLS 1.3 over UDP, ALPN
-  `arx-core/1`). A passive observer cannot distinguish sentinel frames from
+  `arx-core/2`). A passive observer cannot distinguish sentinel frames from
   HTTP/3 without deeper inspection.
 - **In-flight tampering** — QUIC + TLS 1.3 AEAD provides integrity and
   confidentiality for every packet.

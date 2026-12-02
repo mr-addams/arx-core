@@ -48,6 +48,12 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
   or abort the hard-reject already in progress. `KnownNodes.Pin` keeps
   its direct call — it has no `Transport` receiver; that site is
   already synchronous under `kn.mu`.
+- pkg/transport: ALPN moved from `arx-core/1` to `arx-core/2` —
+  **breaking** (Task P3, Decision S1). A v1 peer and a v2 peer compute
+  different transcript bytes, and the mismatch is caught at the TLS layer
+  before any challenge stream exists, so a half-upgraded mesh cannot
+  connect at all: every node must move to v2 in the same window. Frame
+  `protocol_version` stays `2` — the frame level is unaffected.
 
 ### Removed
 
@@ -74,3 +80,24 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
   not a closed one.
 
 ### Security
+
+- pkg/transport: the challenge signature and the pairing tag are computed over
+  the v2 handshake transcript `T` (Decision S1 of Flow 004, Task P3) instead of
+  a bare nonce. This closes three gaps the v1 design had:
+  - **Reflection** — a responder answered a challenge before knowing who the
+    challenger was, so an attacker could obtain an answer on one connection and
+    replay it back as the answer on another. `T` binds the prover's role and both
+    fingerprints, so the answer is valid only for that role and that pair of keys.
+  - **Cross-session relay** — `T` includes the per-connection TLS exporter value,
+    which cannot be reproduced on a different connection; a challenge answered
+    through a relay node verifies only on the connection where the bytes were
+    produced.
+  - **Signature oracle** — `SignChallenge` accepted arbitrary 32 bytes, so a
+    challenge response could be borrowed for another purpose. `T` is
+    domain-separated (`"arx-core/challenge/v2"`), and the pairing tag is
+    separated from it (`"arx-core/pairing/v2"`).
+  The v1 tag primitive `pairingHMAC` is removed as part of this change: over a
+  bare nonce it was bound to nothing, and leaving it next to `pairingTagV2` would
+  have kept a second, weaker way to compute the same value.
+
+### Changed

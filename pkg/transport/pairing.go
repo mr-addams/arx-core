@@ -1,29 +1,35 @@
-// ========================== Module: pairingHMAC ==============================
-//   Cryptographic primitive for the first-contact pairing-secret admission
-//   gate (Decision S3 of Flow 004).
+// ========================== Module: pairing — v2 handshake primitives ==========================
+//   Cryptographic primitives for the first-contact pairing-secret admission
+//   gate and the v2 handshake transcript (Decisions S1 and S3 of Flow 004).
 //
 //   WHAT IS HERE:
-//     - pairingHMAC — HMAC-SHA256(secret, nonce) wire tag a peer uses to
-//       prove knowledge of a pairing secret without revealing it.
 //     - challengeTranscript — the v2 handshake transcript T the signature and
 //       the pairing tag are computed over (Decision S1 of Flow 004).
 //     - pairingTagV2 — the v2 pairing-secret admission tag, HMAC-SHA256 over
 //       the domain prefix plus the transcript (Decision S1 of Flow 004, Task P2).
+//     - appendLen16Prefixed — the length-prefix helper T uses.
+//     - the v2 domain and role constants.
 //
 //   WHAT IS NOT HERE:
 //     - No ratchet logic (pairing-secret rotation) — that lives in
 //       pairing_ratchet.go. This file holds only the admission-gate primitive.
 //     - sessionExporter — that lives in quic_helpers.go (Task P2).
+//     - the challenge stream itself — that lives in quic.go
+//       (runChallengeOutbound / runChallengeInbound), which is where T is
+//       assembled with the real fingerprints, roles and exporter.
 //
-//   Change (Task RA4): pairingHMAC moved here from pairing_ratchet.go; the
-//   ratchet code in that file is not involved.
+//   Change (Task RA4): the v1 tag function was moved here from
+//   pairing_ratchet.go; the ratchet code in that file is not involved.
 //
 //   Change (Task P1): added challengeTranscript and appendLen16Prefixed plus
-//   the v2 domain/role constants (Decision S1). pairingHMAC is left untouched
-//   here on purpose — P3 removes it once it is replaced by pairingTagV2.
+//   the v2 domain/role constants (Decision S1).
 //
-//   Change (Task P2): added pairingTagV2 (Decision S1). Not wired into the
-//   handshake yet — that is P3.
+//   Change (Task P2): added pairingTagV2 (Decision S1).
+//
+//   Change (Task P3): the v1 tag function is removed. It was HMAC over a bare
+//   nonce, bound to nothing, and after P3 wired the handshake onto
+//   challengeTranscript/pairingTagV2 it had no remaining call site, so keeping
+//   it would have left a second, weaker way to compute the same value.
 // ========================== ===================================================
 
 package transport
@@ -33,16 +39,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 )
-
-// pairingHMAC computes the wire tag a peer sends to prove knowledge of a
-// pairing secret without revealing it: HMAC-SHA256(secret, nonce). Used by
-// the first-contact admission gate (Decision S3 of Flow 004) — see
-// runChallengeOutbound/runChallengeInbound in quic.go.
-func pairingHMAC(secret string, nonce []byte) []byte {
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(nonce)
-	return mac.Sum(nil)
-}
 
 // pairingTagV2 computes the v2 pairing-secret admission tag:
 // HMAC-SHA256(secret, pairingDomainV2 || 0x00 || transcript)

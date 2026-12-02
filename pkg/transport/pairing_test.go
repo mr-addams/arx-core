@@ -1,13 +1,21 @@
-// ========================== Module: TestPairingHMACDeterministicAndKeyed ======
-//   Properties of HMAC for the first-contact pairing admission gate
-//   (Decision S3 of Flow 004): determinism over (secret, nonce) and
-//   sensitivity to each argument.
+// ========================== Module: pairing tests ============================
+//   Properties of the v2 handshake primitives (Decision S1 of Flow 004):
+//   transcript determinism, per-field binding, length-prefix disambiguation,
+//   and the keyed/domain-separated pairing tag.
 //
 //   WHAT IS HERE:
-//     - one test covering all three properties in a single run.
+//     - transcript tests: determinism, every field bound independently,
+//       len16 prefix defeats ambiguous concatenation;
+//     - pairingTagV2 tests: the domain prefix is part of the hashed input,
+//       and the tag is keyed by the pairing secret.
 //
-//   Change (Task RA4): new file after extracting pairingHMAC into
-//   pairing.go.
+//   Change (Task RA4): new file after extracting the v1 pairing tag function
+//   into pairing.go.
+//   Change (Task P3): the test for that v1 tag function is removed together
+//   with the function itself — it has no call sites left, so there is nothing
+//   left to test. Its three properties (determinism, keyed, argument-bound) are
+//   now covered by the pairingTagV2 tests, which run over a real transcript
+//   instead of a bare nonce.
 // ========================== ===================================================
 
 package transport
@@ -18,35 +26,6 @@ import (
 	"crypto/sha256"
 	"testing"
 )
-
-// TestPairingHMACDeterministicAndKeyed verifies that pairingHMAC:
-//   - is deterministic: the same (secret, nonce) yields the same tag;
-//   - is keyed: a different secret with the same nonce yields a different tag;
-//   - is nonce-bound: a different nonce with the same secret yields a different tag.
-func TestPairingHMACDeterministicAndKeyed(t *testing.T) {
-	const secret = "bootstrap-pairing-secret"
-	nonce := []byte("first-contact-nonce")
-
-	first := pairingHMAC(secret, nonce)
-	second := pairingHMAC(secret, nonce)
-
-	// Determinism: the same (secret, nonce) produces the same tag.
-	if !bytes.Equal(first, second) {
-		t.Fatalf("pairingHMAC is not deterministic: first=%x second=%x", first, second)
-	}
-
-	// Keyed: a different secret with the same nonce yields a different tag.
-	otherSecret := pairingHMAC("different-secret", nonce)
-	if bytes.Equal(first, otherSecret) {
-		t.Fatalf("pairingHMAC ignores the secret: secrets %q and %q produced the same tag %x", secret, "different-secret", first)
-	}
-
-	// Nonce-bound: a different nonce with the same secret yields a different tag.
-	otherNonce := pairingHMAC(secret, []byte("another-nonce"))
-	if bytes.Equal(first, otherNonce) {
-		t.Fatalf("pairingHMAC ignores the nonce: nonces %q and %q produced the same tag %x", nonce, "another-nonce", first)
-	}
-}
 
 // TestChallengeTranscriptDeterministic verifies that two calls with the same
 // arguments produce the same bytes. This is the property the verifier depends

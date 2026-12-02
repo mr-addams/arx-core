@@ -104,6 +104,13 @@
 //     returns a non-nil error
 //     rather than panicking on
 //     net.ResolveUDPAddr.
+//   - TestV1ALPNClientRejectedAtTLS
+//     — Flow 004 Task P3: a client
+//     offering the pre-P3 ALPN token
+//     "arx-core/1" is rejected at the
+//     TLS layer, before any challenge
+//     stream exists (Task P3,
+//     Decision S1).
 //
 // Q3 tests stand up a real QUIC connection (Listen +
 // Dial) in-process on 127.0.0.1:0. The OS picks an
@@ -3872,5 +3879,71 @@ func TestUnpinnedSourceStillLimitedByTier2(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "source in cooldown") {
 		t.Fatalf("unpinned peer error = %v, want the Tier 2 cooldown close", err)
+	}
+}
+
+// TestV1ALPNClientRejectedAtTLS is the negative test for the v1 → v2 ALPN break
+// (Task P3, Decision S1 of Flow 004).
+//
+// Setup: a server Transport through the normal production path (it advertises
+// "arx-core/2"), and a client whose TLS config is built by hand with the pre-P3
+// token "arx-core/1". The client's config is not hand-written from scratch: it
+// is production's buildTLSConfig with only NextProtos overridden, so the single
+// thing the test changes is the version a v1 peer would have offered.
+//
+// Expectation: quic.DialAddr returns an error and no connection is established.
+// ALPN is negotiated inside the TLS handshake, before any challenge stream
+// exists, so the failure lands below the protocol layer — a v1 peer never
+// reaches the code that would have computed a different transcript. This is the
+// mechanism that makes v1 and v2 mutually exclusive instead of
+// backward-compatible: the mismatch is caught at the earliest point where it can
+// be caught, so the mesh cannot be upgraded half at a time.
+//
+// The error text is deliberately not asserted: it comes from the TLS library and
+// its wording varies between versions. The security property under test is that
+// the connection cannot be established at all, not how the rejection is phrased.
+func TestV1ALPNClientRejectedAtTLS(t *testing.T) {
+	serverDir := t.TempDir()
+	clientDir := t.TempDir()
+
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.Listen = "127.0.0.1:0"
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New(server): %v", err)
+	}
+
+	clientTr, err := New(validConfig(t, clientDir))
+	if err != nil {
+		t.Fatalf("New(client): %v", err)
+	}
+
+	// Guard the premise of the test. If buildTLSConfig ever regressed back to
+	// advertising v1, the override below would no longer be a v1 peer — it would
+	// match production and the test would pass for the wrong reason.
+	if got := clientTr.buildTLSConfig("test-host").NextProtos; len(got) != 1 || got[0] != alpnArxCoreV2 {
+		t.Fatalf("premise broken: buildTLSConfig advertises %v, want [%s]", got, alpnArxCoreV2)
+	}
+
+	listener, err := quic.ListenAddr(serverCfg.Listen, serverTr.buildTLSConfig(""), serverTr.buildQUICConfig())
+	if err != nil {
+		t.Fatalf("quic.ListenAddr: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	// The v1 client: production's config with the ALPN token replaced.
+	v1TLS := clientTr.buildTLSConfig("test-host")
+	v1TLS.NextProtos = []string{"arx-core/1"}
+
+	// ctx with a short deadline: an ALPN mismatch must fail fast, not hang until
+	// the handshake timeout. A hang here would mean the server accepted the v1
+	// offer and the test would be measuring a timeout rather than a rejection.
+	dialCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	conn, err := quic.DialAddr(dialCtx, listener.Addr().String(), v1TLS, clientTr.buildQUICConfig())
+	if err == nil {
+		_ = conn.CloseWithError(0, "test cleanup")
+		t.Fatalf("v1 ALPN client was accepted by a v2 server; ALPN mismatch must reject at the TLS layer (error path expected, got a live conn to %s)", listener.Addr())
 	}
 }

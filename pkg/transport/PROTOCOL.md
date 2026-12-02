@@ -92,6 +92,7 @@ Client                                Server
   |    each side opens a bi stream      |
   |    and accepts one; 32-byte nonce   |
   |    → 64-byte Ed25519 signature      |
+  |      over the v2 transcript T       |
   |<----------------------------------->|
   | 5. Established — frames flow on     |
   |    uni/bi streams per stream type   |
@@ -111,7 +112,8 @@ certificate (DECISION D22). The cert has:
   real expiry).
 - Subject: `CN=arx-core transport` (the identity is the Ed25519 public key,
   not the CN).
-- ALPN: `arx-core/1` (the version suffix allows future protocol negotiation).
+- ALPN: `arx-core/2` (the version suffix marks the handshake generation; v1
+  and v2 are not interchangeable — see §6).
 
 The TLS config uses `InsecureSkipVerify: true` to bypass stdlib chain
 verification (which would reject a self-signed cert). The actual security gate
@@ -133,13 +135,42 @@ the TLS handshake:
 possession of the private key matching the presented cert. Each side opens a
 bidirectional QUIC stream and accepts one from the peer:
 1. Challenger writes a 32-byte random nonce.
-2. Responder reads the nonce, signs it with its Ed25519 private key, writes
-   the 64-byte signature back.
-3. Challenger verifies the signature against the peer's public key (extracted
-   from the TLS cert).
+2. Responder reads the nonce, signs the **transcript T** (below) with its
+   Ed25519 private key, writes the 64-byte signature back, followed by the
+   first-contact pairing tag over the same T.
+3. Challenger rebuilds T, verifies the signature against the peer's public key
+   (extracted from the TLS cert), and — on first contact — the pairing tag.
 
 Both directions run in parallel (two goroutines). A signature verification
 failure drops the connection with error code `0x01` and logs an ERROR.
+
+#### The transcript T (Flow 004 Decision S1)
+
+Signature and pairing tag are computed over an assembled transcript, not over
+the bare nonce:
+
+```
+T = "arx-core/challenge/v2" || 0x00 ||
+    role_prover (1 byte: 'c' | 's') ||
+    len16(fp_prover)   || fp_prover ||
+    len16(fp_verifier) || fp_verifier ||
+    nonce (32) || exporter (32)
+
+exporter = TLS ExportKeyingMaterial("arx-core challenge v2", nil, 32)
+sig      = Ed25519.Sign(priv, T)
+tag      = HMAC-SHA256(meshSecret, "arx-core/pairing/v2" || 0x00 || T)
+```
+
+- `role_prover` is the role of the side being verified — when a verifier checks
+  a peer, it builds T with the **peer's** role, not its own.
+- Both fingerprints are length-prefixed (`len16`, big-endian uint16) so the
+  concatenation is unambiguous.
+- `exporter` is derived from this session's TLS key schedule and is unique per
+  handshake, so T cannot be reproduced on a different connection.
+
+The reason each field is in T is the threat it closes: role and fingerprints
+close reflection, the exporter closes cross-session relay, the domain strings
+close the signature oracle. See §8.
 
 The entire mutual-challenge exchange is bounded by a 10-second deadline
 (`handshakeTimeout`, Decision H3 of Flow 004) — a connection that completes
@@ -291,6 +322,16 @@ without overlap. Bit 0 (client- vs server-initiated) is not used for dispatch.
 - **v1 → v2 (Flow 004):** `EventForward` added (§2, §10). `Alert` is retained
   in the schema for decode-compatibility but is v0.1.0-only — v2 nodes never
   emit it. No other v0.1.0 message type's wire shape changed.
+- **ALPN: `arx-core/2`** (Flow 004 Task P3). The handshake generation changed
+  with Decision S1 — signature and pairing tag are now computed over the
+  transcript T, which a v1 peer cannot reproduce — so v1 and v2 are not
+  interoperable. The mismatch is detected at the TLS layer, before any challenge
+  stream exists, and the connection is rejected rather than degraded.
+  **Consequence: the mesh must be upgraded in lockstep.** A half-upgraded mesh
+  simply cannot connect, which is the intended failure mode: silence is safer
+  than two nodes agreeing on nothing while appearing connected.
+  `protocol_version` in frames stays at `2` — frame-level versioning and
+  handshake-level ALPN are separate concerns and are not changed by Task P3.
 
 ---
 
@@ -310,10 +351,13 @@ without overlap. Bit 0 (client- vs server-initiated) is not used for dispatch.
 
 | Threat | Mitigation |
 |--------|------------|
-| **Passive DPI** | Traffic uses QUIC + TLS 1.3 over UDP with ALPN `arx-core/1`. To a passive observer the traffic is indistinguishable from HTTP/3. Note: ALPN `arx-core/1` is distinguishable from real HTTP/3 ALPNs (`h3`, `h3-XX`) to a determined observer who inspects the TLS handshake. |
+| **Passive DPI** | Traffic uses QUIC + TLS 1.3 over UDP with ALPN `arx-core/2`. To a passive observer the traffic is indistinguishable from HTTP/3. Note: ALPN `arx-core/2` is distinguishable from real HTTP/3 ALPNs (`h3`, `h3-XX`) to a determined observer who inspects the TLS handshake. |
 | **In-flight tampering** | QUIC + TLS 1.3 provides AEAD encryption and integrity for every packet. Tampered packets are rejected at the QUIC layer. |
 | **MITM with a rotated/spoofed key** | A recognised (pinned) fingerprint is authenticated by TLS plus a per-session Ed25519 signature check on every reconnect — the signature check is never skipped, even for a known peer (Decision S3 of Flow 004). |
-| **Forged-key attack** | The mutual signed challenge (DECISION D23 §4) is defence-in-depth: even if a future quic-go bug bypasses the TLS cert check, an attacker who has the cert but not the private key cannot sign the nonce. |
+| **Forged-key attack** | The mutual signed challenge (DECISION D23 §4) is defence-in-depth: even if a future quic-go bug bypasses the TLS cert check, an attacker who has the cert but not the private key cannot sign the transcript. |
+| **Challenge reflection (responder oracle)** | Flow 004 Decision S1 (Task P3): the response is computed over the transcript T, which binds the prover's role (`'c'` or `'s'`) and both fingerprints. A value an honest node produced while proving as the client cannot be reused as its proof as the server, so a challenge answered on one connection cannot be reflected back into that same node as the answer on another. The pre-P3 design answered a bare nonce, which is exactly what reflection needed. |
+| **Cross-session relay (a malicious node B forwarding a challenge to a victim A)** | T also carries the per-connection TLS exporter value, derived from this handshake's key schedule and impossible to reproduce on a different connection. A relayed challenge/response pair verifies only on the connection where those bytes were produced, so relaying through B cannot produce a transcript A will accept. |
+| **Signature oracle** | Both the signature and the pairing tag are domain-separated (`"arx-core/challenge/v2"`, `"arx-core/pairing/v2"`): a value produced for one purpose is not meaningful for another, so the challenge response cannot be borrowed as a credential in a different context. |
 | **Unauthorized node joining the mesh** | Flow 006 Decision 2: an unrecognised fingerprint must prove knowledge of `Config.PairingSecret` before it is ever pinned. Closes the pre-Flow-006 gap where any node that could reach the listener and complete a self-signed-cert handshake was auto-trusted on first contact. Scope: proves "knows the mesh secret," not "is specifically node X" — see PROTOCOL.md §4's Pairing-Secret section for the narrower `PeerConfig.Fingerprint` cross-check if that stronger guarantee is needed. |
 | **UDP/handshake flood (partial)** | Flow 006 Decision 4: `quic.Transport.VerifySourceAddress` forces a Retry round trip on a per-IP attempt threshold (cheap for us, costly for the flooder, no handshake crypto spent); a second per-IP completed-handshake threshold puts repeat sources in cooldown, closed immediately with no challenge/dispatch cost. See "Does NOT Protect Against" below for what this does not cover. |
 

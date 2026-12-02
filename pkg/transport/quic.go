@@ -94,25 +94,24 @@ import (
 
 // ========================== Q3 — protocol-level constants ==========================
 //
-// alpnArxCoreV1 is the ALPN token used by the QUIC handshake.
+// alpnArxCoreV2 is the ALPN token used by the QUIC handshake (Task P3,
+// Decision S1 of Flow 004).
 //
 // quic-go requires tls.Config.NextProtos to be non-empty (see
-// buildTLSConfig); we advertise a single sentinel value that is
-// stable across v0.1.0. The version-suffixed shape ("arx-core/1")
-// leaves room for a future protocol bump to negotiate via the
-// same field without breaking v0.1.0 peers: a v0.2.0 node can
-// advertise ["arx-core/2", "arx-core/1"] and accept the
-// intersection; a v0.1.0 node that sees only "arx-core/2" in
-// the peer's offer fails the ALPN check and drops the handshake,
-// which is the same drop-on-mismatch policy protocol.go applies
-// to unknown protocol_version frames (D27).
+// buildTLSConfig); we advertise a single sentinel value. The
+// version-suffixed shape ("arx-core/2") tracks the handshake
+// generation: v2 computes the signature and the pairing tag over the
+// transcript T (Decision S1), so a v1 peer and a v2 peer cannot agree
+// on the same bytes. Because ALPN is negotiated before any challenge
+// runs, a v1/v2 mismatch fails at the TLS layer — the mesh cannot be
+// upgraded half at a time; every node moves to v2 in the same window.
 //
 // The value is not operator-tunable in v0.1.0: the protocol
 // surface is closed (D29), and exposing this knob now would be
 // the kind of "almost meaningful" config that operators edit
 // to no effect. K1 may add a Config.ALPN field if a real
 // interop need surfaces; until then, the constant is the truth.
-const alpnArxCoreV1 = "arx-core/1"
+const alpnArxCoreV2 = "arx-core/2"
 
 // challengeNonceSize is the byte length of the nonce exchanged
 // in the signed-challenge handshake. 32 bytes is the same size
@@ -1791,11 +1790,12 @@ func newTestTransportWithChallengeSigner(cfg Config, signer *Identity) (*Transpo
 //   - ALPN: quic-go requires tls.Config.NextProtos to be
 //     non-empty (the lib rejects an empty list with
 //     "tls: invalid NextProtos value"). We use a fixed
-//     sentinel ALPN "arx-core/1" — the version suffix lets
-//     a future protocol bump negotiate via the same field
-//     without breaking v0.1.0 peers (v0.1.0 nodes do not
-//     negotiate; they drop mismatched ALPN at handshake,
-//     matching the version-mismatch policy in protocol.go).
+//     sentinel ALPN "arx-core/2" — the version suffix marks the
+//     handshake generation (Task P3, Decision S1). v1 and v2 are
+//     not interchangeable: the transcript T they compute over
+//     differs, so nodes do not negotiate — they drop mismatched
+//     ALPN at handshake, matching the version-mismatch policy in
+//     protocol.go. The whole mesh must be upgraded in lockstep.
 // ========================== Q2 — QUIC + TLS config builders ==========================
 //
 
@@ -1931,7 +1931,7 @@ func (t *Transport) buildTLSConfig(host string) *tls.Config {
 		// handshake even starts. We use a fixed sentinel
 		// ALPN — see the Q3 section above for why a
 		// version-suffixed token is the right shape.
-		NextProtos: []string{alpnArxCoreV1},
+		NextProtos: []string{alpnArxCoreV2},
 
 		// TLS 1.3 only. D22: no downgrade. MinVersion and
 		// MaxVersion are both set so a future lib change
@@ -2758,6 +2758,12 @@ func (t *Transport) Dial(ctx context.Context, peer PeerConfig) (*quic.Conn, erro
 // ratchet commit that previously ran here is gone — Decision S3 removed the
 // ratchet entirely; a pinned fingerprint no longer re-derives a per-pair
 // secret after the session.
+// Change (Task P3, Decision S1 of Flow 004): before the two halves run, this
+// function resolves the inputs both transcripts need — the session TLS exporter,
+// both fingerprints, and the two roles — so the verifier rebuilds byte-for-byte
+// the transcript the prover signed without the two halves talking to each other.
+// A failure to get the exporter aborts the session before any challenge is
+// attempted, because without the exporter there is no transcript to sign over.
 // expectedFingerprint is the D24 §5 defensive cross-check (Flow 006:
 // adapted to fingerprint-keyed storage, and — critically — moved to run
 // BEFORE Pin, not after). If non-empty, it is the operator-declared
@@ -2830,6 +2836,41 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 
 	peerFingerprint := fingerprintOf(peerPub)
 
+	// The v2 transcript (Decision S1 of Flow 004) is bound to this session's
+	// TLS exporter value, so both halves can rebuild byte-for-byte the same T
+	// without the peer telling them what T was. Getting it here (not inside
+	// the goroutines) means a failure is one error path in one place, and it
+	// fails the session BEFORE any challenge runs: without the exporter there
+	// is no transcript to sign or verify, so the exchange cannot proceed at
+	// all. An error here is not a peer's fault — it is this node's TLS state
+	// being unusable (e.g. a handshake that did not complete cleanly), so it
+	// is reported as a transport failure, not as a challenge failure.
+	exporter, err := sessionExporter(conn)
+	if err != nil {
+		return nil, fmt.Errorf("transport: %s: session exporter: %w", role, err)
+	}
+
+	signer := t.effectiveSigner()
+	// The override (Q4 test injection point) lets a Transport present a cert
+	// built from t.identity but sign challenges with a different key — the
+	// forged-key attacker scenario. In production effectiveSigner() returns
+	// t.identity, so the fingerprint here is the same one the peer sees in the
+	// cert, and the transcript built from it matches what the peer expects.
+	selfFingerprint := fingerprintOf(signer.PublicKey())
+
+	// The roles are resolved once here rather than inside each half. The
+	// transcript binds the prover's role (Decision S1), so each half needs a
+	// DIFFERENT role value: inbound signs as our own role, outbound verifies
+	// against the peer's. Deriving both from `role` keeps the two halves from
+	// disagreeing about who is the prover — the disagreement itself would be
+	// the reflection attack.
+	var selfRole, peerRole byte
+	if role == "client" {
+		selfRole, peerRole = roleClient, roleServer
+	} else {
+		selfRole, peerRole = roleServer, roleClient
+	}
+
 	if expectedFingerprint != "" && expectedFingerprint != peerFingerprint {
 		cerr := errFingerprintCrossCheck{
 			host:      conn.RemoteAddr().String(),
@@ -2873,19 +2914,15 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 	// second goroutine observed via the
 	// cancellation it sees on conn close".
 	errCh := make(chan error, 2)
-	// Resolve the signing identity once. The override (Q4 test
-	// injection point) lets a Transport present a cert built
-	// from t.identity but sign challenges with a different
-	// key, which is the forged-key attacker scenario. In
-	// production the call to effectiveSigner() returns
-	// t.identity and the behaviour is identical to the
-	// previous "t.identity" inline reference.
-	signer := t.effectiveSigner()
+	// Change (Task P3): both halves now also receive the transcript inputs —
+	// the two fingerprints, the resolved roles and the session exporter. They
+	// are computed once here so the two halves cannot disagree about what T
+	// is (see the role resolution above).
 	go func() {
-		errCh <- runChallengeOutbound(ctx, conn, signer, peerPub, expectedSecret, role)
+		errCh <- runChallengeOutbound(ctx, conn, peerPub, expectedSecret, role, selfFingerprint, peerFingerprint, peerRole, exporter)
 	}()
 	go func() {
-		errCh <- runChallengeInbound(ctx, conn, signer, ourProof, role)
+		errCh <- runChallengeInbound(ctx, conn, signer, ourProof, role, selfFingerprint, peerFingerprint, selfRole, exporter)
 	}()
 	// Wait for both directions. The first non-nil
 	// error is the failure; the second is either
@@ -2965,6 +3002,13 @@ var errHandshakeTimeout = errors.New("transport: mutual-challenge handshake time
 // write a 32-byte nonce, read a 64-byte signature followed
 // by a 32-byte pairing HMAC tag, verify both.
 //
+// Change (Task P3, Decision S1 of Flow 004): the signature and the tag are
+// verified against the v2 transcript T, not against the raw nonce. The
+// verifier rebuilds byte-for-byte the transcript the PROVER (the peer) signed,
+// so it passes the peer's role — not its own — to challengeTranscript. The
+// unused *Identity parameter is gone: this half only verifies a foreign
+// signature, it never signs, so it has no signing identity to use.
+//
 // Stream lifecycle: we own the stream for the duration
 // of this call. On any failure we close the stream
 // with a ResetStream so the peer's reader returns an
@@ -2978,17 +3022,19 @@ var errHandshakeTimeout = errors.New("transport: mutual-challenge handshake time
 // pinned — do not re-check the tag"; the peer is authenticated by TLS plus
 // the per-session signature check alone. A non-empty expectedSecret means
 // "first contact with an unrecognised fingerprint" — the peer's tag must
-// equal HMAC(pairingSecret, nonce), otherwise the session is rejected with
-// errPairingSecretMismatch.
+// equal pairingTagV2(expectedSecret, T), otherwise the session is rejected
+// with errPairingSecretMismatch.
 //
 // On success returns nil. On any failure returns the underlying error.
 func runChallengeOutbound(
 	ctx context.Context,
 	conn *quic.Conn,
-	self *Identity,
 	peerPub ed25519.PublicKey,
 	expectedSecret string,
 	role string,
+	selfFP, peerFP string,
+	peerRole byte,
+	exporter []byte,
 ) error {
 	// Open a bi stream. OpenStreamSync blocks until
 	// the peer has flow-control credit to accept a
@@ -3049,15 +3095,20 @@ func runChallengeOutbound(
 	sig := resp[:challengeSignatureSize]
 	tag := resp[challengeSignatureSize:]
 
-	// Verify the signature with the peer's public
-	// key (extracted from the TLS cert above). A
-	// forged signature — the attacker has the cert
-	// but not the priv key — fails VerifyChallenge
-	// and we close the stream with a meaningful
-	// error. The peer's "challenge outbound" path
-	// does the same in reverse, so a forgery
-	// fails both directions.
-	if !VerifyChallenge(peerPub, nonce, sig) {
+	// Rebuild the transcript the peer signed (Task P3, Decision S1 of Flow
+	// 004). Both the signature check and the pairing-tag check below use the
+	// SAME T: the peer signs/tags over T, so the verifier must reproduce T
+	// exactly — including the peer's role (peerRole, not our own role: the
+	// prover here is the peer).
+	transcript := challengeTranscript(peerRole, peerFP, selfFP, nonce, exporter)
+
+	// Verify the signature against the v2 transcript (Decision S1 of Flow
+	// 004): T binds the peer's OWN role (peerRole — the prover here is the
+	// peer, not us), both fingerprints, this challenge's nonce, and the
+	// session's TLS exporter value. A forged signature still fails (same
+	// guarantee as before, now also bound to this exchange specifically — not
+	// just "any valid signature by this key over any 32 bytes").
+	if !VerifyChallenge(peerPub, transcript, sig) {
 		return fmt.Errorf("transport: %s: challenge outbound: signature verification FAILED (peer does not hold the private key for the presented cert)", role)
 	}
 
@@ -3068,14 +3119,14 @@ func runChallengeOutbound(
 	// expectedSecret means the peer is already pinned (known fingerprint) —
 	// the tag is not re-checked on reconnect (first-contact admission gate
 	// only). A non-empty expectedSecret means first contact: the tag must
-	// equal HMAC(pairingSecret, nonce), else reject.
+	// equal pairingTagV2(expectedSecret, transcript), else reject.
 	if expectedSecret == "" {
 		// Known peer, already pinned — the pairing tag is not
 		// re-checked on reconnect (Decision S3: the tag is a
 		// first-contact admission gate, not a per-session proof).
 		return nil
 	}
-	if !hmac.Equal(pairingHMAC(expectedSecret, nonce), tag) {
+	if !hmac.Equal(pairingTagV2(expectedSecret, transcript), tag) {
 		return fmt.Errorf("%w (role=%s)", errPairingSecretMismatch, role)
 	}
 	return nil
@@ -3087,6 +3138,11 @@ func runChallengeOutbound(
 // privKey, and write the 64-byte signature followed by
 // our own 32-byte pairing HMAC tag (Flow 006 Decisions
 // 2/3) back in one response.
+//
+// Change (Task P3, Decision S1 of Flow 004): what we sign and what we tag is
+// the v2 transcript T, not the raw nonce. We are the PROVER here, so T carries
+// our own role (selfRole) with our fingerprint as the prover's — the mirror of
+// runChallengeOutbound, which passes the peer's role when checking our proof.
 //
 // Errors here are the peer's fault: a nonce that does
 // not arrive, a stream that never opens, etc. We do
@@ -3105,6 +3161,9 @@ func runChallengeInbound(
 	self *Identity,
 	ourProof string,
 	role string,
+	selfFP, peerFP string,
+	selfRole byte,
+	exporter []byte,
 ) error {
 	// Accept a bi stream opened by the peer.
 	// AcceptStream blocks until the peer opens one.
@@ -3133,14 +3192,19 @@ func runChallengeInbound(
 		return fmt.Errorf("transport: %s: challenge inbound: read nonce: %w", role, err)
 	}
 
-	// Sign with own priv key. SignChallenge is
-	// the identity.go wrapper around ed25519.Sign;
-	// it returns ([]byte, error) for symmetry with
-	// future hash-mode signing, but in practice
-	// never errors for Ed25519.
-	sig, err := self.SignChallenge(nonce)
+	// Sign the v2 transcript, not the raw nonce (Decision S1 of Flow
+	// 004): T binds OUR role (selfRole — we are the prover here),
+	// both fingerprints, this challenge's nonce, and the session's TLS exporter
+	// value, closing the reflection/relay attacks (see pairing.go's
+	// challengeTranscript doc comment for the full rationale).
+	//
+	// SignChallenge is the identity.go wrapper around ed25519.Sign; it returns
+	// ([]byte, error) for symmetry with future hash-mode signing, but in
+	// practice never errors for Ed25519.
+	transcript := challengeTranscript(selfRole, selfFP, peerFP, nonce, exporter)
+	sig, err := self.SignChallenge(transcript)
 	if err != nil {
-		return fmt.Errorf("transport: %s: challenge inbound: sign nonce: %w", role, err)
+		return fmt.Errorf("transport: %s: challenge inbound: sign transcript: %w", role, err)
 	}
 	if len(sig) != challengeSignatureSize {
 		// Defensive: a future crypto/ed25519
@@ -3151,9 +3215,10 @@ func runChallengeInbound(
 			role, len(sig), challengeSignatureSize)
 	}
 
-	// Compute our pairing HMAC tag and write signature+tag together in
-	// one response — matches the single ReadFull on the challenger side.
-	tag := pairingHMAC(ourProof, nonce)
+	// Compute our pairing tag over the same transcript we signed (Task P3)
+	// and write signature+tag together in one response — matches the single
+	// ReadFull on the challenger side.
+	tag := pairingTagV2(ourProof, transcript)
 	resp := make([]byte, 0, challengeSignatureSize+challengeHMACSize)
 	resp = append(resp, sig...)
 	resp = append(resp, tag...)

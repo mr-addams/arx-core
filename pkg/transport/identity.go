@@ -188,12 +188,17 @@ func (i *Identity) PublicKey() ed25519.PublicKey {
 	return i.pubKey
 }
 
-// SignChallenge produces an Ed25519 signature over nonce using this identity's
-// private key.
+// SignChallenge produces an Ed25519 signature over the handshake transcript T
+// using this identity's private key.
 //
 // This is the "signed challenge" half of the handshake (DECISION D23, task I3):
 // during the QUIC handshake the peer sends a random nonce, the node returns
-// ed25519.Sign(priv, nonce), and the peer verifies with the pinned public key.
+// ed25519.Sign(priv, T), and the peer verifies with the pinned public key
+// against the same T it rebuilds itself. Since Task P3 (Decision S1 of Flow
+// 004) the argument is the assembled transcript, not the bare challenge nonce;
+// the parameter name is kept because inside T this value still plays the role
+// of the challenge, and renaming it would churn unrelated call sites.
+//
 // It is defence-in-depth on top of TLS 1.3: even if a future quic-go bug
 // mis-routes the self-signed certificate check, an attacker who has the
 // presented cert still cannot forge the Ed25519 signature without the private
@@ -203,8 +208,15 @@ func (i *Identity) SignChallenge(nonce []byte) ([]byte, error) {
 	return ed25519.Sign(i.privKey, nonce), nil
 }
 
-// VerifyChallenge checks that sig is a valid Ed25519 signature of nonce under
-// the given public key.
+// VerifyChallenge checks that sig is a valid Ed25519 signature of the handshake
+// transcript under the given public key.
+//
+// Since Task P3 (Decision S1 of Flow 004) the second argument is the transcript
+// the prover assembled, not the bare challenge nonce: verifying against a nonce
+// alone would accept any signature the attacker happened to obtain elsewhere for
+// the same key. The parameter name is kept as `nonce` because inside the
+// transcript this value is the challenge field; renaming it would churn call
+// sites without changing behaviour.
 //
 // The function is package-level (not a method on *Identity) because the verifier
 // is usually verifying a FOREIGN signature with a peer's public key it has
