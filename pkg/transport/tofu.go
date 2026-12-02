@@ -419,12 +419,25 @@ func (kn *KnownNodes) saveLocked() error {
 		_ = tmp.Close()
 		return fmt.Errorf("write known-nodes file: %w", err)
 	}
+	// fsync the known-nodes bytes before closing so a power loss right after
+	// saveLocked returns cannot lose the freshly written file.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp known-nodes file: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp known-nodes file: %w", err)
 	}
 
 	if err := os.Rename(tmpPath, kn.path); err != nil {
 		return fmt.Errorf("rename temp known-nodes file into place: %w", err)
+	}
+	// fsync the directory so the rename's new directory entry is durable. A
+	// rename is only durable once the directory entry pointing at the new file
+	// has itself been synced; without this, a crash right after a "successful"
+	// rename can still lose the directory entry on some filesystems.
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync known-nodes directory: %w", err)
 	}
 	return nil
 }
