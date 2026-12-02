@@ -3569,3 +3569,97 @@ func runtimeNumGoroutine() int {
 func runtimeGosched() {
 	runtime.Gosched()
 }
+
+// TestPeersReturnsIndependentCopy verifies Decision 13: Peers()
+// returns a snapshot copy, not the internal slice. Mutating the
+// returned slice must not affect Transport's internal state, and
+// a later call must not reflect that mutation.
+func TestPeersReturnsIndependentCopy(t *testing.T) {
+	peers := []PeerConfig{
+		{Host: "a"},
+		{Host: "b"},
+		{Host: "c"},
+	}
+	tr := &Transport{peers: peers}
+
+	first := tr.Peers()
+	if len(first) != len(peers) {
+		t.Fatalf("Peers() returned %d peers, want %d", len(first), len(peers))
+	}
+
+	// Mutate the returned slice in place.
+	first[0] = PeerConfig{Host: "mutated"}
+
+	// A fresh call must return an independent snapshot: the
+	// mutation above must not be visible, and the length must be
+	// unchanged.
+	second := tr.Peers()
+	if len(second) != len(peers) {
+		t.Fatalf("Peers() (2nd) returned %d peers, want %d", len(second), len(peers))
+	}
+	if second[0].Host == "mutated" {
+		t.Errorf("Peers() (2nd) reflects the mutation of the 1st result — the slice is not independent")
+	}
+	if second[0].Host != peers[0].Host {
+		t.Errorf("Peers() (2nd)[0].Host = %q, want %q (internal state untouched)", second[0].Host, peers[0].Host)
+	}
+
+	// The internal slice itself must be untouched too — Peers()
+	// must not alias the backing array.
+	if tr.peers[0].Host != peers[0].Host {
+		t.Errorf("internal tr.peers[0].Host = %q, want %q — Peers() aliased the backing array", tr.peers[0].Host, peers[0].Host)
+	}
+}
+
+// TestPeersConcurrentWithRosterLockNoRace exercises Peers()
+// concurrently with a writer that rewrites t.peers under
+// rosterMu (simulating the future AddPeer/RemovePeer path, which
+// the brief models as a direct slice replacement). Run under
+// -race: it must report no data race.
+func TestPeersConcurrentWithRosterLockNoRace(t *testing.T) {
+	tr := &Transport{peers: []PeerConfig{{Host: "a"}}}
+
+	const (
+		iterations = 500
+		peersPer   = 4
+	)
+
+	// writer simulates AddPeer/RemovePeer: replace t.peers with a
+	// fresh slice under rosterMu.Lock, exactly as the future
+	// methods will.
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for i := 0; i < iterations; i++ {
+			newSlice := make([]PeerConfig, peersPer)
+			for j := range newSlice {
+				newSlice[j] = PeerConfig{Host: fmt.Sprintf("p%d-%d", i, j)}
+			}
+			tr.rosterMu.Lock()
+			tr.peers = newSlice
+			tr.rosterMu.Unlock()
+		}
+	}()
+
+	// reader calls Peers() in a tight loop.
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for i := 0; i < iterations; i++ {
+			_ = tr.Peers()
+		}
+	}()
+
+	// Bound the whole thing so a hang surfaces as a timeout, not
+	// a silent pass.
+	select {
+	case <-writerDone:
+	case <-time.After(30 * time.Second):
+		t.Fatal("writer goroutine timed out — possible deadlock under rosterMu")
+	}
+	select {
+	case <-readerDone:
+	case <-time.After(30 * time.Second):
+		t.Fatal("reader goroutine timed out — possible deadlock in Peers()")
+	}
+}

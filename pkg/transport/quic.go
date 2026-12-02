@@ -847,12 +847,17 @@ func (t *Transport) ListenAddr() string {
 	return t.listen
 }
 
-// Peers returns the config-level peer roster. R1 will replace
-// the return type with a []Peer (the runtime struct with state);
-// for Q1 the config slice is the right granularity because no
-// lifecycle exists yet.
+// Peers returns a snapshot copy of the config-level peer roster
+// (Decision 13 of Flow 004). The result is independent of
+// Transport's internal state — mutating the returned slice has no
+// effect on t.peers, and t.peers may already differ by the time
+// the caller inspects the result (AddPeer/RemovePeer run
+// concurrently). This is a config-level view (PeerConfig), not the
+// runtime roster (*Peer) — see Run for that.
 func (t *Transport) Peers() []PeerConfig {
-	return t.peers
+	t.rosterMu.RLock()
+	defer t.rosterMu.RUnlock()
+	return slices.Clone(t.peers)
 }
 
 // ========================== K2 — Run (enabled-gate) ==========================
