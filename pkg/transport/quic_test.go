@@ -3966,3 +3966,70 @@ func TestV1ALPNClientRejectedAtTLS(t *testing.T) {
 		t.Fatalf("v1 ALPN client was accepted by a v2 server; ALPN mismatch must reject at the TLS layer (error path expected, got a live conn to %s)", listener.Addr())
 	}
 }
+
+func TestConfiguredPeerByFingerprintFound(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: "sha256:aaaa"}}
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, ok := tr.configuredPeerByFingerprint("sha256:aaaa")
+	if !ok {
+		t.Fatal("expected a match, got none")
+	}
+	if got.Host != "peerA:4433" {
+		t.Errorf("got Host %q, want %q", got.Host, "peerA:4433")
+	}
+}
+
+func TestConfiguredPeerByFingerprintNotFound(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: "sha256:aaaa"}}
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, ok := tr.configuredPeerByFingerprint("sha256:bbbb"); ok {
+		t.Fatal("expected no match for an unconfigured fingerprint")
+	}
+}
+
+func TestConfiguredPeerByFingerprintIgnoresEmptyFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: ""}}
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, ok := tr.configuredPeerByFingerprint(""); ok {
+		t.Fatal("an empty Fingerprint entry must never match, even a lookup for an empty string — TOFU peers are not a lookup target")
+	}
+}
+
+func TestConfiguredPeerByFingerprintConcurrentWithRosterWriteNoRace(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: "sha256:aaaa"}}
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			tr.rosterMu.Lock()
+			tr.peers = append(tr.peers, PeerConfig{Host: "x", Fingerprint: "sha256:x"})
+			tr.rosterMu.Unlock()
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		tr.configuredPeerByFingerprint("sha256:aaaa")
+	}
+	<-done
+}

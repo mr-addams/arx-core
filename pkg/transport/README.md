@@ -247,6 +247,7 @@ chain and the transport package. Key fields:
 | `KnownNodesPath` | `string` | when enabled | — | Path to the TOFU known-nodes file (fingerprint-keyed since Flow 006). See [OPERATIONS.md](OPERATIONS.md) for the format. |
 | `Peers` | `[]PeerConfig` | — | `[]` | Config-level peer roster. Each entry has `Host` (required) and `Fingerprint` (empty = TOFU on first contact). |
 | `PairingSecret` | `string` | when `Enabled=true` | — | Flow 006 mesh-wide admission secret. Required regardless of `Peers` at `Enabled=true`; must be valid hex decoding to at least 32 bytes, preferably produced by `GeneratePairingSecret()`. See [OPERATIONS.md §1](OPERATIONS.md#pairing-secret-provisioning-flow-006). |
+| `StrictPeerAllowlist` | `bool` | — | `false` | Decision S9 of Flow 004. When true, every `Peers` entry must have a non-empty `Fingerprint` (Validate rejects empty ones); also gates the inbound fingerprint check in AL3. |
 | `RateLimit` | `RateLimitConfig` | — | zero value (off) | Flow 006 two-tier connection-rate limiting. See [OPERATIONS.md §7](OPERATIONS.md#7-connection-rate-limiting-flow-006-decision-4). |
 
 `MaxAttemptsPerWindow > 0` requires both `Window` and `CooldownDuration` to be set (> 0) — `Config.Validate()` rejects a config that enables rate limiting without them (Decision H9 of Flow 004).
@@ -271,7 +272,9 @@ The transport protects against:
 - **Unauthorized node joining the mesh** — an unrecognised fingerprint must
   prove knowledge of `PairingSecret` before it is ever pinned (Decision S3
   of Flow 004) — closes the pre-Flow-006 gap where any node that could reach
-  the listener was auto-trusted on first contact.
+  the listener was auto-trusted on first contact. With `Config.StrictPeerAllowlist`
+  (Decision S9) set to true, an unlisted fingerprint is rejected outright before
+  the handshake even runs, so first-contact auto-trust is opt-in rather than default.
 - **UDP/handshake flood (partial)** — optional two-tier per-IP rate limiting
   (Flow 006 Decision 4): a pre-handshake Retry-forcing tier and a
   post-handshake cooldown tier. Off by default; see

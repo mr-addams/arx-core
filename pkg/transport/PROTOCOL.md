@@ -274,11 +274,16 @@ commit state (see Flow 004 DECISIONS Decision H1/H2 for why).
 ### Fingerprint Cross-Check (`PeerConfig.Fingerprint`)
 
 An operator-declared expectation of a SPECIFIC peer identity, independent
-of the pairing secret. Checked first, inside the mutual challenge, BEFORE
-any pin commit — a mismatch here rejects a caller who knows the
-mesh's `PairingSecret` but is not the declared identity, without ever
-recording its fingerprint as trusted. Empty (the default) means TOFU on
-first contact, per Decision 2/3 above.
+of the pairing secret. As of Decision S9 this cross-check is dial-side
+only: the dialing side already has `peer.Fingerprint` from the `PeerConfig`
+being dialed, and it keeps the check inside the mutual challenge, BEFORE
+any pin commit — a mismatch rejects a peer who knows the mesh's
+`PairingSecret` but is not the declared identity, without ever recording its
+fingerprint as trusted. Empty (the default) means TOFU on first contact, per
+Decision 2/3 above. The inbound/accept side no longer cross-checks by remote
+host (that host-based match was unreliable — NAT/port churn) and is instead
+covered by the strict allowlist mechanism, which matches by fingerprint; that
+allowlist check is a later task and is not yet implemented.
 
 ---
 

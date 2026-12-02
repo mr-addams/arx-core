@@ -290,6 +290,12 @@ type Transport struct {
 	// peer list.
 	peers []PeerConfig
 
+	// strictPeerAllowlist mirrors Config.StrictPeerAllowlist (Decision S9
+	// of Flow 004), copied from cfg in New. Not read yet — AL3 (a later
+	// task) uses it to gate the inbound fingerprint check in
+	// runMutualChallenge before the challenge handshake runs.
+	strictPeerAllowlist bool
+
 	// roster is the RUNTIME peer roster, keyed by host (Flow 004
 	// F3 finding): RosterFromConfig(t.peers) builds a []*Peer, but
 	// Run previously discarded it as a local variable once the
@@ -683,8 +689,9 @@ func New(cfg Config) (*Transport, error) {
 		peers:      slices.Clone(resolved.Peers), // HP-C2: clone so a caller
 		// mutating cfg.Peers after New cannot alias t.peers (mirror of
 		// Peers() snapshot on the way out).
-		pairingSecret: resolved.PairingSecret,
-		rateLimiter:   newRateLimiter(resolved.RateLimit),
+		strictPeerAllowlist: resolved.StrictPeerAllowlist, // Decision S9 of Flow 004 — not read yet (AL3)
+		pairingSecret:       resolved.PairingSecret,
+		rateLimiter:         newRateLimiter(resolved.RateLimit),
 		// listener left nil — Q3's Listen fills it in.
 		// logger defaults to DiscardLogger() so a production
 		// caller that never injects a logger has zero log
@@ -2565,7 +2572,16 @@ func (t *Transport) handleAcceptedConn(ctx context.Context, conn *quic.Conn) {
 	// pinned before the operator's own expectation has a chance to
 	// reject it). R1 will replace this host-based PeerConfig match with
 	// a proper peer state machine; for now it is correct and sufficient.
-	expectedFingerprint := t.expectedFingerprintFor(conn.RemoteAddr().String())
+	// Decision S9 of Flow 004: the inbound side no longer cross-checks by
+	// remote host (that match was unreliable — NAT/port churn, and it
+	// duplicated what the strict allowlist check now does by fingerprint
+	// instead). Passing "" here means "no host-based cross-check"; AL3 adds
+	// a separate, fingerprint-based allowlist check inside
+	// runMutualChallenge for the StrictPeerAllowlist=true case. The dial
+	// side (not this function) is unaffected — it still has
+	// peer.Fingerprint directly from the PeerConfig being dialed and does
+	// not go through this lookup at all.
+	expectedFingerprint := ""
 
 	// Run the mutual challenge. The function is
 	// symmetric: server and client run the same code
@@ -3228,23 +3244,23 @@ func runChallengeInbound(
 	return nil
 }
 
-// expectedFingerprintFor resolves the operator-declared
-// PeerConfig.Fingerprint for a server-side accept, by matching the remote
-// host against t.peers. Returns "" if no PeerConfig matches remoteHost, or
-// if the matched entry's Fingerprint is empty (TOFU on first contact, D24
-// §5 — the challenge-proven fingerprint is authoritative in both cases).
+// configuredPeerByFingerprint looks up the operator-declared PeerConfig
+// whose Fingerprint matches fp. Only entries with a non-empty Fingerprint
+// are considered — an empty Fingerprint means TOFU-on-first-contact, not a
+// match target. Returns the PeerConfig and true on a match, or a zero
+// PeerConfig and false otherwise.
 //
-// R1 will replace this host-based match with a proper peer-roster lookup;
-// for now it covers the "configured peer calls us" case. The dial side
-// does not need this helper — it already has peer.Fingerprint directly
-// from the PeerConfig being dialed.
-func (t *Transport) expectedFingerprintFor(remoteHost string) string {
+// Reads are protected by rosterMu (RLock): t.peers can be mutated
+// concurrently by AddPeer/RemovePeer while a handshake is in flight.
+func (t *Transport) configuredPeerByFingerprint(fp string) (PeerConfig, bool) {
+	t.rosterMu.RLock()
+	defer t.rosterMu.RUnlock()
 	for _, p := range t.peers {
-		if p.Host == remoteHost {
-			return p.Fingerprint
+		if p.Fingerprint != "" && p.Fingerprint == fp {
+			return p, true
 		}
 	}
-	return ""
+	return PeerConfig{}, false
 }
 
 // errFingerprintCrossCheck is the typed error returned

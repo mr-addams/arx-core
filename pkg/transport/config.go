@@ -210,6 +210,15 @@ type Config struct {
 	// per-fingerprint pinning that follows once a peer is admitted.
 	PairingSecret string
 
+	// StrictPeerAllowlist (Decision S9 of Flow 004): when true, every entry
+	// in Peers must have a non-empty Fingerprint, and Validate rejects any
+	// entry without one. Default false (the lenient TOFU-on-first-contact
+	// behaviour Flow 006 shipped is unchanged unless an operator opts in).
+	// When true, it also gates a separate inbound check (AL3, a later
+	// task, not implemented by this one): an unlisted fingerprint dialing
+	// in is rejected before the challenge handshake runs.
+	StrictPeerAllowlist bool
+
 	// RateLimit configures Flow 006 Decision 4's two-tier connection-rate
 	// limiting. Zero value (MaxAttemptsPerWindow == 0) disables both
 	// tiers — see rate_limit.go for the full design.
@@ -383,11 +392,9 @@ func (c *Config) Validate() error {
 	// concrete error rather than us pre-validating and giving a
 	// less-actionable message.
 
-	// Peers: each entry's Host must be non-empty. Fingerprint
-	// is not validated (empty = TOFU, see function comment).
 	for i, p := range c.Peers {
-		if p.Host == "" {
-			return fmt.Errorf("transport: Config.Peers[%d].Host is required when Enabled=true", i)
+		if err := validatePeerConfig(i, p, c.StrictPeerAllowlist); err != nil {
+			return err
 		}
 	}
 
@@ -434,6 +441,24 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	return nil
+}
+
+// validatePeerConfig validates a single PeerConfig entry. index is the
+// entry's position in Config.Peers for the error message — pass -1 when
+// validating a single entry outside that slice (e.g. a future AddPeer call
+// validating one new entry, not part of this task).
+//
+// strict is Config.StrictPeerAllowlist (Decision S9 of Flow 004): when
+// true, Fingerprint must be non-empty — an unlisted/TOFU peer is not
+// allowed when the operator has opted into the strict allowlist.
+func validatePeerConfig(index int, p PeerConfig, strict bool) error {
+	if p.Host == "" {
+		return fmt.Errorf("transport: Config.Peers[%d].Host is required when Enabled=true", index)
+	}
+	if strict && p.Fingerprint == "" {
+		return fmt.Errorf("transport: Config.Peers[%d].Fingerprint is required when Enabled=true and StrictPeerAllowlist=true (index %d, host %q)", index, index, p.Host)
+	}
 	return nil
 }
 

@@ -766,3 +766,48 @@ func TestGeneratePairingSecretUnique(t *testing.T) {
 		seen[secret] = struct{}{}
 	}
 }
+
+// TestValidateStrictAllowlistRequiresFingerprints verifies that under
+// StrictPeerAllowlist=true (Decision S9 of Flow 004) Validate rejects a
+// Peers entry whose Fingerprint is empty — the whole point of the opt-in
+// strict allowlist is that a TOFU/peer-without-pin is not admitted.
+func TestValidateStrictAllowlistRequiresFingerprints(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.StrictPeerAllowlist = true
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: ""}}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("expected an error for a Peers entry with no Fingerprint under StrictPeerAllowlist=true")
+	}
+}
+
+// TestValidateStrictAllowlistAcceptsFullFingerprints verifies that a
+// fully-populated Fingerprint still passes under StrictPeerAllowlist=true —
+// the gate only requires non-empty, it does not validate the fingerprint
+// format here (that is the caller's concern).
+func TestValidateStrictAllowlistAcceptsFullFingerprints(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.StrictPeerAllowlist = true
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: "sha256:aaaa"}}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate returned %v; a full Fingerprint should pass under StrictPeerAllowlist=true", err)
+	}
+}
+
+// TestStrictAllowlistDefaultFalse verifies the default is false (the lenient
+// TOFU-on-first-contact behaviour Flow 006 shipped) and that an empty
+// Fingerprint is still accepted when the flag is false — strict mode is
+// opt-in, not the default.
+func TestStrictAllowlistDefaultFalse(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	if cfg.StrictPeerAllowlist {
+		t.Fatal("StrictPeerAllowlist must default to false")
+	}
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: ""}}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate returned %v; an empty Fingerprint must still be accepted when StrictPeerAllowlist is false (default, TOFU)", err)
+	}
+}

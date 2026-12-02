@@ -20,6 +20,10 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
   fingerprint the peer presented: the rejection happens after the
   handshake is already complete, so the certificate is available.
 
+- pkg/transport: `Config.StrictPeerAllowlist` opt-in field — when true,
+  every `Peers` entry must have a non-empty `Fingerprint` (Decision S9 of
+  Flow 004).
+
 ### Changed
 
 - pkg/transport: `Config.Validate` now requires `PairingSecret` at
