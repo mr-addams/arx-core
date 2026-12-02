@@ -347,6 +347,32 @@ func (c *Config) Validate() error {
 	// concrete Save() error rather than us pre-validating and
 	// giving a less-actionable message.
 
+	// KnownNodesPath: same parent-dir-exists / not-a-directory
+	// rules as IdentityPath (mirrored). A missing parent dir or a
+	// path pointing at a directory would otherwise surface only on
+	// the first Pin at runtime, failing every handshake with an
+	// opaque error. Catch it here at config load.
+	knownNodesDir := filepath.Dir(c.KnownNodesPath)
+	if _, err := os.Stat(knownNodesDir); err != nil {
+		return fmt.Errorf("transport: Config.KnownNodesPath parent dir %q: %w", knownNodesDir, err)
+	}
+
+	// KnownNodesPath must not point at an existing directory. The
+	// check is "does a non-file exist here?" — if the path is an
+	// existing file, the next step (load-or-read) will handle it;
+	// if it is a directory, reading would fail with a confusing
+	// error later. Catch it here with a specific message.
+	if info, err := os.Stat(c.KnownNodesPath); err == nil {
+		if info.IsDir() {
+			return fmt.Errorf("transport: Config.KnownNodesPath %q is a directory, not a file", c.KnownNodesPath)
+		}
+	}
+	// err != nil at this point means "does not exist" — fine, that
+	// is the first-start case. Any other stat error (perm denied
+	// etc.) is also fine: the runtime will surface it as a
+	// concrete error rather than us pre-validating and giving a
+	// less-actionable message.
+
 	// Peers: each entry's Host must be non-empty. Fingerprint
 	// is not validated (empty = TOFU, see function comment).
 	for i, p := range c.Peers {

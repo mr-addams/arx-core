@@ -56,6 +56,13 @@
 //     IdentityPath-points-at-a-directory check (carried over
 //     from Q1's validate, preserved by K1).
 //
+//   - TestValidateRejectsMissingKnownNodesDir — the
+//     KnownNodesPath-parent-dir-exists check (Flow 004, task H11).
+//
+//   - TestValidateRejectsKnownNodesPathIsDir — the
+//     KnownNodesPath-points-at-a-directory check (Flow 004, task
+//     H11).
+//
 // All tests are hermetic (no network, no real env mutation
 // outside t.Setenv). Tests use t.Setenv (Go 1.17+) which
 // restores the prior value at test cleanup, so concurrent
@@ -334,6 +341,52 @@ func TestConfigValidateEnabledRejectsIdentityDir(t *testing.T) {
 		t.Fatal("Validate on IdentityPath=directory returned nil; expected error")
 	}
 	if !strings.Contains(err.Error(), "directory") {
+		t.Errorf("error %q does not explain the directory problem", err.Error())
+	}
+}
+
+// TestValidateRejectsMissingKnownNodesDir: a KnownNodesPath whose
+// parent directory does not exist is a validation error. This is
+// the mirror of the IdentityPath parent-dir check (Flow 004, task
+// H11): without it a missing known-nodes dir would surface only on
+// the first Pin at runtime, failing every handshake with an opaque
+// error.
+func TestValidateRejectsMissingKnownNodesDir(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(dir, "node.key"),
+		KnownNodesPath: filepath.Join(dir, "nonexistent-subdir", "known-nodes"), // parent dir does not exist
+		Listen:         "127.0.0.1:0",
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on KnownNodesPath with missing parent dir returned nil; expected error")
+	}
+	if !strings.Contains(err.Error(), "KnownNodesPath") {
+		t.Errorf("error %q does not mention KnownNodesPath", err.Error())
+	}
+}
+
+// TestValidateRejectsKnownNodesPathIsDir: a KnownNodesPath that
+// points directly at an existing directory is rejected. This is
+// the mirror of TestConfigValidateEnabledRejectsIdentityDir (Flow
+// 004, task H11): a directory where a file is expected would fail
+// later with a confusing error.
+func TestValidateRejectsKnownNodesPathIsDir(t *testing.T) {
+	identityDir := t.TempDir()
+	knownNodesDir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(identityDir, "node.key"),
+		KnownNodesPath: knownNodesDir, // a directory
+		Listen:         "127.0.0.1:0",
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on KnownNodesPath=directory returned nil; expected error")
+	}
+	if !strings.Contains(err.Error(), "is a directory") {
 		t.Errorf("error %q does not explain the directory problem", err.Error())
 	}
 }
