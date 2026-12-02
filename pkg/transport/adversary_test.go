@@ -906,3 +906,93 @@ func TestRelayAttackViaThirdNodeRejected(t *testing.T) {
 	}
 	captureB.waitForReason(t, SecurityEventChallengeFailure, 2*time.Second)
 }
+
+// TestChallengeResponseIsNotRawNonceSignature is P6's NEG test for Decision
+// S1 of Flow 004: closing the signature-oracle gap. Before P3, a honest
+// node signed whatever 32 bytes a peer sent as its "nonce" — Sign(nonce),
+// with no binding — turning the node into a signing oracle: an adversary
+// could send ANY chosen 32 bytes m (e.g. a hash of a message it wants to
+// pass off as signed by the honest node OUTSIDE this protocol's context)
+// and get back a valid Ed25519 signature over m itself.
+//
+// After P3, the honest node signs the TRANSCRIPT T = challengeTranscript(...),
+// not the raw bytes m directly — m is only ONE field of T, wrapped in a
+// domain prefix, a role byte, and length-prefixed fingerprints. This test
+// proves ed25519.Verify(serverPub, m, sig) fails for the signature the
+// server returns — the server never signs m on its own.
+//
+// This test does NOT assert anything about whether the overall handshake
+// succeeds or fails, or about Pin/KnownNodes — that is P4/P5's concern. It
+// only proves the returned signature is useless as a signature over m by
+// itself.
+func TestChallengeResponseIsNotRawNonceSignature(t *testing.T) {
+	serverDir := t.TempDir()
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.Listen = "127.0.0.1:0"
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New(server): %v", err)
+	}
+
+	listenCtx, cancelListen := context.WithCancel(context.Background())
+	listenErrCh := make(chan error, 1)
+	go func() {
+		listenErrCh <- serverTr.Listen(listenCtx)
+	}()
+	t.Cleanup(func() {
+		cancelListen()
+		if err := <-listenErrCh; err != nil {
+			t.Errorf("server Listen returned error on cancel: %v", err)
+		}
+	})
+
+	var addr string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		serverTr.listenerMu.Lock()
+		ln := serverTr.listener
+		serverTr.listenerMu.Unlock()
+		if ln != nil {
+			if udp, ok := ln.Addr().(*net.UDPAddr); ok {
+				addr = udp.String()
+				break
+			}
+			t.Fatalf("listener.Addr() is %T, want *net.UDPAddr", ln.Addr())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatal("server listener did not bind within 2s")
+	}
+
+	conn, _ := dialRawAdversary(t, addr)
+
+	// M chooses m — any 32 bytes, e.g. a message M wants the server to
+	// appear to have "signed" outside this protocol's context.
+	m := []byte("M-chosen-32-byte-message-abcdef!")
+	if len(m) != challengeNonceSize {
+		t.Fatalf("test fixture m is %d bytes, want %d", len(m), challengeNonceSize)
+	}
+
+	// M opens a stream playing the "challenger" role — exactly what a real
+	// runChallengeOutbound caller would do — writes m as if it were a
+	// genuine nonce, and reads back signature+tag.
+	stream, err := conn.OpenStreamSync(context.Background())
+	if err != nil {
+		t.Fatalf("adversary open stream: %v", err)
+	}
+	if _, err := writeAll(stream, m); err != nil {
+		t.Fatalf("adversary write chosen message m: %v", err)
+	}
+
+	resp := make([]byte, challengeSignatureSize+challengeHMACSize)
+	if _, err := io.ReadFull(stream, resp); err != nil {
+		t.Fatalf("server must still respond — it has no way to know m is not a real nonce: %v", err)
+	}
+	sig := resp[:challengeSignatureSize]
+
+	serverPub := serverTr.Identity().PublicKey()
+	if ed25519.Verify(serverPub, m, sig) {
+		t.Fatal("the server's response must NOT be a valid signature over the raw chosen bytes m — it signs the v2 transcript, not m directly")
+	}
+}
