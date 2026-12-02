@@ -28,6 +28,13 @@ func runningTestTransport(t *testing.T) *transport.Transport {
 		IdentityPath:   filepath.Join(t.TempDir(), "node.key"),
 		KnownNodesPath: filepath.Join(t.TempDir(), "known-nodes"),
 		Listen:         "127.0.0.1:0",
+		// Decision S2 of Flow 004 makes PairingSecret mandatory at
+		// Enabled=true regardless of Peers (the listener accepts
+		// first-contact dials even with no outbound peer), and requires a
+		// hex value decoding to >= 32 bytes. This fixture has no peers, so
+		// before S2 it needed no secret; now it needs one to get past
+		// Validate. Value is arbitrary — no handshake is exercised here.
+		PairingSecret: "c7689d02491de72d7fe33890d751d6aa8f563826292c26eb698818f860e90d0f",
 	})
 	if err != nil {
 		t.Fatalf("transport.New: %v", err)

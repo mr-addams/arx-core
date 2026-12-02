@@ -42,7 +42,7 @@ func TestSendWithRetryDeliversAfterPeerComesUp(t *testing.T) {
 	bAddr := freeUDPPort(t)
 	dirA := t.TempDir()
 	dirB := t.TempDir()
-	const pairingSecret = "retry-test-pairing-secret"
+	const pairingSecret = "98f66fdc837ab228bba89291a1c255d32969b97d5df46b8ffd5e7042b0fc091d"
 
 	cfgA := transport.Config{
 		Enabled:        true,
@@ -151,7 +151,7 @@ func TestSendWithRetryDropsAfterExhaustingWindow(t *testing.T) {
 		KnownNodesPath: filepath.Join(dirA, "known-nodes"),
 		Listen:         "127.0.0.1:0",
 		Peers:          []transport.PeerConfig{{Host: bAddr}},
-		PairingSecret:  "retry-test-pairing-secret",
+		PairingSecret:  "98f66fdc837ab228bba89291a1c255d32969b97d5df46b8ffd5e7042b0fc091d",
 	}
 	trA, err := transport.New(cfgA)
 	if err != nil {
@@ -199,7 +199,7 @@ func TestSendWithRetryDeliversAllQueuedPayloads(t *testing.T) {
 	bAddr := freeUDPPort(t)
 	dirA := t.TempDir()
 	dirB := t.TempDir()
-	const pairingSecret = "retry-fifo-test-pairing-secret"
+	const pairingSecret = "acd54509c7682a34bffe939973f13455fcee26f719f30cd9ea30ebe14000ac5b"
 
 	cfgA := transport.Config{
 		Enabled:        true,
