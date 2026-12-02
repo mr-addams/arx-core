@@ -1854,8 +1854,8 @@ func (d *transportDialer) Dial(ctx context.Context, peer PeerConfig) (*quic.Conn
 // Q4's integration tests use this to inject a capture logger and
 // assert the contract (D24 §2: log must contain both fingerprints;
 // D23 §4: log must be emitted on signed-challenge failure).
-// Concurrency: WithLogger is not safe to call concurrently with
-// Listen / Dial — the test layer sets the logger once at Transport
+// Concurrency: call before Run; not safe concurrently with a running
+// Transport — the test layer sets the logger once at Transport
 // construction time, before any handshake goroutine starts. This
 // matches the per-test setup pattern in quic_test.go.
 //
@@ -1874,9 +1874,9 @@ func (t *Transport) WithLogger(log Logger) *Transport {
 // never invokes this sees no behavioural change — every invocation site
 // nil-checks the field before calling.
 //
-// Not safe to call concurrently with Listen / Dial, matching WithLogger's
-// contract: set once at construction time, before any handshake goroutine
-// starts.
+// Concurrency: call before Run; not safe concurrently with a running
+// Transport, matching WithLogger's contract: set once at construction
+// time, before any handshake goroutine starts.
 func (t *Transport) WithSecurityCallbacks(cb *SecurityCallbacks) *Transport {
 	t.securityCallbacks = cb
 	return t
@@ -2178,7 +2178,7 @@ func (t *Transport) buildTLSConfig(host string) *tls.Config {
 	}
 }
 
-// verifyPeerCertificateImpl is the actual TOFU verification,
+// verifyPeerCertificateImpl is structural TLS certificate validation,
 // factored out of the closure so it can be unit-tested directly
 // without standing up a *tls.Config.
 //
@@ -2191,47 +2191,14 @@ func (t *Transport) buildTLSConfig(host string) *tls.Config {
 //     handshakes this is the remote UDP address's host part
 //     (Q3 will set it from the accepted connection), for
 //     client-side it is the dial target.
-//   - known: the *KnownNodes store; checked and (on first
-//     contact) pinned.
-//   - self: this node's *Identity. Not strictly needed for the
-//     TOFU check itself (fingerprint comes from rawCerts), but
-//     kept in the signature for symmetry with buildTLSConfig
-//     and to make the "self vs peer" split explicit at call
-//     sites.
-//   - log: the structured logger used to surface the D24 §2
-//     operator alert on fingerprint mismatch. May be nil — the
-//     helper guards against nil and is a no-op in that case so
-//     callers that never inject a logger have zero log output.
-//     The Q4 hard-reject integration test injects a capture
-//     logger and asserts the formatted string contains BOTH the
-//     expected and the presented fingerprint.
 //
-// Behaviour (D24 three-case contract):
-//
-//   - rawCerts is empty OR the first cert is malformed OR the
-//     embedded public key is not Ed25519 → return an error.
-//     The TLS handshake will fail. Defensive: a TLS library
-//     that hands us a nil/garbage cert is a bug worth failing
-//     loudly, not silently accepting.
-//   - rawCerts is non-empty and the fingerprint is new
-//     (Check returns (false, false)) → Pin the fingerprint,
-//     return nil. The peer is now trusted for the lifetime
-//     of the known-nodes file.
-//   - rawCerts is non-empty and the fingerprint matches
-//     (Check returns (true, false)) → return nil. Idempotent
-//     success path on every reconnect from a known peer.
-//   - rawCerts is non-empty and the fingerprint DIFFERS
-//     (Check returns (false, true)) → return a hard-reject
-//     error. The error message includes host, the pinned
-//     (expected) fingerprint, and the presented (actual)
-//     fingerprint, per D24 §2 ("operator alert" with both).
-//     known-nodes is NOT updated — the pinned value is the
-//     ground truth, and the attacker's key MUST NOT silently
-//     overwrite it.
-//
-// Concurrency: this function does not mutate Transport state
-// directly; it delegates Pin/Check to the *KnownNodes store
-// which is itself thread-safe.
+// Behaviour: returns an error when rawCerts is empty, the first cert is
+// malformed, or the embedded public key is not Ed25519 (D22: a node's
+// identity IS its Ed25519 public key) — in every other case, nil.
+// x509.ParseCertificate parses the cert and confirms it is well-formed; it
+// does NOT verify a signature (there is no chain to verify against — the
+// cert is self-signed and carries no parent). No TOFU/trust decision of any
+// kind is made here — see the Flow 006 Decision 1 paragraph below.
 //
 // Flow 006 Decision 1: this function no longer makes any TOFU trust
 // decision — it is structural cert validation ONLY (chain-free parse +
@@ -2250,13 +2217,10 @@ func verifyPeerCertificateImpl(rawCerts [][]byte, host string) error {
 		return fmt.Errorf("transport: TLS verify: peer presented no certificates (host=%q)", host)
 	}
 
-	// Parse the leaf cert. x509.ParseCertificate is the
-	// canonical entry point; it does signature verification
-	// against the cert's own public key, which for a
-	// self-signed cert is the identity check at the x509
-	// layer (confirms the cert was not tampered with in
-	// transit — a separate concern from admission control,
-	// which is the post-TLS challenge's job now).
+	// Parse the leaf cert. x509.ParseCertificate only parses and
+	// structurally validates the DER — it does NOT verify any signature
+	// (there is no chain here to verify against; the real admission
+	// decision is the post-TLS mutual challenge's job, not this callback).
 	leaf, err := x509.ParseCertificate(rawCerts[0])
 	if err != nil {
 		return fmt.Errorf("transport: TLS verify: parse peer cert (host=%q): %w", host, err)
@@ -3485,11 +3449,11 @@ func (t *Transport) configuredPeerByFingerprint(fp string) (PeerConfig, bool) {
 type errFingerprintCrossCheck struct {
 	host      string
 	expected  string // operator-supplied (config)
-	presented string // pinned in known-nodes by TLS callback
+	presented string // actually presented by the peer during this handshake
 }
 
 func (e errFingerprintCrossCheck) Error() string {
-	return fmt.Sprintf("fingerprint cross-check mismatch for %q: config=%s, pinned=%s",
+	return fmt.Sprintf("fingerprint cross-check mismatch for %q: config=%s, presented=%s",
 		e.host, e.expected, e.presented)
 }
 
