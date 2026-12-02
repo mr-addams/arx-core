@@ -39,6 +39,14 @@ import (
 	"time"
 )
 
+// maxRateLimitEntries bounds the size of both rate-limiter maps
+// (attempts, handshakes). addr passed to verifySourceAddress is NOT
+// validated by quic-go at the point it is called (see quic-go's
+// VerifySourceAddress doc) — an attacker can spoof arbitrary source
+// addresses to grow these maps unboundedly, turning a defense into an
+// OOM vector. A var (not const) so a test can shrink it.
+var maxRateLimitEntries = 65536
+
 // RateLimitConfig configures both rate-limiting tiers. The zero value
 // disables both tiers entirely (MaxAttemptsPerWindow == 0 is treated as
 // "off," matching Config's D21 zero-value-safe convention) — an operator
@@ -134,6 +142,15 @@ func (r *rateLimiter) verifySourceAddress(addr net.Addr) bool {
 	defer r.mu.Unlock()
 
 	c, ok := r.attempts[ip]
+	if !ok && len(r.attempts) >= maxRateLimitEntries {
+		// Brand-new IP and the map is already at its bound: don't create
+		// a new entry. Forcing Retry here is cheap for us and costs the
+		// flooder real time — the same semantics as "too many attempts"
+		// (see maxRateLimitEntries for why the bound exists). An existing
+		// IP is never blocked by the bound, so a legit source that shares
+		// an address with a flood keeps working.
+		return true
+	}
 	if !ok || now.Sub(c.windowStart) > r.cfg.Window {
 		c = &fixedWindowCounter{windowStart: now}
 		r.attempts[ip] = c
@@ -159,6 +176,13 @@ func (r *rateLimiter) checkCooldown(addr net.Addr) bool {
 	defer r.mu.Unlock()
 
 	c, ok := r.handshakes[ip]
+	if !ok && len(r.handshakes) >= maxRateLimitEntries {
+		// Brand-new IP and the map is already at its bound: don't create
+		// a new entry. Per the deliberate asymmetry with Tier 1, Tier 2
+		// returns false here (the source is NOT rejected) — unlike Tier 1,
+		// which forces Retry on overflow. See maxRateLimitEntries.
+		return false
+	}
 	if !ok {
 		c = &cooldownCounter{windowStart: now}
 		r.handshakes[ip] = c

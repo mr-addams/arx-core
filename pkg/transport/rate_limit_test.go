@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -137,4 +138,79 @@ func TestCheckCooldownIsolatesByIP(t *testing.T) {
 
 	assert.False(t, rl.checkCooldown(addrB),
 		"B's first handshake must not be affected by A's cooldown")
+}
+
+// TestRateLimiterSpoofedFloodBoundedMemory proves the map-size bound
+// (maxRateLimitEntries) actually holds: a flood of distinct, spoofed
+// source addresses must not grow the Tier 1 map without limit. Each
+// VerifySourceAddress call is on an unvalidated address (quic-go does not
+// check the UDP source address before calling it), so this is the exact
+// OOM vector from the file header — an attacker with plenty of IPv6
+// address space can enumerate arbitrary source IPs.
+func TestRateLimiterSpoofedFloodBoundedMemory(t *testing.T) {
+	const bound = 100
+	orig := maxRateLimitEntries
+	maxRateLimitEntries = bound
+	t.Cleanup(func() { maxRateLimitEntries = orig })
+
+	rl := newRateLimiter(RateLimitConfig{
+		MaxAttemptsPerWindow: 1,
+		Window:               time.Minute,
+	})
+
+	// 1000 distinct spoofed source addresses — far more than the bound.
+	for i := 0; i < 1000; i++ {
+		addrStr := fmt.Sprintf("10.0.%d.%d:1234", i/256, i%256)
+		addr, err := net.ResolveUDPAddr("udp", addrStr)
+		require.NoError(t, err)
+		rl.verifySourceAddress(addr)
+	}
+
+	assert.LessOrEqual(t, len(rl.attempts), bound,
+		"Tier 1 map must stay bounded by maxRateLimitEntries even under a flood of distinct spoofed IPs")
+
+	// A brand-new IP after the map is full must force Retry (true) without
+	// being added to the map.
+	freshAddr, err := net.ResolveUDPAddr("udp", "10.0.99.99:1234")
+	require.NoError(t, err)
+	assert.True(t, rl.verifySourceAddress(freshAddr),
+		"a new IP after overflow must force Retry")
+	assert.LessOrEqual(t, len(rl.attempts), bound,
+		"the overflow-forced Retry must not add the new IP to the map")
+}
+
+// TestCheckCooldownOverflowDoesNotBlock proves the Tier 2 asymmetry: when
+// the handshakes map is full, a brand-new source is NOT rejected (returns
+// false) — it simply isn't tracked, so it slips through without a cooldown
+// entry rather than being force-closed. This is the deliberate asymmetry
+// with Tier 1 (which forces Retry on overflow), documented in checkCooldown.
+func TestCheckCooldownOverflowDoesNotBlock(t *testing.T) {
+	const bound = 100
+	orig := maxRateLimitEntries
+	maxRateLimitEntries = bound
+	t.Cleanup(func() { maxRateLimitEntries = orig })
+
+	rl := newRateLimiter(RateLimitConfig{
+		MaxAttemptsPerWindow: 1,
+		Window:               time.Minute,
+		CooldownDuration:     time.Minute,
+	})
+
+	// Fill the handshakes map with distinct spoofed IPs up to the bound.
+	for i := 0; i < 1000; i++ {
+		addrStr := fmt.Sprintf("10.0.%d.%d:1234", i/256, i%256)
+		addr, err := net.ResolveUDPAddr("udp", addrStr)
+		require.NoError(t, err)
+		rl.checkCooldown(addr)
+	}
+
+	assert.LessOrEqual(t, len(rl.handshakes), bound,
+		"Tier 2 map must stay bounded by maxRateLimitEntries even under a flood of distinct spoofed IPs")
+
+	freshAddr, err := net.ResolveUDPAddr("udp", "10.0.99.99:1234")
+	require.NoError(t, err)
+	assert.False(t, rl.checkCooldown(freshAddr),
+		"a new IP after overflow must NOT be rejected (Tier 2 asymmetry)")
+	assert.LessOrEqual(t, len(rl.handshakes), bound,
+		"the overflow path must not add the new IP to the map")
 }
