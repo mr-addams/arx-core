@@ -275,6 +275,47 @@ func TestNewValidConfig(t *testing.T) {
 	}
 }
 
+// TestNewDoesNotAliasCallerPeers is the HP-C2 test.
+//
+// Setup: a valid config with a non-empty Peers slice.
+// Action: New(cfg), then mutate the caller's slice in place
+// (cfg.Peers[0]) — the same backing array the caller still holds.
+// Expect: tr.Peers()[0] is still the original value, not the
+// mutated one.
+//
+// This proves New clones the input slice (slices.Clone in the
+// Transport literal) rather than aliasing the caller's slice.
+// Without the clone, a caller that mutates cfg.Peers after
+// construction would corrupt the transport's internal roster —
+// the same aliasing bug HP-C1 guards against on the way out
+// (Peers returns a snapshot), now guarded on the way in.
+func TestNewDoesNotAliasCallerPeers(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{{Host: "a"}, {Host: "b"}}
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(validConfig with peers) returned error: %v", err)
+	}
+
+	// Mutate the caller's slice in place. If New had aliased
+	// cfg.Peers into t.peers, this would be visible through
+	// tr.Peers(); the clone must protect against that.
+	cfg.Peers[0] = PeerConfig{Host: "mutated"}
+
+	got := tr.Peers()
+	if len(got) != 2 {
+		t.Fatalf("tr.Peers() len = %d, want 2", len(got))
+	}
+	if got[0].Host != "a" {
+		t.Errorf("tr.Peers()[0].Host = %q, want %q (New must clone, not alias, cfg.Peers)", got[0].Host, "a")
+	}
+	if got[1].Host != "b" {
+		t.Errorf("tr.Peers()[1].Host = %q, want %q", got[1].Host, "b")
+	}
+}
+
 // TestNewGeneratesIdentityOnFirstStart is the D23 "generate on
 // first start" test.
 //

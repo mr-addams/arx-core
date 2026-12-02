@@ -676,12 +676,14 @@ func New(cfg Config) (*Transport, error) {
 	}
 
 	return &Transport{
-		enabled:       resolved.Enabled,
-		listenFunc:    defaultListenFunc,
-		identity:      identity,
-		known:         known,
-		listen:        resolved.Listen,
-		peers:         resolved.Peers,
+		enabled:    resolved.Enabled,
+		listenFunc: defaultListenFunc,
+		identity:   identity,
+		known:      known,
+		listen:     resolved.Listen,
+		peers:      slices.Clone(resolved.Peers), // HP-C2: clone so a caller
+		// mutating cfg.Peers after New cannot alias t.peers (mirror of
+		// Peers() snapshot on the way out).
 		pairingSecret: resolved.PairingSecret,
 		rateLimiter:   newRateLimiter(resolved.RateLimit),
 		// listener left nil — Q3's Listen fills it in.
