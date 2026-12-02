@@ -16,8 +16,11 @@ package transport
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -532,4 +535,181 @@ func TestPendingHandshakeSlotReleasedAfterSuccess(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		require.NoErrorf(t, p.dial(t), "sequential handshake %d failed — the single slot was not released after runMutualChallenge", i)
 	}
+}
+
+// TestReflectionAttackRejected is P4's NEG test for Decision S1 of Flow 004:
+// the cross-session reflection attack the v2 transcript (Task P3) is meant to
+// close.
+//
+// Attack shape (see the Flow 004 TASKS.md P4 entry for the full writeup): the
+// adversary M opens TWO independent connections to the honest server A —
+// conn1 and conn2 — using two different (but both real) Ed25519 identities,
+// so the test only needs to prove A never pins conn1's adversary fingerprint.
+//
+//  1. On conn1, A's runChallengeOutbound half opens a stream and sends its
+//     challenge nonce (nonce_A1) to M, expecting back M's
+//     signature+pairing-tag over transcript1 = challengeTranscript(roleClient,
+//     advFP1, serverFP, nonce_A1, exporter_conn1).
+//  2. M relays nonce_A1 to A over conn2, pretending to challenge A there. A's
+//     runChallengeInbound half on conn2 honestly signs and tags
+//     transcript2 = challengeTranscript(roleServer, serverFP, advFP2,
+//     nonce_A1, exporter_conn2) — same nonce, but a DIFFERENT transcript: the
+//     role byte is flipped (A is the prover on conn2, M was the prover on
+//     conn1) and the TLS exporter is conn2's, not conn1's.
+//  3. M then answers A's conn1 challenge with ITS OWN real signature over
+//     transcript1 (trivial — M signs with its own key, which always passes
+//     VerifyChallenge) spliced with the pairing tag stolen from conn2.
+//
+// Before P3 (raw-nonce tag/signature, no role/fp/exporter binding) this
+// passed: the stolen tag was HMAC(secret, nonce_A1) regardless of which
+// connection asked for it. After P3, the stolen tag is
+// pairingTagV2(secret, transcript2) — bound to a transcript that differs
+// from transcript1 in both the role byte and the exporter — so it fails the
+// pairingTagV2(secret, transcript1) check runChallengeOutbound performs on
+// conn1, and A must reject the connection without pinning M.
+func TestReflectionAttackRejected(t *testing.T) {
+	// Shrink the deadline so a failed attack doesn't make the test hang on
+	// the honest side's feed-stream read (see below); same pattern as
+	// TestHandshakePartialNonceStallRejected.
+	orig := handshakeTimeout
+	handshakeTimeout = 2 * time.Second
+	t.Cleanup(func() { handshakeTimeout = orig })
+
+	serverDir := t.TempDir()
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.Listen = "127.0.0.1:0"
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New(server): %v", err)
+	}
+	capture, cb := newCapturingSecurityCallbacks()
+	serverTr.WithSecurityCallbacks(cb)
+
+	listenCtx, cancelListen := context.WithCancel(context.Background())
+	listenErrCh := make(chan error, 1)
+	go func() {
+		listenErrCh <- serverTr.Listen(listenCtx)
+	}()
+	t.Cleanup(func() {
+		cancelListen()
+		if err := <-listenErrCh; err != nil {
+			t.Errorf("server Listen returned error on cancel: %v", err)
+		}
+	})
+
+	var addr string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		serverTr.listenerMu.Lock()
+		ln := serverTr.listener
+		serverTr.listenerMu.Unlock()
+		if ln != nil {
+			if udp, ok := ln.Addr().(*net.UDPAddr); ok {
+				addr = udp.String()
+				break
+			}
+			t.Fatalf("listener.Addr() is %T, want *net.UDPAddr", ln.Addr())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatal("server listener did not bind within 2s")
+	}
+
+	// conn1: the connection A's outbound half challenges and whose fingerprint
+	// must never get pinned. conn2: the connection M abuses to get A to sign
+	// something over the relayed nonce. Two distinct adversary identities —
+	// the attack does not depend on M reusing one key across connections.
+	conn1, atk1 := dialRawAdversary(t, addr)
+	conn2, _ := dialRawAdversary(t, addr)
+	advFP1 := atk1.Identity().Fingerprint()
+
+	// Step 1: receive A's outbound challenge nonce on conn1. A's
+	// runChallengeOutbound opens a stream and writes the 32-byte nonce first.
+	srvStream1, err := conn1.AcceptStream(context.Background())
+	if err != nil {
+		t.Fatalf("adversary accept server's challenge stream on conn1: %v", err)
+	}
+	nonceA1 := make([]byte, challengeNonceSize)
+	if _, err := io.ReadFull(srvStream1, nonceA1); err != nil {
+		t.Fatalf("adversary read nonce_A1 on conn1: %v", err)
+	}
+
+	// Step 2: relay nonce_A1 to A via conn2, pretending to challenge A there.
+	// A's runChallengeInbound half on conn2 accepts the stream, reads the
+	// nonce, and replies with sig_A2||tag_A2 computed over transcript2 — A's
+	// OWN transcript for conn2, not transcript1.
+	relayStream, err := conn2.OpenStreamSync(context.Background())
+	if err != nil {
+		t.Fatalf("adversary open relay stream on conn2: %v", err)
+	}
+	if _, err := writeAll(relayStream, nonceA1); err != nil {
+		t.Fatalf("adversary relay nonce_A1 on conn2: %v", err)
+	}
+	stolenResp := make([]byte, challengeSignatureSize+challengeHMACSize)
+	if _, err := io.ReadFull(relayStream, stolenResp); err != nil {
+		t.Fatalf("adversary read stolen sig+tag from conn2: %v", err)
+	}
+	stolenTag := stolenResp[challengeSignatureSize:]
+
+	// Step 3: answer A's conn1 challenge with M's OWN real signature over
+	// transcript1 (always passes VerifyChallenge — M signs with its own key)
+	// spliced with the tag stolen from conn2. Build transcript1 from conn1's
+	// own TLS state: the exporter and A's fingerprint are both obtainable
+	// from conn1 directly, no secret knowledge required.
+	state1 := conn1.ConnectionState()
+	exporter1, err := state1.TLS.ExportKeyingMaterial("arx-core challenge v2", nil, 32)
+	if err != nil {
+		t.Fatalf("adversary export conn1 keying material: %v", err)
+	}
+	if len(state1.TLS.PeerCertificates) == 0 {
+		t.Fatal("conn1: server presented no certificate")
+	}
+	serverPubOnConn1, ok := state1.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+	if !ok {
+		t.Fatalf("conn1: server cert public key is not Ed25519 (got %T)", state1.TLS.PeerCertificates[0].PublicKey)
+	}
+	serverFP := fingerprintOf(serverPubOnConn1)
+
+	transcript1 := challengeTranscript(roleClient, advFP1, serverFP, nonceA1, exporter1)
+	sigM1, err := atk1.Identity().SignChallenge(transcript1)
+	if err != nil {
+		t.Fatalf("adversary sign transcript1: %v", err)
+	}
+
+	forged := make([]byte, 0, challengeSignatureSize+challengeHMACSize)
+	forged = append(forged, sigM1...)
+	forged = append(forged, stolenTag...)
+	if _, err := writeAll(srvStream1, forged); err != nil {
+		t.Fatalf("adversary write forged response on conn1: %v", err)
+	}
+
+	// Step 4: feed A's inbound half on conn1 so runMutualChallenge there does
+	// not stall waiting for A's OTHER goroutine (A also expects M to open a
+	// challenge stream of its own on conn1). The content of this feed is
+	// irrelevant to the attack — it only needs to complete.
+	feedStream, err := conn1.OpenStreamSync(context.Background())
+	if err != nil {
+		t.Fatalf("adversary open feed stream on conn1: %v", err)
+	}
+	feedNonce := make([]byte, challengeNonceSize)
+	if _, err := io.ReadFull(rand.Reader, feedNonce); err != nil {
+		t.Fatalf("adversary generate feed nonce: %v", err)
+	}
+	if _, err := writeAll(feedStream, feedNonce); err != nil {
+		t.Fatalf("adversary write feed nonce on conn1: %v", err)
+	}
+	feedResp := make([]byte, challengeSignatureSize+challengeHMACSize)
+	_, _ = io.ReadFull(feedStream, feedResp) // best-effort; A's reply content is not needed.
+
+	// The reflection attack must not result in A pinning the adversary's
+	// conn1 fingerprint, and A must have recorded a challenge failure.
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitDeadline) && !serverTr.KnownNodes().Check(advFP1) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if serverTr.KnownNodes().Check(advFP1) {
+		t.Fatal("reflection attack must not result in A pinning the adversary's fingerprint")
+	}
+	capture.waitForReason(t, SecurityEventChallengeFailure, 2*time.Second)
 }
