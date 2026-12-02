@@ -511,6 +511,15 @@ cfg.RateLimit = transport.RateLimitConfig{
   aggressive `Peer` redial backoff during a rolling restart) needs headroom
   above the normal churn rate, or legitimate peers will trip Tier 2's
   cooldown.
+- **Pinned fingerprints are exempt from Tier 2 cooldown** (Decision S8). A
+  peer already in the `known-nodes` store is not counted against the Tier 2
+  threshold, so a known peer's reconnect is never closed as "source in
+  cooldown". This is an intentional reduction of cost, not a security
+  weakening: Tier 2 exists to protect the challenge/dispatch path from a
+  source the operator has no trusted identity for, and the pin already
+  proves that identity. A connection presenting a fingerprint the store has
+  never seen is still limited as before — the exemption is conditional on the
+  pin, not on the source address.
 
 ---
 

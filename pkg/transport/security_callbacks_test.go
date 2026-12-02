@@ -281,8 +281,16 @@ func TestSecurityEventCarriesFingerprint(t *testing.T) {
 // drives: Tier 2 is wired into acceptLoop, which Run owns, while Listen's own
 // accept loop does not call checkCooldown — a Listen-based test would never
 // reach the emission point.
+//
+// The over-threshold connection must come from an UNPINNED fingerprint.
+// Decision S8 (EV4) exempts a fingerprint already present in the server's
+// known-nodes store from Tier 2, so a second dial from the same identity that
+// was pinned by the first handshake is no longer rejected — it is accepted,
+// no event fires, and the test would pass for the wrong reason. Two clients
+// are used instead: the first pins its own fingerprint, the second presents a
+// fingerprint the store has never seen and must still be limited.
 func TestRateLimitedConnectionFiresEvent(t *testing.T) {
-	serverDir, clientDir := t.TempDir(), t.TempDir()
+	serverDir, pinnedDir, unpinnedDir := t.TempDir(), t.TempDir(), t.TempDir()
 
 	serverCfg := validConfig(t, serverDir)
 	// MaxAttemptsPerWindow = 1: the first completed handshake is within the
@@ -300,8 +308,13 @@ func TestRateLimitedConnectionFiresEvent(t *testing.T) {
 	capture, cb := newCapturingSecurityCallbacks()
 	serverTr.WithSecurityCallbacks(cb)
 
-	clientTr, err := New(validConfig(t, clientDir))
+	pinnedTr, err := New(validConfig(t, pinnedDir))
 	require.NoError(t, err)
+	unpinnedTr, err := New(validConfig(t, unpinnedDir))
+	require.NoError(t, err)
+	if pinnedTr.Identity().Fingerprint() == unpinnedTr.Identity().Fingerprint() {
+		t.Fatal("the two clients share an identity fingerprint — the rejected connection must come from an unpinned one")
+	}
 
 	// t.Cleanup waits for Run to actually return — the same reason the other
 	// end-to-end tests here wait for the listener goroutine: TempDir's own
@@ -319,15 +332,19 @@ func TestRateLimitedConnectionFiresEvent(t *testing.T) {
 	// Handshake 1 is inside the threshold, so it must be accepted normally.
 	// The test needs this baseline: without an accepted first handshake the
 	// cooldown could never trip, and the test would only prove that a
-	// rejection happens, not that the event describes the right one.
-	first, err := clientTr.Dial(context.Background(), PeerConfig{Host: target})
+	// rejection happens, not that the event describes the right one. This
+	// handshake pins pinnedTr's fingerprint on the server — that pin must not
+	// be what keeps the second connection alive.
+	first, err := pinnedTr.Dial(context.Background(), PeerConfig{Host: target})
 	require.NoError(t, err, "first handshake must be accepted — cooldown can only trip after an allowed one")
 	t.Cleanup(func() { _ = first.CloseWithError(0, "test cleanup") })
 
-	// Handshake 2 is over the threshold: acceptLoop closes it immediately,
-	// before handleAcceptedConn spends a challenge on it. That close is the
-	// rejection the event must report — the client side sees it as an error.
-	_, err = clientTr.Dial(context.Background(), PeerConfig{Host: target})
+	// Handshake 2 is over the threshold and from an identity the store has
+	// never seen, so S8's exemption does not apply to it: acceptLoop closes it
+	// immediately, before handleAcceptedConn spends a challenge on it. That
+	// close is the rejection the event must report — the client side sees it
+	// as an error.
+	_, err = unpinnedTr.Dial(context.Background(), PeerConfig{Host: target})
 	require.Error(t, err, "second handshake must be hard-rejected by the Tier 2 cooldown")
 	assert.Contains(t, err.Error(), "source in cooldown",
 		"the client must be told the rejection is a rate-limit close, not an unrelated handshake failure")
@@ -340,7 +357,10 @@ func TestRateLimitedConnectionFiresEvent(t *testing.T) {
 	rec := capture.lastRecord()
 	assert.Contains(t, rec.sourceAddr, "127.0.0.1",
 		"the event must carry the source address the cooldown rejection was made against")
-	assert.Equal(t, clientTr.Identity().Fingerprint(), rec.fingerprint,
+	// The rejected connection presents an identity the store has never seen,
+	// so the event must carry THAT fingerprint — the same property
+	// TestSecurityEventCarriesFingerprint asserts on the challenge path.
+	assert.Equal(t, unpinnedTr.Identity().Fingerprint(), rec.fingerprint,
 		"a rate-limited connection still has a presented certificate, so the event must carry its fingerprint")
 }
 

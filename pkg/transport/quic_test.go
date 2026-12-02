@@ -3704,3 +3704,173 @@ func TestPeersConcurrentWithRosterLockNoRace(t *testing.T) {
 		t.Fatal("reader goroutine timed out — possible deadlock in Peers()")
 	}
 }
+
+// TestPinnedPeerExemptFromTier2 is EV4 (Decision S8): a peer whose
+// fingerprint is already pinned in the server's known-nodes store must not
+// be put in the Tier 2 cooldown on reconnect. Tier 2 protects the challenge
+// and dispatch path from sources that have no trusted identity, so counting
+// a reconnect from an already-trusted fingerprint is wasted cost — the pin
+// already proves the source.
+//
+// Setup: MaxAttemptsPerWindow = 1. The first completed handshake is within
+// the threshold, every later one from the same source is over it. Before EV4
+// the second dial would have been closed as "source in cooldown"; after EV4
+// the pinned fingerprint is checked first, so the cooldown counter is never
+// consulted for that peer.
+//
+// The pin must come from the server side (the accept loop), not the client
+// side, so the test polls for it before the repeat dials — without that the
+// test could pass by accident if the server had pinned nothing.
+//
+// Run (not Listen) is what the test drives: Tier 2 is wired into acceptLoop,
+// which Run owns, while Listen's own accept loop does not call checkCooldown.
+func TestPinnedPeerExemptFromTier2(t *testing.T) {
+	serverDir, clientDir := t.TempDir(), t.TempDir()
+
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.RateLimit = RateLimitConfig{
+		MaxAttemptsPerWindow: 1,
+		Window:               time.Second,
+		CooldownDuration:     5 * time.Second,
+	}
+
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+	clientTr, err := New(validConfig(t, clientDir))
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = serverTr.Run(runCtx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-runDone
+	})
+	target := waitForListenerBind(t, serverTr, 2*time.Second).String()
+
+	// Handshake 1 — within the threshold, so it is accepted normally and the
+	// mutual challenge pins the client on the server. This is the prerequisite
+	// the exemption depends on: no pin means no exemption.
+	conn, err := clientTr.Dial(context.Background(), PeerConfig{Host: target})
+	if err != nil {
+		t.Fatalf("first handshake must be accepted: %v", err)
+	}
+	_ = conn.CloseWithError(0, "test cleanup")
+
+	clientFP := clientTr.Identity().Fingerprint()
+
+	// The server-side pin happens on the handleAcceptedConn goroutine, so it
+	// is polled rather than assumed. If this loop times out the test has not
+	// established the condition it is claiming to test.
+	pinDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(pinDeadline) {
+		if findHostPinnedTo(t, serverTr.KnownNodes(), clientFP) != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if findHostPinnedTo(t, serverTr.KnownNodes(), clientFP) == "" {
+		t.Fatal("server did not pin the client fingerprint within 2s — exemption premise not established")
+	}
+
+	// Three repeat connections from the same source, all over the Tier 2
+	// threshold. Pre-EV4 the first of these was closed by checkCooldown.
+	// Their content is not asserted — the assertion is that the dial
+	// succeeded, which means the source was not put in cooldown.
+	for i := 0; i < 3; i++ {
+		conn, err := clientTr.Dial(context.Background(), PeerConfig{Host: target})
+		if err != nil {
+			t.Fatalf("repeat dial %d for a pinned peer: %v (want success; pinned peers must skip Tier 2)", i+1, err)
+		}
+		_ = conn.CloseWithError(0, "test cleanup")
+	}
+}
+
+// TestUnpinnedSourceStillLimitedByTier2 is the negative half of EV4: the
+// exemption is conditional on the fingerprint, not on the source. A
+// fingerprint that is not in the store still goes through the ordinary Tier 2
+// path, so an attacker cannot gain the exemption by connecting through an
+// already-pinned source.
+//
+// Both clients dial the same server. Peer A pins its own fingerprint; peer B
+// (different identity, same source IP) is unpinned, so its connection must
+// still hit the cooldown. If the check had been written as "any connection
+// from a source that has any pinned peer is exempt", this test would fail —
+// that is exactly the difference it is guarding.
+func TestUnpinnedSourceStillLimitedByTier2(t *testing.T) {
+	serverDir, pinnedDir, unpinnedDir := t.TempDir(), t.TempDir(), t.TempDir()
+
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.RateLimit = RateLimitConfig{
+		MaxAttemptsPerWindow: 1,
+		Window:               time.Second,
+		CooldownDuration:     5 * time.Second,
+	}
+
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+
+	pinnedTr, err := New(validConfig(t, pinnedDir))
+	if err != nil {
+		t.Fatalf("New pinned client: %v", err)
+	}
+	unpinnedTr, err := New(validConfig(t, unpinnedDir))
+	if err != nil {
+		t.Fatalf("New unpinned client: %v", err)
+	}
+	if pinnedTr.Identity().Fingerprint() == unpinnedTr.Identity().Fingerprint() {
+		t.Fatal("the two clients share an identity fingerprint — the negative test needs distinct peers")
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = serverTr.Run(runCtx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-runDone
+	})
+	target := waitForListenerBind(t, serverTr, 2*time.Second).String()
+
+	// Connection 1: establishes the pin the negative test is contrasted
+	// against. Without it the test would only prove that some source is
+	// rejected, not that a pinned source is not the reason.
+	conn, err := pinnedTr.Dial(context.Background(), PeerConfig{Host: target})
+	if err != nil {
+		t.Fatalf("first handshake must be accepted: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "test cleanup") })
+
+	pinnedFP := pinnedTr.Identity().Fingerprint()
+	pinDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(pinDeadline) {
+		if findHostPinnedTo(t, serverTr.KnownNodes(), pinnedFP) != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if findHostPinnedTo(t, serverTr.KnownNodes(), pinnedFP) == "" {
+		t.Fatal("server did not pin the first client — the negative test needs a pin to contrast against")
+	}
+
+	// Connection 2: same source IP, unpinned fingerprint, over the threshold.
+	// Tier 2 must still reject it, and the rejection is what the client sees.
+	_, err = unpinnedTr.Dial(context.Background(), PeerConfig{Host: target})
+	if err == nil {
+		t.Fatal("unpinned peer was accepted; EV4 must not exempt a fingerprint the store has never seen")
+	}
+	if !strings.Contains(err.Error(), "source in cooldown") {
+		t.Fatalf("unpinned peer error = %v, want the Tier 2 cooldown close", err)
+	}
+}

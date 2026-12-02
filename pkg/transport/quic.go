@@ -1544,19 +1544,26 @@ func (t *Transport) acceptLoop(ctx context.Context, listener *quic.Listener) err
 		// over that cap is in cooldown and gets closed immediately,
 		// before handleAcceptedConn spends a challenge round trip or a
 		// goroutine on it.
-		if t.rateLimiter.checkCooldown(conn.RemoteAddr()) {
-			// EV3 (Decision S8): fingerprint is read directly from the
-			// already-completed TLS handshake (Accept only returns
-			// established conns) — best-effort, since a future QUIC config
-			// change could in principle produce a conn with no peer
-			// certificate; emitSecurityEvent is called either way with
-			// whatever fingerprint (possibly empty) is available.
-			var fp string
-			if state := conn.ConnectionState(); len(state.TLS.PeerCertificates) > 0 {
-				if pub, ok := state.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey); ok {
-					fp = fingerprintOf(pub)
-				}
+		// EV4 (Decision S8): fingerprint is extracted before the Tier 2
+		// check (not just for the event, as EV3 left it) so a pinned peer's
+		// reconnect can skip the cooldown counter entirely — Tier 2 exists
+		// to blunt a source with no trusted identity, not to throttle a
+		// peer TOFU already trusts. Best-effort: a conn with no peer
+		// certificate (should not happen post-handshake, but defensive)
+		// gets an empty fp, which t.known.Check reports as unknown, so it
+		// still goes through the ordinary Tier 2 path.
+		var fp string
+		if state := conn.ConnectionState(); len(state.TLS.PeerCertificates) > 0 {
+			if pub, ok := state.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey); ok {
+				fp = fingerprintOf(pub)
 			}
+		}
+
+		// EV3 (Decision S8): the emission point still runs with whatever
+		// fingerprint is available — the only change is that fp now comes
+		// from the extraction above instead of a duplicate copy inside this
+		// branch.
+		if !t.known.Check(fp) && t.rateLimiter.checkCooldown(conn.RemoteAddr()) {
 			t.emitSecurityEvent(SecurityEvent{
 				SourceAddr:  conn.RemoteAddr().String(),
 				Fingerprint: fp,
