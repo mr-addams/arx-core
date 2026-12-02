@@ -7,12 +7,13 @@
 //       prove knowledge of a pairing secret without revealing it.
 //     - challengeTranscript — the v2 handshake transcript T the signature and
 //       the pairing tag are computed over (Decision S1 of Flow 004).
+//     - pairingTagV2 — the v2 pairing-secret admission tag, HMAC-SHA256 over
+//       the domain prefix plus the transcript (Decision S1 of Flow 004, Task P2).
 //
 //   WHAT IS NOT HERE:
 //     - No ratchet logic (pairing-secret rotation) — that lives in
 //       pairing_ratchet.go. This file holds only the admission-gate primitive.
-//     - pairingTagV2 and sessionExporter — that is Task P2. This task defines
-//       only the transcript, and it is not wired into the handshake yet (P3).
+//     - sessionExporter — that lives in quic_helpers.go (Task P2).
 //
 //   Change (Task RA4): pairingHMAC moved here from pairing_ratchet.go; the
 //   ratchet code in that file is not involved.
@@ -20,6 +21,9 @@
 //   Change (Task P1): added challengeTranscript and appendLen16Prefixed plus
 //   the v2 domain/role constants (Decision S1). pairingHMAC is left untouched
 //   here on purpose — P3 removes it once it is replaced by pairingTagV2.
+//
+//   Change (Task P2): added pairingTagV2 (Decision S1). Not wired into the
+//   handshake yet — that is P3.
 // ========================== ===================================================
 
 package transport
@@ -37,6 +41,24 @@ import (
 func pairingHMAC(secret string, nonce []byte) []byte {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(nonce)
+	return mac.Sum(nil)
+}
+
+// pairingTagV2 computes the v2 pairing-secret admission tag:
+// HMAC-SHA256(secret, pairingDomainV2 || 0x00 || transcript)
+// (Decision S1 of Flow 004). Domain-separating the HMAC from the
+// Ed25519 signature (which is computed directly over transcript,
+// no domain prefix of its own beyond challengeDomainV2 baked into
+// the transcript itself) closes the "signature oracle" concern:
+// a tag computed under pairingDomainV2 can never collide with a
+// value meaningful under a different HMAC key or a different
+// domain, even if two callers happened to sign/tag the exact same
+// transcript bytes for different reasons.
+func pairingTagV2(secret string, transcript []byte) []byte {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(pairingDomainV2))
+	mac.Write([]byte{0x00})
+	mac.Write(transcript)
 	return mac.Sum(nil)
 }
 

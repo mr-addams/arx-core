@@ -1478,3 +1478,90 @@ func TestDispatchStreamCleanEOFReturns(t *testing.T) {
 		t.Errorf("telemetry handler received %d frames; want 0 (empty stream)", got)
 	}
 }
+
+// TestSessionExporterEqualOnBothEnds is the P2 property test for the
+// relay-attack defense (Decision S1): the TLS 1.3 exporter is a
+// symmetric function of the session's key schedule, so both ends of
+// the SAME session must derive the same value for the same label.
+// The verifier needs this: it recomputes the prover's transcript
+// using its own exporter value, and that only works if both ends
+// agree. If this test fails, P3's transcript verification can never
+// succeed for an honest peer.
+func TestSessionExporterEqualOnBothEnds(t *testing.T) {
+	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	clientValue, err := sessionExporter(clientConn)
+	if err != nil {
+		t.Fatalf("sessionExporter on client: %v", err)
+	}
+	serverValue, err := sessionExporter(serverConn)
+	if err != nil {
+		t.Fatalf("sessionExporter on server: %v", err)
+	}
+
+	if !bytes.Equal(clientValue, serverValue) {
+		t.Fatalf("exporter is not symmetric across the two ends of the same session: client=%x server=%x", clientValue, serverValue)
+	}
+
+	// The transcript contract in challengeTranscript assumes a fixed-size
+	// exporter (no len16 prefix), so a short value would silently break the
+	// wire format — assert the length the contract expects.
+	if len(clientValue) != challengeNonceSize {
+		t.Fatalf("exporter is %d bytes; want %d (challengeTranscript treats exporter as fixed-size)", len(clientValue), challengeNonceSize)
+	}
+}
+
+// TestSessionExporterDiffersAcrossConnections is the P2 property test for the
+// cross-session half of the relay defense: two independent QUIC/TLS sessions
+// have different key schedules, so the exporter for the same label must differ
+// across them. This is exactly what makes a relayed challenge/response pair
+// useless — the transcript the prover signed carries the signing session's
+// exporter, and the attacker's session produces a different one. The P5
+// integration test checks this at the handshake level; this test checks the
+// primitive itself, so a divergence in ExportKeyingMaterial behaviour shows up
+// here rather than in P3.
+func TestSessionExporterDiffersAcrossConnections(t *testing.T) {
+	clientA, serverA, cleanupA := setupSendHalfLoopback(t)
+	defer cleanupA()
+
+	clientB, serverB, cleanupB := setupSendHalfLoopback(t)
+	defer cleanupB()
+
+	expA, err := sessionExporter(clientA)
+	if err != nil {
+		t.Fatalf("sessionExporter session A client: %v", err)
+	}
+	expB, err := sessionExporter(clientB)
+	if err != nil {
+		t.Fatalf("sessionExporter session B client: %v", err)
+	}
+
+	if bytes.Equal(expA, expB) {
+		t.Fatalf("exporter is not session-bound: session A produced %x and session B produced the same value", expA)
+	}
+
+	// Within-session agreement must still hold on both sides of both sessions:
+	// the relay defense depends on cross-session difference combined with
+	// within-session agreement, so checking only one half would hide a bug in
+	// the other.
+	expAOtherEnd, err := sessionExporter(serverA)
+	if err != nil {
+		t.Fatalf("sessionExporter session A server: %v", err)
+	}
+	if !bytes.Equal(expA, expAOtherEnd) {
+		t.Fatalf("session A is not symmetric: client=%x server=%x", expA, expAOtherEnd)
+	}
+
+	expBOtherEnd, err := sessionExporter(serverB)
+	if err != nil {
+		t.Fatalf("sessionExporter session B server: %v", err)
+	}
+	if !bytes.Equal(expB, expBOtherEnd) {
+		t.Fatalf("session B is not symmetric: client=%x server=%x", expB, expBOtherEnd)
+	}
+
+	if bytes.Equal(expAOtherEnd, expBOtherEnd) {
+		t.Fatalf("session-bound exporter collides across sessions on the server side: %x and %x", expAOtherEnd, expBOtherEnd)
+	}
+}

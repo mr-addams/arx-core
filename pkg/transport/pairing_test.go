@@ -14,6 +14,8 @@ package transport
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"testing"
 )
 
@@ -130,5 +132,48 @@ func TestChallengeTranscriptLengthPrefixPreventsAmbiguity(t *testing.T) {
 	}
 	if !bytes.Equal(prefixless("ab", "c"), prefixless("a", "bc")) {
 		t.Fatalf("test premise broken: unprefixed field sequences must still collide")
+	}
+}
+
+// TestPairingTagV2DiffersFromRawHMAC proves that the domain prefix is actually
+// part of the hashed input, not just a decorative string in the code. The tag
+// is computed over pairingDomainV2 || 0x00 || transcript, so a raw
+// HMAC-SHA256(secret, transcript) — computed here by hand, without calling
+// pairingTagV2 — must produce a different value. If they matched, the domain
+// separation the whole "signature oracle" defense (Decision S1) rests on would
+// not exist in the output.
+func TestPairingTagV2DiffersFromRawHMAC(t *testing.T) {
+	const secret = "bootstrap-pairing-secret"
+	transcript := challengeTranscript(roleClient, "fpA", "fpB",
+		bytes.Repeat([]byte{0x01}, challengeNonceSize),
+		bytes.Repeat([]byte{0x02}, challengeNonceSize))
+
+	tagged := pairingTagV2(secret, transcript)
+
+	// Raw HMAC over the transcript alone, no domain prefix — the value a
+	// caller who ignores domain separation would get.
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(transcript)
+	raw := mac.Sum(nil)
+
+	if bytes.Equal(tagged, raw) {
+		t.Fatalf("domain prefix is not hashed into the tag: pairingTagV2 %x equals raw HMAC %x", tagged, raw)
+	}
+}
+
+// TestPairingTagV2KeyedBySecret verifies that the tag is keyed: the same
+// transcript under two different pairing secrets must produce two different
+// tags. Without this, an attacker who knows one peer's secret could forge the
+// admission tag of another peer over the same transcript.
+func TestPairingTagV2KeyedBySecret(t *testing.T) {
+	transcript := challengeTranscript(roleServer, "fpA", "fpB",
+		bytes.Repeat([]byte{0x01}, challengeNonceSize),
+		bytes.Repeat([]byte{0x02}, challengeNonceSize))
+
+	first := pairingTagV2("secret-alpha", transcript)
+	second := pairingTagV2("secret-beta", transcript)
+
+	if bytes.Equal(first, second) {
+		t.Fatalf("pairingTagV2 ignores the secret: secrets %q and %q produced the same tag over the same transcript", "secret-alpha", "secret-beta")
 	}
 }
