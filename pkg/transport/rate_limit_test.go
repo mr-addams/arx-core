@@ -166,8 +166,8 @@ func TestRateLimiterSpoofedFloodBoundedMemory(t *testing.T) {
 		rl.verifySourceAddress(addr)
 	}
 
-	assert.LessOrEqual(t, len(rl.attempts), bound,
-		"Tier 1 map must stay bounded by maxRateLimitEntries even under a flood of distinct spoofed IPs")
+	assert.Equal(t, bound, len(rl.attempts),
+		"Tier 1 map must reach exactly the bound after flooding distinct spoofed IPs")
 
 	// A brand-new IP after the map is full must force Retry (true) without
 	// being added to the map.
@@ -204,8 +204,8 @@ func TestCheckCooldownOverflowDoesNotBlock(t *testing.T) {
 		rl.checkCooldown(addr)
 	}
 
-	assert.LessOrEqual(t, len(rl.handshakes), bound,
-		"Tier 2 map must stay bounded by maxRateLimitEntries even under a flood of distinct spoofed IPs")
+	assert.Equal(t, bound, len(rl.handshakes),
+		"Tier 2 map must reach exactly the bound after flooding distinct spoofed IPs")
 
 	freshAddr, err := net.ResolveUDPAddr("udp", "10.0.99.99:1234")
 	require.NoError(t, err)
@@ -213,4 +213,92 @@ func TestCheckCooldownOverflowDoesNotBlock(t *testing.T) {
 		"a new IP after overflow must NOT be rejected (Tier 2 asymmetry)")
 	assert.LessOrEqual(t, len(rl.handshakes), bound,
 		"the overflow path must not add the new IP to the map")
+}
+
+// TestRateLimiterExistingIPNotBlockedWhenMapFull locks down the other half
+// of the overflow contract: the bound must NOT change behaviour for an
+// EXISTING IP once the map is full. The guard fires only for a brand-new
+// key (!ok), so a source already tracked must keep its normal
+// counter/cooldown semantics and must not be force-Retried (Tier 1) or
+// force-rejected (Tier 2) merely because the map is at maxRateLimitEntries.
+// This catches a regression that force-rejects existing IPs once the map
+// fills (e.g. `if len >= max { return true }` in Tier 2, or dropping `!ok`
+// in Tier 1). The mirror direction — an existing cooldown source must NOT
+// fail-open on a full map — is covered by
+// TestCheckCooldownExistingIPStillRejectedWhenMapFull.
+func TestRateLimiterExistingIPNotBlockedWhenMapFull(t *testing.T) {
+	const bound = 2
+	orig := maxRateLimitEntries
+	maxRateLimitEntries = bound
+	t.Cleanup(func() { maxRateLimitEntries = orig })
+
+	// MaxAttemptsPerWindow is high enough that the existing IP's normal
+	// counter never trips the threshold during the loop below — so any
+	// non-false return is attributable to the bound, not to the threshold.
+	cfg := RateLimitConfig{
+		MaxAttemptsPerWindow: 5,
+		Window:               time.Minute,
+		CooldownDuration:     time.Minute,
+	}
+
+	// Fill both maps to the bound with two distinct IPs.
+	rl := newRateLimiter(cfg)
+	ipA := testUDPAddr(t, "198.51.100.1", 1)
+	ipB := testUDPAddr(t, "198.51.100.2", 1)
+	require.False(t, rl.verifySourceAddress(ipA))
+	require.False(t, rl.verifySourceAddress(ipB))
+	assert.Equal(t, bound, len(rl.attempts), "Tier 1 map should be exactly at the bound")
+	require.False(t, rl.checkCooldown(ipA))
+	require.False(t, rl.checkCooldown(ipB))
+	assert.Equal(t, bound, len(rl.handshakes), "Tier 2 map should be exactly at the bound")
+
+	// Existing IP_A keeps working normally while the maps are full: its
+	// counter increments and neither tier blocks it.
+	for i := 0; i < 3; i++ {
+		assert.False(t, rl.verifySourceAddress(ipA),
+			"existing Tier 1 IP must not be force-Retried just because the map is full")
+		assert.False(t, rl.checkCooldown(ipA),
+			"existing Tier 2 IP must not be rejected just because the map is full")
+	}
+	assert.Equal(t, bound, len(rl.attempts), "Tier 1 map must not grow for an existing IP")
+	assert.Equal(t, bound, len(rl.handshakes), "Tier 2 map must not grow for an existing IP")
+}
+
+// TestCheckCooldownExistingIPStillRejectedWhenMapFull is the mirror of
+// TestRateLimiterExistingIPNotBlockedWhenMapFull for Tier 2: on a full map,
+// an EXISTING source that is already in cooldown must STILL be rejected.
+// The bound must not fail-open for a tracked offender. This catches a
+// regression that drops the `!ok` guard in Tier 2 — under such a mutation
+// the guard returns false for the existing cooldown source, and this
+// assertion fails. (The benign-IP direction, that a tracked source is not
+// force-rejected, is covered by TestRateLimiterExistingIPNotBlockedWhenMapFull.)
+func TestCheckCooldownExistingIPStillRejectedWhenMapFull(t *testing.T) {
+	const bound = 2
+	orig := maxRateLimitEntries
+	maxRateLimitEntries = bound
+	t.Cleanup(func() { maxRateLimitEntries = orig })
+
+	cfg := RateLimitConfig{
+		MaxAttemptsPerWindow: 1,
+		Window:               time.Minute,
+		CooldownDuration:     time.Minute,
+	}
+
+	rl := newRateLimiter(cfg)
+	ipA := testUDPAddr(t, "198.51.100.1", 1)
+	ipB := testUDPAddr(t, "198.51.100.2", 1)
+
+	// Fill both maps to the bound (each IP at count 1, not yet in cooldown).
+	require.False(t, rl.checkCooldown(ipA))
+	require.False(t, rl.checkCooldown(ipB))
+	assert.Equal(t, bound, len(rl.handshakes), "both maps should be exactly at the bound")
+
+	// ipA trips cooldown on its 2nd handshake (count 2 > MaxAttemptsPerWindow).
+	require.True(t, rl.checkCooldown(ipA), "ipA must trip cooldown")
+
+	// Map is full AND ipA is in cooldown: a further check must still reject
+	// ipA. Under a `!ok`-drop mutation the guard returns false here.
+	assert.True(t, rl.checkCooldown(ipA),
+		"existing Tier 2 IP in cooldown must still be rejected when the map is full (no fail-open)")
+	assert.Equal(t, bound, len(rl.handshakes), "map must not grow for an existing IP")
 }
