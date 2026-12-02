@@ -42,7 +42,7 @@ Contains breaking changes (see DECISIONS V1 of Flow 004).
   that previously passed as a non-empty string now fails validation at config
   load; `GeneratePairingSecret()` produces the canonical compliant 64-character
   lowercase-hex value.
-- pkg/transport: `Run` now waits for all peer goroutines to exit before returning (previously returned immediately on ctx cancellation) — a visible shutdown-latency change, not a breaking API change (Decision 2 of Flow 004).
+- pkg/transport: `Run` now waits for all peer goroutines to exit before returning (previously returned immediately on ctx cancellation) — a visible shutdown-latency change, not a breaking API change (Decision 2 of Flow 004). Also waits for the accept loop (and therefore every in-flight inbound handshake) to finish, adopted from a fix that landed in `dev` independently while this flow was in progress — without it, `Run` could return while an inbound connection was still writing known-nodes.
 - pkg/transport: `Config.Validate` now rejects a `RateLimit` config
   with `MaxAttemptsPerWindow > 0` but a zero `Window` or
   `CooldownDuration` — previously this silently disabled both rate-
@@ -53,6 +53,14 @@ Contains breaking changes (see DECISIONS V1 of Flow 004).
 - pkg/transport: removed the pairing-secret ratchet mechanism; a pinned
   fingerprint no longer re-proves the pairing secret on reconnect (see
   .opencode/flows/004_2026-12-01_hot-peer-reload/DECISIONS.md, Decision S3).
+  Supersedes a separate first-contact healing fix for the same mechanism
+  that landed in `dev` independently while this flow was in progress
+  (that mechanism no longer exists on this branch, so there is nothing
+  left to heal) — considered reintroducing the ratchet as an opt-in,
+  disabled-by-default knob instead, decided against it: the instability
+  it would help with is a narrower case than the two-sided-commit fragility
+  it reintroduces, and that fragility does not shrink just because the
+  knob defaults to off.
 - pkg/transport: known-nodes now writes the canonical 2-field
   `<fingerprint>|<host>` format; the legacy Flow 006 4-field format
   (`fingerprint|host|current|previous`) is read-only and transparently
