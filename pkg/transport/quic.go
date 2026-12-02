@@ -144,6 +144,15 @@ const challengeHMACSize = 32
 // (not a const) so a test can shrink it (H3 of Flow 004).
 var handshakeTimeout = 10 * time.Second
 
+// maxPendingHandshakes caps how many QUIC connections may be
+// simultaneously undergoing runMutualChallenge at once. A connection
+// over this cap is closed immediately on accept, before it costs a
+// goroutine or a challenge round trip — bounds the resource an
+// unauthenticated flood of connections (each individually bounded by
+// handshakeTimeout, H3) can hold at once. A var (not const) so a test
+// can shrink it.
+var maxPendingHandshakes = 64
+
 // ========================== Transport ==========================
 
 // Transport is the public sentinel-transport handle: the single object
@@ -245,6 +254,26 @@ type Transport struct {
 	// spawned has finished" guarantee, not just "stopped accepting new
 	// connections."
 	connWG sync.WaitGroup
+
+	// pendingHS is the pending-handshake slot pool: a buffered channel used
+	// as a semaphore (one send per claimed slot, one receive per release),
+	// sized to maxPendingHandshakes. It bounds how many connections can be
+	// inside runMutualChallenge at the same time — see maxPendingHandshakes
+	// for why that bound is needed.
+	//
+	// Contract: a non-blocking send claims a slot, a receive releases it.
+	// The claim lives in the accept loop (select with a default branch, so an
+	// over-cap connection is rejected rather than queued behind the pool),
+	// the release lives in handleAcceptedConn immediately after
+	// runMutualChallenge returns, so no slot is held across the dispatch loop.
+	//
+	// nil-safe: the channel is created by ensurePendingHandshakePool at the
+	// start of every accept path (acceptLoop and Listen's own loop) before any
+	// handleAcceptedConn goroutine is spawned, so a claim or a release can
+	// never see a nil channel (which would block forever). The field itself is
+	// not locked: it is written once, before the first goroutine that can read
+	// it, and never rewritten after that.
+	pendingHS chan struct{}
 
 	// listen is the resolved QUIC bind address (D22). K1's
 	// applyDefaults step fills in env-var / built-in defaults
@@ -1245,6 +1274,13 @@ func (t *Transport) acceptLoop(ctx context.Context, listener *quic.Listener) err
 	// runs regardless of which return statement below fires) — see the
 	// connWG field doc comment on Transport for why this matters.
 	defer t.connWG.Wait()
+
+	// Flow 004 H5: build the pending-handshake slot pool at the start of the
+	// accept path, not in New, so the capacity follows maxPendingHandshakes as
+	// it is set at the moment the loop begins — a test that shrinks the var
+	// gets a pool sized to its own cap.
+	pool := t.ensurePendingHandshakePool()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -1279,12 +1315,46 @@ func (t *Transport) acceptLoop(ctx context.Context, listener *quic.Listener) err
 			continue
 		}
 
+		// Flow 004 H5: claim a pending-handshake slot before spending a
+		// goroutine on this conn. Non-blocking on purpose: when the pool is
+		// already full the default branch fires and the conn is closed here, so
+		// an over-cap connection never waits for a slot — waiting would let a
+		// flood queue behind the pool and still hold its resources until its own
+		// handshakeTimeout (H3) expires.
+		//
+		// The claim is released in handleAcceptedConn as soon as
+		// runMutualChallenge returns, so a slot is held for the challenge window
+		// only, not for the life of the dispatch loop.
+		select {
+		case pool <- struct{}{}:
+			// Slot claimed: handleAcceptedConn releases it.
+		default:
+			_ = conn.CloseWithError(0, "transport: too many pending handshakes")
+			continue
+		}
+
 		t.connWG.Add(1)
 		go func() {
 			defer t.connWG.Done()
 			t.handleAcceptedConn(ctx, conn)
 		}()
 	}
+}
+
+// ensurePendingHandshakePool creates the pending-handshake slot channel with
+// capacity maxPendingHandshakes if it is not already present, and returns it.
+//
+// Why a helper rather than a plain make at each accept loop: the two accept
+// paths (acceptLoop and Listen's own loop) can both run against one Transport,
+// and the pool must be a single channel — a second make would replace the
+// channel that already-spawned handleAcceptedConn goroutines are releasing
+// into, orphaning those releases. Idempotent: calling it twice returns the same
+// channel.
+func (t *Transport) ensurePendingHandshakePool() chan struct{} {
+	if t.pendingHS == nil {
+		t.pendingHS = make(chan struct{}, maxPendingHandshakes)
+	}
+	return t.pendingHS
 }
 
 // transportDialer is the K2 dialer wrapper. R2's dialer
@@ -2099,6 +2169,13 @@ func (t *Transport) Listen(ctx context.Context) error {
 	// not just "stopped accepting new connections").
 	defer t.connWG.Wait()
 
+	// Flow 004 H5: the pending-handshake slot pool is per accept path. This is
+	// the second accept path (Listen's own loop, alongside Run's acceptLoop),
+	// so the pool must exist here too — handleAcceptedConn is reached through
+	// BOTH loops, and a release against a pool that was never created here
+	// would block forever on a nil channel.
+	pool := t.ensurePendingHandshakePool()
+
 	// Accept loop. We do NOT spawn a dedicated
 	// goroutine here — the caller's expectation of
 	// Listen is "block until ctx is done or a fatal
@@ -2172,6 +2249,19 @@ func (t *Transport) Listen(ctx context.Context) error {
 		// is about to be). Tracked via connWG so
 		// Listen's return is a genuine "fully torn
 		// down" signal, not just "stopped accepting."
+		//
+		// Flow 004 H5: claim a pending-handshake slot first, mirroring
+		// acceptLoop's claim — handleAcceptedConn releases it right after the
+		// challenge returns, so the claim and the release must be paired on
+		// every accept path.
+		select {
+		case pool <- struct{}{}:
+			// Slot claimed: handleAcceptedConn releases it.
+		default:
+			_ = conn.CloseWithError(0, "transport: too many pending handshakes")
+			continue
+		}
+
 		t.connWG.Add(1)
 		go func() {
 			defer t.connWG.Done()
@@ -2225,6 +2315,17 @@ func (t *Transport) handleAcceptedConn(ctx context.Context, conn *quic.Conn) {
 	// responder) are encoded by stream-initiation
 	// direction.
 	peerPub, err := t.runMutualChallenge(ctx, conn, "server", expectedFingerprint)
+
+	// Flow 004 H5: release the pending-handshake slot claimed by the accept
+	// loop here, at the single point where both paths pass — immediately after
+	// the challenge returns, on the failure path as well as the success path,
+	// and before DispatchConn. This must NOT be a defer at the top of the
+	// function: DispatchConn blocks for the whole life of an authenticated
+	// conn, so a deferred release would keep one slot claimed by every healthy
+	// peer and the cap would fill up with authenticated connections instead of
+	// bounding the unauthenticated challenge window.
+	<-t.pendingHS
+
 	if err != nil {
 		// Log + close. We do NOT return the
 		// error to the caller of Listen: a

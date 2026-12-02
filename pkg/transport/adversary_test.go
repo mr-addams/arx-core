@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/stretchr/testify/require"
 )
 
 // dialRawAdversary establishes a TLS/QUIC connection to addr WITHOUT running
@@ -443,5 +444,89 @@ func TestRunChallengeInboundStreamDeadlineExceeded(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("runChallengeInbound did not return within 2s — the H4 stream deadline did not tear the blocking Read down (this test FAILS on baseline without SetDeadline)")
+	}
+}
+
+// TestPendingHandshakeLimitRejectsExcess is H5's NEG test: a connection over
+// maxPendingHandshakes must be rejected AT ACCEPT, before handleAcceptedConn
+// spends a goroutine or a challenge round trip on it.
+//
+// Both knobs are shrunk. handshakeTimeout is deliberately LONG (5s) here, which
+// is what makes the assertion meaningful: if the cap did not fire at accept
+// time, the over-cap conn would only be closed by its own challenge deadline,
+// so a 1s assertion proves immediate rejection rather than eventual one.
+//
+// The first two conns must still be open at that moment: the cap rejects the
+// excess connection, it does not evict handshakes that already hold a slot.
+func TestPendingHandshakeLimitRejectsExcess(t *testing.T) {
+	origCap, origTimeout := maxPendingHandshakes, handshakeTimeout
+	maxPendingHandshakes = 2
+	handshakeTimeout = 5 * time.Second
+	t.Cleanup(func() {
+		maxPendingHandshakes = origCap
+		handshakeTimeout = origTimeout
+	})
+
+	// A real listening Transport, so the accept loop (where the claim lives)
+	// and handleAcceptedConn (where the release lives) both actually run.
+	p := newHandshakeTestPair(t)
+
+	// Three silent adversaries: each completes TLS and goes silent, so the
+	// first two keep their slots claimed for the whole 5s deadline. The third
+	// arrives while the pool is already full — that is the case the cap must
+	// catch at accept.
+	conn1, _ := dialRawAdversary(t, p.target)
+	conn2, _ := dialRawAdversary(t, p.target)
+	conn3, _ := dialRawAdversary(t, p.target)
+
+	// The over-cap conn must be closed within 1s — far before any of the three
+	// could reach the 5s challenge deadline. On baseline (no cap) this select
+	// times out, so the test fails without H5.
+	select {
+	case <-conn3.Context().Done():
+		// Closed by the cap, as expected.
+	case <-time.After(1 * time.Second):
+		t.Fatal("over-cap adversary conn was not closed within 1s of accept: the pending-handshake cap did not fire at accept time")
+	}
+
+	// The two handshakes that hold the slots must still be open. Without this
+	// assertion the test would pass even if the cap closed connections for the
+	// wrong reason — e.g. if every conn were rejected because the pool was
+	// checked before the claim.
+	select {
+	case <-conn1.Context().Done():
+		t.Fatal("first pending adversary was closed while holding its slot; the cap must reject only connections over maxPendingHandshakes")
+	default:
+	}
+	select {
+	case <-conn2.Context().Done():
+		t.Fatal("second pending adversary was closed while holding its slot; the cap must reject only connections over maxPendingHandshakes")
+	default:
+	}
+}
+
+// TestPendingHandshakeSlotReleasedAfterSuccess verifies the release half of the
+// H5 contract: the slot is released as soon as runMutualChallenge returns, not
+// when handleAcceptedConn returns.
+//
+// With the pool sized to a single slot, three SEQUENTIAL successful handshakes
+// must all complete. If the release were deferred to the end of
+// handleAcceptedConn, the first conn would hold the only slot for the whole
+// life of its dispatch loop, and the second dial would be rejected at accept —
+// so this test fails on the "defer at the top of the function" reading, which
+// is exactly the reading the H5 brief rules out.
+//
+// The dials are deliberately sequential: one slot cannot serve three concurrent
+// handshakes, so all three can only pass if each handshake releases its slot
+// before the next connection is accepted.
+func TestPendingHandshakeSlotReleasedAfterSuccess(t *testing.T) {
+	origCap := maxPendingHandshakes
+	maxPendingHandshakes = 1
+	t.Cleanup(func() { maxPendingHandshakes = origCap })
+
+	p := newHandshakeTestPair(t)
+
+	for i := 1; i <= 3; i++ {
+		require.NoErrorf(t, p.dial(t), "sequential handshake %d failed — the single slot was not released after runMutualChallenge", i)
 	}
 }
