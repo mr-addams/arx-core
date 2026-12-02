@@ -351,8 +351,19 @@ func (kn *KnownNodes) Pin(host, fingerprint string, secCB *SecurityCallbacks) er
 	}
 
 	// Informational address-change path. Never a rejection.
+	//
+	// EV1 (Decision S8): this site calls the callback directly instead of
+	// going through Transport.emitSecurityEvent, because Pin is a method of
+	// *KnownNodes and has no Transport receiver to reach the single emission
+	// point. The call is synchronous under kn.mu from a controlled site, so
+	// the recover guard is not needed here — it is added only in
+	// emitSecurityEvent (EV1 scope). Argument changed to SecurityEvent.
 	if secCB != nil && secCB.OnSecurityEvent != nil {
-		secCB.OnSecurityEvent(host, SecurityEventPeerAddressChanged)
+		secCB.OnSecurityEvent(SecurityEvent{
+			SourceAddr:  host,
+			Fingerprint: fingerprint,
+			Reason:      SecurityEventPeerAddressChanged,
+		})
 	}
 	prior := existing
 	existing.Host = host

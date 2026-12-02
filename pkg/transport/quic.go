@@ -2815,9 +2815,16 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 		if t.logger != nil {
 			t.logger.Errorf("transport: %s: fingerprint cross-check MISMATCH (D24 §5 hard-reject): %v", role, cerr)
 		}
-		if t.securityCallbacks != nil && t.securityCallbacks.OnSecurityEvent != nil {
-			t.securityCallbacks.OnSecurityEvent(conn.RemoteAddr().String(), SecurityEventPinnedCrossCheckMismatch)
-		}
+		// EV1 (Decision S8): the event is emitted through the single point,
+		// which also guards against a panicking implementation. Fingerprint
+		// here is the PRESENTED one — the operator-configured expected value
+		// is only what the operator believed the peer should be, and a
+		// mismatch is exactly the case where those two disagree.
+		t.emitSecurityEvent(SecurityEvent{
+			SourceAddr:  conn.RemoteAddr().String(),
+			Fingerprint: peerFingerprint,
+			Reason:      SecurityEventPinnedCrossCheckMismatch,
+		})
 		return nil, cerr
 	}
 
@@ -2894,9 +2901,15 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 			)
 		}
 		reason := SecurityEventChallengeFailure
-		if t.securityCallbacks != nil && t.securityCallbacks.OnSecurityEvent != nil {
-			t.securityCallbacks.OnSecurityEvent(conn.RemoteAddr().String(), reason)
-		}
+		// EV1 (Decision S8): same single emission point. peerFingerprint is
+		// the fingerprint the peer presented at handshake completion — on this
+		// path the signature failed but the certificate is still what
+		// identifies the connection, so the event carries it.
+		t.emitSecurityEvent(SecurityEvent{
+			SourceAddr:  conn.RemoteAddr().String(),
+			Fingerprint: peerFingerprint,
+			Reason:      reason,
+		})
 		return nil, firstErr
 	}
 

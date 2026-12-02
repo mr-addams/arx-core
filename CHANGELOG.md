@@ -28,6 +28,17 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
   `<fingerprint>|<host>` format; the legacy Flow 006 4-field format
   (`fingerprint|host|current|previous`) is read-only and transparently
   rewritten on the first Pin (Decision S4, RA7).
+- pkg/transport: `SecurityCallbacks.OnSecurityEvent` now takes a
+  `SecurityEvent` struct instead of `(sourceAddr string,
+  SecurityEventReason)` — **breaking** (Decision S8, EV1). The struct
+  carries the peer's fingerprint, which a product needs to attribute an
+  event to a key rather than to an address. Every `Transport` call site
+  now goes through the internal `(*Transport).emitSecurityEvent`, the
+  single emission point that also recovers from a panicking
+  implementation so a broken product callback cannot crash the process
+  or abort the hard-reject already in progress. `KnownNodes.Pin` keeps
+  its direct call — it has no `Transport` receiver; that site is
+  already synchronous under `kn.mu`.
 
 ### Removed
 

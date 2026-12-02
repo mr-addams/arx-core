@@ -20,19 +20,85 @@ type capturingSecurityCallbacks struct {
 }
 
 type securityEventRecord struct {
-	sourceAddr string
-	reason     SecurityEventReason
+	sourceAddr  string
+	fingerprint string
+	reason      SecurityEventReason
 }
 
 func newCapturingSecurityCallbacks() (*capturingSecurityCallbacks, *SecurityCallbacks) {
 	c := &capturingSecurityCallbacks{}
 	return c, &SecurityCallbacks{
-		OnSecurityEvent: func(sourceAddr string, reason SecurityEventReason) {
+		OnSecurityEvent: func(ev SecurityEvent) {
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			c.events = append(c.events, securityEventRecord{sourceAddr: sourceAddr, reason: reason})
+			c.events = append(c.events, securityEventRecord{
+				sourceAddr:  ev.SourceAddr,
+				fingerprint: ev.Fingerprint,
+				reason:      ev.Reason,
+			})
 		},
 	}
+}
+
+// lastRecord returns a copy of the most recently recorded event, or the zero
+// record when nothing has been recorded yet. It reads through the same mutex
+// as the recorder — iterating c.events from the test without the lock would
+// race the callback (see the type comment: OnSecurityEvent can fire from
+// either side's goroutine).
+func (c *capturingSecurityCallbacks) lastRecord() securityEventRecord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.events) == 0 {
+		return securityEventRecord{}
+	}
+	return c.events[len(c.events)-1]
+}
+
+// panickingSecurityCallbacks is the NEG test's recorder: its closure behaves
+// like a broken product implementation (panic), but records the call first so
+// the test can prove the callback was actually reached. Without that proof the
+// test would only show that a panic does not crash something it never
+// exercised — the difference between asserting "the recovery runs" and
+// asserting "the recovery is never called".
+//
+// The recorder is shared across both sides because the failing side (the one
+// that physically calls emitSecurityEvent) depends on which goroutine observes
+// the forged-key failure first; covering both sides avoids guessing, and the
+// counter is read through its mutex so it stays race-safe.
+type panickingSecurityCallbacks struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func newPanickingSecurityCallbacks() (*panickingSecurityCallbacks, *SecurityCallbacks) {
+	p := &panickingSecurityCallbacks{}
+	return p, &SecurityCallbacks{
+		OnSecurityEvent: func(ev SecurityEvent) {
+			p.mu.Lock()
+			p.calls++
+			p.mu.Unlock()
+			panic("boom")
+		},
+	}
+}
+
+func (p *panickingSecurityCallbacks) invoked() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+func (p *panickingSecurityCallbacks) waitInvoked(t *testing.T, timeout time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if n := p.invoked(); n > 0 {
+			return n
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("panicking SecurityCallbacks was never invoked within %s — the recovery path was not exercised", timeout)
+	return 0
 }
 
 func (c *capturingSecurityCallbacks) hasReason(reason SecurityEventReason) bool {
@@ -147,6 +213,59 @@ func TestSecurityCallbacksFireChallengeFailure(t *testing.T) {
 	capture.waitForReason(t, SecurityEventChallengeFailure, 2*time.Second)
 }
 
+// TestSecurityEventCarriesFingerprint asserts the event delivered to
+// OnSecurityEvent carries the fingerprint the peer actually PRESENTed, not
+// the operator-configured expected one (SecurityEvent's Fingerprint field,
+// Decision S8). The address alone is not enough for a product that escalates
+// into scoring: the same address can present a different key, and the
+// fingerprint is what identifies the connection that fired the event.
+//
+// Setup mirrors TestSecurityCallbacksFireChallengeFailure (honest cert, wrong
+// signing key): the callback fires on the client side, whose challenge
+// verification sees honestID's certificate, so the event must carry
+// honestID.Fingerprint().
+func TestSecurityEventCarriesFingerprint(t *testing.T) {
+	serverDir, clientDir := t.TempDir(), t.TempDir()
+
+	honestID, err := Generate()
+	require.NoError(t, err)
+	wrongSignerID, err := Generate()
+	require.NoError(t, err)
+
+	serverCfg := validConfig(t, serverDir)
+	require.NoError(t, honestID.Save(serverCfg.IdentityPath))
+	serverTr, err := newTestTransportWithChallengeSigner(serverCfg, wrongSignerID)
+	require.NoError(t, err)
+
+	clientTr, err := New(validConfig(t, clientDir))
+	require.NoError(t, err)
+	capture, cb := newCapturingSecurityCallbacks()
+	clientTr.WithSecurityCallbacks(cb)
+
+	// t.Cleanup waits for Listen to actually return — avoids a CI-observed
+	// flake where TempDir's own cleanup races an in-flight listener
+	// teardown.
+	listenCtx, cancel := context.WithCancel(context.Background())
+	listenDone := make(chan struct{})
+	go func() { defer close(listenDone); _ = serverTr.Listen(listenCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-listenDone
+	})
+	addr := waitForListenerBind(t, serverTr, 2*time.Second)
+
+	_, err = clientTr.Dial(context.Background(), PeerConfig{Host: addr.String()})
+	require.Error(t, err, "forged-key signature verification must fail")
+
+	capture.waitForReason(t, SecurityEventChallengeFailure, 2*time.Second)
+
+	rec := capture.lastRecord()
+	require.NotEmpty(t, rec.fingerprint,
+		"the challenge-failure path has a presented fingerprint, so the event must carry it")
+	assert.Equal(t, honestID.Fingerprint(), rec.fingerprint,
+		"the event must carry the presented fingerprint, not a configured expected one")
+}
+
 // TestSecurityCallbacksNilIsSafe proves a Transport that never calls
 // WithSecurityCallbacks (the zero-value / default state every production
 // Transport starts in) does not panic on a security-relevant failure
@@ -191,6 +310,65 @@ func TestSecurityCallbacksNilIsSafe(t *testing.T) {
 	// Give the server's independent goroutine (also nil-callbacks) a
 	// moment to hit the same failure path before the test ends.
 	time.Sleep(50 * time.Millisecond)
+}
+
+// TestPanickingSecurityCallbackDoesNotCrashAndStillRejects is the NEG case for
+// Decision S8: a broken product-side implementation must not crash the process
+// and must not interrupt the hard-reject already in progress on the calling
+// goroutine. Transport.emitSecurityEvent catches the panic and logs it, so the
+// caller's error return is still delivered — the peer is rejected and Dial
+// returns an error.
+//
+// Reuses the forged-key setup from TestSecurityCallbacksNilIsSafe. The
+// panicking callback is attached to both sides rather than one, because which
+// side physically fires depends on which goroutine observes the failure first
+// (the client's outbound challenge sees the bad signature; the server's own
+// path may or not) — attaching to both makes the test cover the real
+// emission point on whichever side it actually runs, and the call counter
+// proves the recovery path was exercised rather than skipped.
+func TestPanickingSecurityCallbackDoesNotCrashAndStillRejects(t *testing.T) {
+	serverDir, clientDir := t.TempDir(), t.TempDir()
+
+	honestID, err := Generate()
+	require.NoError(t, err)
+	wrongSignerID, err := Generate()
+	require.NoError(t, err)
+
+	serverCfg := validConfig(t, serverDir)
+	require.NoError(t, honestID.Save(serverCfg.IdentityPath))
+	serverTr, err := newTestTransportWithChallengeSigner(serverCfg, wrongSignerID)
+	require.NoError(t, err)
+
+	clientTr, err := New(validConfig(t, clientDir))
+	require.NoError(t, err)
+	panicCB, cb := newPanickingSecurityCallbacks()
+	serverTr.WithSecurityCallbacks(cb)
+	clientTr.WithSecurityCallbacks(cb)
+
+	// t.Cleanup waits for Listen to actually return — avoids a CI-observed
+	// flake where TempDir's own cleanup races an in-flight listener
+	// teardown.
+	listenCtx, cancel := context.WithCancel(context.Background())
+	listenDone := make(chan struct{})
+	go func() { defer close(listenDone); _ = serverTr.Listen(listenCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-listenDone
+	})
+	addr := waitForListenerBind(t, serverTr, 2*time.Second)
+
+	// NotPanics guards the client's goroutine. A panic escaping on the
+	// server's goroutine would crash the test binary outright, so surviving
+	// to this assertion is itself the recovery-path proof.
+	var dialErr error
+	assert.NotPanics(t, func() {
+		_, dialErr = clientTr.Dial(context.Background(), PeerConfig{Host: addr.String()})
+	}, "a panicking OnSecurityEvent implementation must not crash the process")
+
+	require.Error(t, dialErr, "the hard-reject must still be delivered despite the panicking callback")
+
+	assert.Positive(t, panicCB.waitInvoked(t, 2*time.Second),
+		"the panicking callback must actually be invoked — otherwise this test does not exercise the recovery path")
 }
 
 // TestPinFiresPeerAddressChanged is the Decision 5 informational-event
