@@ -1174,7 +1174,17 @@ func (t *Transport) Run(ctx context.Context) error {
 	// after Run started (HP-D1) is reached on the next tick instead of
 	// waiting for a process restart. The change tracking note for this
 	// line lives in the heartbeatLoop doc comment.
-	go t.heartbeatLoop(ctx)
+	//
+	// HP-B2b: joined through t.peerWG, same as the peer goroutines
+	// above — Run must not return while heartbeatLoop could still be
+	// reading the package-level heartbeatInterval var a concurrently
+	// running test (or a future caller) might mutate; see the
+	// goroutine-leak race this closes in CHANGELOG.md.
+	t.peerWG.Add(1)
+	go func() {
+		defer t.peerWG.Done()
+		t.heartbeatLoop(ctx)
+	}()
 
 	// Block until ctx is cancelled. On cancel, return
 	// nil: the accept loop and peer goroutines will

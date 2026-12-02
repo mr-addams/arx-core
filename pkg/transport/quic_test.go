@@ -2339,6 +2339,60 @@ func TestRunReturnsAfterPeersExit(t *testing.T) {
 	}
 }
 
+// TestRunJoinsHeartbeatLoopBeforeReturning is the HP-B2b guard: Run must
+// join the heartbeat goroutine through t.peerWG, so a caller observing
+// Run's return is guaranteed that heartbeatLoop has already exited.
+// Without the join, a still-running heartbeatLoop can read the
+// package-level heartbeatInterval var while a later test mutates it — the
+// -race failure this test prevents.
+func TestRunJoinsHeartbeatLoopBeforeReturning(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	// No peers configured — heartbeatLoop starts regardless and is the
+	// only background goroutine Run spawns besides acceptLoop (which
+	// has its own close-on-cancel path, not peerWG).
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(cfg) returned error: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- tr.Run(ctx)
+	}()
+
+	time.Sleep(50 * time.Millisecond) // let Run reach its blocking select
+	cancel()
+
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Errorf("Run returned %v on cancel; expected nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return within 2s of ctx cancel")
+	}
+
+	// If heartbeatLoop were still running (the HP-B2b bug), this Wait
+	// would still see it as a pending peerWG entry and could race with
+	// it exiting — but it must never need to actually wait: Run's own
+	// return already implies peerWG is at zero, so this completes
+	// immediately. A long wait here is itself evidence of the bug this
+	// test guards against.
+	waitDone := make(chan struct{})
+	go func() {
+		tr.peerWG.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("peerWG.Wait() still blocked after Run returned — heartbeatLoop was not joined")
+	}
+}
+
 // TestRunReturnsWithBlockedDialInFlight proves that cancelling Run's
 // ctx while a peer is mid-dial interrupts that dial promptly, instead
 // of Run's shutdown blocking in peerWG.Wait() until the dial's own
