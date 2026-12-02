@@ -986,9 +986,21 @@ func (t *Transport) Run(ctx context.Context) error {
 	// running, so Run needs one immutable view to validate and build from.
 	// Everything below Run's enabled-gate works on `peers` instead of t.peers
 	// for that reason.
+	// t.roster/t.rosterCancel are made (non-nil, empty) in this SAME
+	// critical section as t.state=runStateRunning — not left for the
+	// later critical section below that populates them with the startup
+	// roster. Before this fix, AddPeer's runStateRunning branch could
+	// observe state==runStateRunning with t.roster still nil in the
+	// window between these two Lock sections, and its unconditional
+	// `t.roster[cfg.Host] = p` would panic on assignment into a nil map
+	// (found by TestAddPeerConcurrentSameHostExactlyOneWins, HP-D1).
+	// Making them here closes that window: by the time any caller can
+	// observe runStateRunning, both maps already exist.
 	t.rosterMu.Lock()
 	t.runCtx = ctx
 	t.state = runStateRunning
+	t.roster = make(map[string]*Peer)
+	t.rosterCancel = make(map[string]context.CancelFunc)
 	peers := slices.Clone(t.peers)
 	t.rosterMu.Unlock()
 
@@ -1095,9 +1107,12 @@ func (t *Transport) Run(ctx context.Context) error {
 	// captured inside the critical section so the deferred block can run the
 	// cancel loop before it clears t.rosterCancel — reading the field after the
 	// assignments would dereference a nil map.
+	// t.roster/t.rosterCancel are NOT re-made here (fix for the nil-map
+	// race above): they already exist, made empty in the earlier critical
+	// section that set t.state=runStateRunning. Re-making them here would
+	// silently drop any entry AddPeer managed to insert in the window
+	// between that section and this one.
 	t.rosterMu.Lock()
-	t.roster = make(map[string]*Peer, len(roster))
-	t.rosterCancel = make(map[string]context.CancelFunc, len(roster))
 	peerCtxs := make(map[string]context.Context, len(roster))
 	peerCancels := make([]context.CancelFunc, 0, len(roster))
 	for _, p := range roster {
@@ -1374,6 +1389,182 @@ func (t *Transport) SendToPeer(ctx context.Context, peerHost string, frame *pb.F
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// AddPeer adds cfg to the transport's peer roster at runtime (Decisions 3, 7,
+// 10, 13, S9 of Flow 004). Its effect depends on which of the three
+// lifecycle states t.state is in when called:
+//
+//   - runStateStopped: Run has already returned. Returns
+//     ErrTransportNotRunning — there is no roster left to add to, and a
+//     caller trying to add a peer here almost certainly raced Run's
+//     shutdown rather than meaning to.
+//   - runStateNotStarted: Run has not been called yet. cfg is appended to
+//     t.peers (copy-on-write) and Run will pick it up when it builds its
+//     roster snapshot — no goroutine is started here.
+//   - runStateRunning: cfg is appended to t.peers, wired into t.roster /
+//     t.rosterCancel under the same lock, and a new peer.run goroutine is
+//     started immediately, dialing on its own ctx derived from t.runCtx.
+//
+// In all three states, a duplicate Host (exact string match — Decision 13;
+// AddPeer does not normalize or resolve hosts) returns ErrPeerAlreadyExists
+// without mutating anything. validatePeerConfig(-1, cfg, ...) runs first, so
+// a malformed cfg (empty Host, or empty Fingerprint under
+// StrictPeerAllowlist) is rejected before either check — the -1 index means
+// "not part of Config.Peers", matching the comment on validatePeerConfig's
+// own index parameter.
+//
+// Decision 12 — the brief window where both the old and new *Peer could be
+// read by a concurrent SendToPeer: there is no old *Peer here (AddPeer only
+// grows the roster, see RemovePeer for the analogous shrink case), so no
+// such window exists for AddPeer specifically. It is called out here because
+// AddPeer and RemovePeer share the same Decision 12 reasoning in the flow's
+// DECISIONS.md — a reader following that reference from RemovePeer should
+// find the symmetric (empty) case documented here too.
+func (t *Transport) AddPeer(cfg PeerConfig) error {
+	if err := validatePeerConfig(-1, cfg, t.strictPeerAllowlist); err != nil {
+		return err
+	}
+
+	t.rosterMu.Lock()
+	switch t.state {
+	case runStateStopped:
+		t.rosterMu.Unlock()
+		return ErrTransportNotRunning
+
+	case runStateNotStarted:
+		for _, p := range t.peers {
+			if p.Host == cfg.Host {
+				t.rosterMu.Unlock()
+				return ErrPeerAlreadyExists
+			}
+		}
+		t.peers = append(slices.Clone(t.peers), cfg)
+		t.rosterMu.Unlock()
+		return nil
+
+	default: // runStateRunning
+		// Checked against t.peers, not t.roster: t.peers is the
+		// authoritative configured-host list in every state (Peers()
+		// reads it too), while t.roster only reflects hosts Run's
+		// startup snapshot or a prior AddPeer actually wired a *Peer
+		// for. A host can land in t.peers via the runStateNotStarted
+		// branch an instant before Run flips state to Running without
+		// yet appearing in t.roster — checking t.roster here would miss
+		// that duplicate (found by
+		// TestAddPeerConcurrentSameHostExactlyOneWins racing AddPeer
+		// against Run's own startup).
+		for _, existing := range t.peers {
+			if existing.Host == cfg.Host {
+				t.rosterMu.Unlock()
+				return ErrPeerAlreadyExists
+			}
+		}
+		p := NewPeer(cfg)
+		p.dialer = &transportDialer{t: t}
+		peerCtx, cancel := context.WithCancel(t.runCtx)
+		t.peers = append(slices.Clone(t.peers), cfg)
+		t.roster[cfg.Host] = p
+		t.rosterCancel[cfg.Host] = cancel
+		t.peerWG.Add(1)
+		t.rosterMu.Unlock()
+
+		go func() {
+			defer t.peerWG.Done()
+			_ = p.run(peerCtx, nil, nil, nil)
+		}()
+		return nil
+	}
+}
+
+// RemovePeer removes host from the transport's peer roster at runtime
+// (Decisions 3, 8, 12, 13 of Flow 004). Its effect depends on t.state, the
+// same three-way split as AddPeer:
+//
+//   - runStateStopped: ErrTransportNotRunning.
+//   - runStateNotStarted: host is removed from t.peers (copy-on-write) if
+//     present; ErrUnknownPeer if not.
+//   - runStateRunning: host must be in t.rosterCancel (and therefore
+//     t.roster) or this returns ErrUnknownPeer. Otherwise both maps' entries
+//     for host are deleted and t.peers is rebuilt without it, all under
+//     rosterMu, and only THEN — after Unlock — is the peer's CancelFunc
+//     invoked.
+//
+// RemovePeer deliberately does not wait on t.peerWG for the removed peer's
+// goroutine to actually exit: a peer parked in Dial (default
+// handshakeTimeout = 10s) only notices cancellation on its next select, and
+// Run's own shutdown already owns joining peerWG — RemovePeer waiting here
+// too would block the caller for up to that long for no benefit. This works
+// in any of the peer's own states, including mid-dial — the ctx cancellation
+// unblocks a blocked Dial the same way Run's shutdown does.
+//
+// Decision 8: RemovePeer only stops the OUTBOUND dial loop for host. It does
+// NOT close an existing inbound connection from that same fingerprint (there
+// is no inbound/outbound link to walk — TOFU pins by fingerprint, not by the
+// configured dial host), does not unpin the fingerprint from known-nodes, and
+// does not prevent host from reconnecting as a NEW outbound peer via a later
+// AddPeer. If Config.StrictPeerAllowlist is true and host's fingerprint was
+// only ever listed via this PeerConfig entry, a NEW inbound connection
+// presenting that fingerprint is rejected by AL3's gate once the entry is
+// gone from t.peers — but an inbound connection already past that gate at
+// the moment of removal is unaffected; RemovePeer does not retroactively
+// tear down connections it was never asked to manage.
+//
+// Decision 12 — the brief window this shares with AddPeer's doc comment:
+// between this function's Unlock and its cancel() call, a concurrent
+// SendToPeer(host, ...) reading t.roster under RLock will already get
+// ErrUnknownPeer (the entry is gone), so there is no window where a caller
+// can enqueue onto a *Peer that is about to be cancelled — the roster
+// mutation, not the cancellation, is what SendToPeer actually observes.
+//
+// After RemovePeer returns nil, SendToPeer(ctx, host, ...) returns
+// ErrUnknownPeer until a later AddPeer re-adds host.
+func (t *Transport) RemovePeer(host string) error {
+	t.rosterMu.Lock()
+	switch t.state {
+	case runStateStopped:
+		t.rosterMu.Unlock()
+		return ErrTransportNotRunning
+
+	case runStateNotStarted:
+		idx := -1
+		for i, p := range t.peers {
+			if p.Host == host {
+				idx = i
+				break
+			}
+		}
+		if idx == -1 {
+			t.rosterMu.Unlock()
+			return ErrUnknownPeer
+		}
+		next := make([]PeerConfig, 0, len(t.peers)-1)
+		next = append(next, t.peers[:idx]...)
+		next = append(next, t.peers[idx+1:]...)
+		t.peers = next
+		t.rosterMu.Unlock()
+		return nil
+
+	default: // runStateRunning
+		cancel, exists := t.rosterCancel[host]
+		if !exists {
+			t.rosterMu.Unlock()
+			return ErrUnknownPeer
+		}
+		delete(t.roster, host)
+		delete(t.rosterCancel, host)
+		next := make([]PeerConfig, 0, len(t.peers))
+		for _, p := range t.peers {
+			if p.Host != host {
+				next = append(next, p)
+			}
+		}
+		t.peers = next
+		t.rosterMu.Unlock()
+
+		cancel()
+		return nil
 	}
 }
 

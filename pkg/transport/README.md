@@ -302,6 +302,33 @@ See [PROTOCOL.md](PROTOCOL.md) for the full security model.
 
 ---
 
+## Runtime peer management (Flow 004)
+
+`Transport.AddPeer(cfg PeerConfig) error` and `Transport.RemovePeer(host string) error`
+add or remove a peer from the mesh at runtime, without restarting the
+process or calling `Run` again.
+
+- **Before `Run`**: `AddPeer`/`RemovePeer` mutate the config-level `Peers`
+  list `Run` will pick up when it starts. `RemovePeer` on a host not yet
+  added returns `ErrUnknownPeer`.
+- **While running**: `AddPeer` validates `cfg` the same way `Config.Validate`
+  validates every `Peers` entry (`Config.StrictPeerAllowlist` still applies —
+  a non-empty `Fingerprint` is required when it is `true`), wires a new
+  `*Peer` into the runtime roster, and starts its dial loop on a context
+  derived from `Run`'s own — it is cancelled automatically if `Run`'s
+  context is. `RemovePeer` cancels that peer's context and removes it from
+  the roster; it does not wait for the peer's goroutine to actually exit
+  (it may be mid-dial) and does not close any *inbound* connection already
+  established from that peer's fingerprint — see `RemovePeer`'s doc comment
+  for the exact boundary with `StrictPeerAllowlist`.
+- **After `Run` returns**: both return `ErrTransportNotRunning`.
+- A duplicate `Host` (exact string match, no normalization) returns
+  `ErrPeerAlreadyExists` in every state.
+- `SendToPeer` to a host removed via `RemovePeer` returns `ErrUnknownPeer`
+  until a later `AddPeer` re-adds it.
+
+---
+
 ## Distributed NCS (Flow 004)
 
 Beyond the identity/TOFU/handshake plumbing above, the transport ships two

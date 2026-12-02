@@ -29,6 +29,10 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
   challenge runs, independent of whether the peer also knows the correct
   `PairingSecret`. Emits `SecurityEventNotInAllowlist` (Decision S9 of
   Flow 004).
+- pkg/transport: `Transport.AddPeer` and `Transport.RemovePeer` — add or
+  remove a peer from the mesh at runtime, before, during, or after `Run`,
+  without a process restart (Decisions 3, 7, 8, 10, 12, 13, S9 of Flow 004).
+  See the README's new "Runtime peer management" section.
 
 ### Changed
 
