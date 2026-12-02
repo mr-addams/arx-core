@@ -20,12 +20,19 @@ The key file is 64 bytes (raw Ed25519 private key, RFC 8032 format).
 To bootstrap a node and print its fingerprint:
 
 ```go
+secret, err := transport.GeneratePairingSecret()
+if err != nil {
+    log.Fatalf("GeneratePairingSecret: %v", err)
+}
+
 cfg := transport.Config{
     Enabled:        true,
     IdentityPath:   "/etc/arx-core/node.key",
     KnownNodesPath: "/etc/arx-core/known-nodes",
     Listen:         "0.0.0.0:4097",
-    PairingSecret:  "...", // required once Peers is non-empty — see below
+    // Required at Enabled=true regardless of Peers: Validate gates admission
+    // on first contact even when this node has no configured outbound peers.
+    PairingSecret: secret,
 }
 
 tr, err := transport.New(cfg)
@@ -46,11 +53,13 @@ PROTOCOL.md §4): a first-contact attempt whose HMAC tag does not match this
 secret is rejected before it is ever pinned, closing the pre-Flow-006 gap
 where any node that could reach the listener was auto-trusted.
 
-1. Generate a secret once (e.g. `openssl rand -hex 32`) — treat it with the
-   same access-control posture as an identity key.
+1. Generate a secret once with `transport.GeneratePairingSecret()` — it returns
+   64 hex characters for 32 random bytes — or with `openssl rand -hex 32`;
+   treat it with the same access-control posture as an identity key.
 2. Copy the SAME value into every node's `Config.PairingSecret` in the mesh.
-3. `Config.Validate()` rejects `Enabled=true` with a non-empty `Peers` and
-   an empty `PairingSecret` — the gate cannot be silently skipped.
+3. `Config.Validate()` rejects `Enabled=true` when `PairingSecret` is empty,
+   regardless of `Peers`, and rejects a value that is not valid hex or that
+   decodes to fewer than 32 bytes — the gate cannot be silently skipped.
 4. After first contact, the fingerprint is pinned and the pairing secret
    is never re-checked again for that peer (TLS plus the per-session
    Ed25519 signature authenticate every reconnect) — the `PairingSecret`

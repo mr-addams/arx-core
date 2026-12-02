@@ -62,6 +62,8 @@
 package transport
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -153,6 +155,9 @@ type PeerConfig struct {
 //     and no env var (same reasoning as IdentityPath).
 //   - Peers is the config-level roster; R1 converts it into *Peer
 //     instances with state. Empty is a valid "no peers yet" state.
+//   - PairingSecret is required whenever Enabled is true (Decision S2 of
+//     Flow 004), independent of Peers, and must be hex decoding to at
+//     least 32 bytes. GeneratePairingSecret is the canonical producer.
 //
 // Zero-value Config: equivalent to {Enabled: false, no paths, no peers}.
 // A caller who wants the transport enabled must populate at least
@@ -189,8 +194,11 @@ type Config struct {
 	// an unrecognised fingerprint must prove knowledge of this secret
 	// (via an HMAC tag riding the existing signed-challenge exchange,
 	// quic.go's runChallengeOutbound/runChallengeInbound) before it is
-	// ever pinned. Required whenever Enabled and len(Peers) > 0 — see
-	// Validate.
+	// ever pinned. Required whenever Enabled is true, regardless of
+	// Peers, and must be a hex string decoding to at least 32 bytes —
+	// see Validate (Decision S2 of Flow 004 tightened this from the
+	// Flow 006 "only when Peers is non-empty" rule). The canonical
+	// source of a compliant value is GeneratePairingSecret.
 	//
 	// Deliberately mesh-wide, not per-PeerConfig: on the accept side, the
 	// connecting fingerprint is unknown until AFTER the pairing check
@@ -271,7 +279,9 @@ func applyDefaults(cfg Config) Config {
 //     be non-empty (applyDefaults guarantees this when called first
 //     — callers that skip applyDefaults get a validation error
 //     here, which is the loud failure the spec demands); each
-//     PeerConfig in Peers must have a non-empty Host.
+//     PeerConfig in Peers must have a non-empty Host; PairingSecret is
+//     required regardless of Peers and must decode from hex to at least
+//     32 bytes (Decision S2 of Flow 004).
 //
 // Peers[].Fingerprint is NOT validated: empty is the legitimate
 // "TOFU on first contact" path (D24 §5), and a non-empty value
@@ -381,16 +391,27 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	// PairingSecret (Flow 006 Decision 2): required whenever there is at
-	// least one configured peer — an admission gate that is off by
-	// default does not close the gap it exists for. Deliberately not
-	// required when Peers is empty: a node with no configured peers
-	// dials no one and, per this flow's scope, still needs SOME external
-	// mechanism (operator's own network ACLs) to control who can even
-	// reach its listener — arx-core does not invent a secret for a
-	// mesh that has no declared members yet.
-	if len(c.Peers) > 0 && c.PairingSecret == "" {
-		return fmt.Errorf("transport: Config.PairingSecret is required when Enabled=true and Peers is non-empty (Flow 006 admission control)")
+	// PairingSecret (Decision S2 of Flow 004): required at Enabled=true
+	// unconditionally, not just when Peers is non-empty — the listener
+	// always runs and accepts first-contact dials regardless of whether
+	// this node has any OUTBOUND peers configured, so an empty secret
+	// would leave the admission gate open for any inbound connection.
+	// This tightens the previous Flow 006 rule (required only when
+	// Peers was non-empty).
+	//
+	// The value must be a hex string decoding to at least 32 bytes — a
+	// short or malformed secret is rejected immediately at startup, with
+	// no transitional WARN-only release (Konstantin's call: pre-
+	// production, no one depends on lenient behaviour yet).
+	if c.PairingSecret == "" {
+		return fmt.Errorf("transport: Config.PairingSecret is required when Enabled=true (Decision S2 of Flow 004); use transport.GeneratePairingSecret() to create one")
+	}
+	secretBytes, err := hex.DecodeString(c.PairingSecret)
+	if err != nil {
+		return fmt.Errorf("transport: Config.PairingSecret must be a hex string (Decision S2 of Flow 004); use transport.GeneratePairingSecret() to create one: %w", err)
+	}
+	if len(secretBytes) < 32 {
+		return fmt.Errorf("transport: Config.PairingSecret decodes to %d bytes, want at least 32 (Decision S2 of Flow 004); use transport.GeneratePairingSecret() to create one", len(secretBytes))
 	}
 
 	// RateLimit (Flow 006 Decision 4): guard against the silent no-op
@@ -414,4 +435,25 @@ func (c *Config) Validate() error {
 	}
 
 	return nil
+}
+
+// GeneratePairingSecret returns a fresh, cryptographically random
+// pairing secret suitable for Config.PairingSecret: 32 bytes from
+// crypto/rand, hex-encoded (64 hex characters). Decision S2 of Flow
+// 004 — the canonical way to produce a value Validate accepts,
+// referenced by every error message Validate returns for a
+// malformed PairingSecret.
+//
+// Placed next to Validate because the two are a pair: Validate is the
+// gate that rejects a hand-typed or legacy value, and this is the only
+// way to produce a value that passes. A caller who generates the
+// secret here is guaranteed to satisfy both the "not empty" and the
+// "decodes to at least 32 bytes" rules without parsing the error text
+// of the rule into their own code.
+func GeneratePairingSecret() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("transport: GeneratePairingSecret: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
 }

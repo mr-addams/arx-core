@@ -33,11 +33,19 @@ import (
 )
 
 func main() {
+    secret, err := transport.GeneratePairingSecret()
+    if err != nil {
+        log.Fatalf("transport.GeneratePairingSecret: %v", err)
+    }
+
     cfg := transport.Config{
         Enabled:        true,
         IdentityPath:   "/etc/arx-core/node.key",
         KnownNodesPath: "/etc/arx-core/known-nodes",
         Listen:         "0.0.0.0:4097",
+        // Required at Enabled=true regardless of Peers: the listener can accept
+        // first-contact dials even when this node has no configured outbound peers.
+        PairingSecret: secret,
     }
 
     tr, err := transport.New(cfg)
@@ -70,6 +78,9 @@ cfg := transport.Config{
     IdentityPath:   "/etc/arx-core/node.key",
     KnownNodesPath: "/etc/arx-core/known-nodes",
     Listen:         "0.0.0.0:4097",
+    // Use the same generated hex value on every node in the mesh. It is
+    // required at Enabled=true regardless of whether Peers is populated.
+    PairingSecret: "...",
     Peers: []transport.PeerConfig{
         {
             Host:        "peer-1.example.net:4097",
@@ -235,7 +246,7 @@ chain and the transport package. Key fields:
 | `Listen` | `string` | when enabled | `127.0.0.1:4097` | QUIC bind address. Overridden by env `ARXSENTINEL_TRANSPORT_LISTEN`. |
 | `KnownNodesPath` | `string` | when enabled | — | Path to the TOFU known-nodes file (fingerprint-keyed since Flow 006). See [OPERATIONS.md](OPERATIONS.md) for the format. |
 | `Peers` | `[]PeerConfig` | — | `[]` | Config-level peer roster. Each entry has `Host` (required) and `Fingerprint` (empty = TOFU on first contact). |
-| `PairingSecret` | `string` | when `Peers` non-empty | — | Flow 006 mesh-wide admission secret. Required by `Validate()` once any peer is configured. See [OPERATIONS.md §1](OPERATIONS.md#pairing-secret-provisioning-flow-006). |
+| `PairingSecret` | `string` | when `Enabled=true` | — | Flow 006 mesh-wide admission secret. Required regardless of `Peers` at `Enabled=true`; must be valid hex decoding to at least 32 bytes, preferably produced by `GeneratePairingSecret()`. See [OPERATIONS.md §1](OPERATIONS.md#pairing-secret-provisioning-flow-006). |
 | `RateLimit` | `RateLimitConfig` | — | zero value (off) | Flow 006 two-tier connection-rate limiting. See [OPERATIONS.md §7](OPERATIONS.md#7-connection-rate-limiting-flow-006-decision-4). |
 
 `MaxAttemptsPerWindow > 0` requires both `Window` and `CooldownDuration` to be set (> 0) — `Config.Validate()` rejects a config that enables rate limiting without them (Decision H9 of Flow 004).

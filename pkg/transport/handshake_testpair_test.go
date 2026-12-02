@@ -167,8 +167,10 @@ func TestUnknownPeerWithWrongPairingSecretRejectedAndNotPinned(t *testing.T) {
 
 	// Deliberate mismatch: the client uses a pairing secret that does not
 	// match the mesh, so its HMAC tag cannot satisfy the server's check.
+	// The value must still pass Validate: valid hex decoding to 32 bytes,
+	// but intentionally different from testPairingSecret.
 	clientCfg := validConfig(t, clientDir)
-	clientCfg.PairingSecret = "wrong-secret-does-not-match-mesh"
+	clientCfg.PairingSecret = "0000000000000000000000000000000000000000000000000000000000000000"
 	clientTr, err := New(clientCfg)
 	require.NoError(t, err, "New(client)")
 

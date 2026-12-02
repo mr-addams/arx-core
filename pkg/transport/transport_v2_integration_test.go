@@ -63,7 +63,7 @@ func TestSendToPeerRedialAfterPeerComesUp(t *testing.T) {
 		// PairingSecret (Flow 006 Decision 2): required by Validate when
 		// Peers is non-empty, and must match B's value below for the
 		// mutual challenge's pairing-HMAC leg to succeed.
-		PairingSecret: "redial-test-pairing-secret",
+		PairingSecret: testPairingSecret,
 	}
 	trA, err := New(cfgA)
 	if err != nil {
@@ -128,7 +128,7 @@ func TestSendToPeerRedialAfterPeerComesUp(t *testing.T) {
 		Listen:         bAddr,
 		// Must match A's PairingSecret above — mesh-wide, not per-peer
 		// (Flow 006 Decision 2).
-		PairingSecret: "redial-test-pairing-secret",
+		PairingSecret: testPairingSecret,
 	}
 	trB, err := New(cfgB)
 	if err != nil {

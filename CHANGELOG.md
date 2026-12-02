@@ -22,6 +22,12 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
 
 ### Changed
 
+- pkg/transport: `Config.Validate` now requires `PairingSecret` at
+  `Enabled=true` regardless of `Peers`, and rejects non-hex or hex values that
+  decode to fewer than 32 bytes — **breaking** (Task P7, Decision S2). A value
+  that previously passed as a non-empty string now fails validation at config
+  load; `GeneratePairingSecret()` produces the canonical compliant 64-character
+  lowercase-hex value.
 - pkg/transport: `Run` now waits for all peer goroutines to exit before returning (previously returned immediately on ctx cancellation) — a visible shutdown-latency change, not a breaking API change (Decision 2 of Flow 004).
 - pkg/transport: `Config.Validate` now rejects a `RateLimit` config
   with `MaxAttemptsPerWindow > 0` but a zero `Window` or

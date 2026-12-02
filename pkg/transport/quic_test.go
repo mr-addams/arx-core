@@ -207,6 +207,16 @@ import (
 	pb "github.com/mr-addams/arx-core/pkg/transport/proto"
 )
 
+// testPairingSecret is the package-wide test pairing secret. Decision S2
+// of Flow 004 requires Config.PairingSecret to be a hex string decoding
+// to at least 32 bytes, so the test value has to look like what
+// GeneratePairingSecret produces — the previous prose-shaped literal was
+// rejected by Validate once the hex/32-byte rule landed. Hoisted to
+// package level because validConfig is shared by every test in this
+// package (handshake, security-callback, rate-limit tests all build a
+// Transport through it), so one value here is one value everywhere.
+const testPairingSecret = "9fd2e4db0e84ba86e26140bb776bbf9f1be9a87c218c457421c60e7b170f0e02"
+
 // validConfig returns a Config pointing at paths under dir that
 // satisfy all Q1 validation rules.
 //
@@ -222,13 +232,14 @@ func validConfig(t *testing.T, dir string) Config {
 		IdentityPath:   filepath.Join(dir, "node.key"),
 		Listen:         "127.0.0.1:0", // 0 = "let the OS pick", used by Q3 loopback tests
 		KnownNodesPath: filepath.Join(dir, "known-nodes"),
-		// PairingSecret is required when Enabled=true && len(Peers)>0.
+		// PairingSecret is required whenever Enabled=true, regardless of
+		// Peers (Decision S2 of Flow 004).
 		// Tests set an empty Peers, but validConfig sets this for the
 		// mutual-challenge end-to-end tests to work (their Dial call
 		// invokes runMutualChallenge which needs a pairing secret to
 		// gate first contact). Flow 006 Decision 2 requires it to be
 		// identical mesh-wide; this test value is arbitrary but fixed.
-		PairingSecret: "q4-test-mesh-pairing-secret",
+		PairingSecret: testPairingSecret,
 		// Peers intentionally left nil — R1 owns the conversion
 		// to runtime Peer; Q1 only stores the slice.
 	}
@@ -2110,6 +2121,10 @@ func TestRunEnabledButMissingListenErrors(t *testing.T) {
 		IdentityPath:   filepath.Join(dir, "node.key"),
 		KnownNodesPath: filepath.Join(dir, "known-nodes"),
 		Listen:         "127.0.0.1:0",
+		// Decision S2: New validates the secret before Run reaches the
+		// post-construction listen check. The fixture must be otherwise valid,
+		// so the asserted failure remains the cleared listen field.
+		PairingSecret: testPairingSecret,
 	}
 
 	tr, err := New(cfg)
@@ -2157,6 +2172,10 @@ func TestRunEnabledInvokesListenAndBlocksUntilCancel(t *testing.T) {
 		IdentityPath:   filepath.Join(dir, "node.key"),
 		KnownNodesPath: filepath.Join(dir, "known-nodes"),
 		Listen:         "127.0.0.1:0", // OS-picked port
+		// Decision S2 makes this fixture valid only if the secret is present.
+		// The test itself verifies listener construction and cancellation, not
+		// secret validation, so the shared valid constant keeps it focused.
+		PairingSecret: testPairingSecret,
 	}
 
 	tr, err := New(cfg)
