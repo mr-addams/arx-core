@@ -250,6 +250,29 @@ func TestKnownNodesLoadTwoFieldFormat(t *testing.T) {
 		"the host field must be stored verbatim from a 2-field line")
 }
 
+// TestKnownNodesLoadToleratesCRLF proves that a known-nodes file with
+// CRLF line endings (as a Windows editor or ops tool might produce)
+// loads identically to one with LF endings. strings.TrimSpace already
+// strips a trailing \r along with other whitespace, so the parser
+// tolerates CRLF without any special-case code — this test pins that
+// property so a future refactor of load() cannot silently reintroduce
+// a line/trimmed split that breaks it.
+func TestKnownNodesLoadToleratesCRLF(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "known-nodes")
+	contents := "sha256:9999999999999999999999999999999999999999999999999999999999999999|some.host:1234\r\n"
+	require.NoError(t, os.WriteFile(path, []byte(contents), 0o600),
+		"sanity: precondition file must be written")
+
+	kn := NewKnownNodes(path)
+	require.NotNil(t, kn)
+	assert.Len(t, kn.entries, 1,
+		"a single CRLF-terminated 2-field data line must produce exactly one entry")
+	rec, ok := kn.entries["sha256:9999999999999999999999999999999999999999999999999999999999999999"]
+	require.True(t, ok, "the fingerprint must be present as the map key")
+	assert.Equal(t, "some.host:1234", rec.Host,
+		"the host field must be stored verbatim, with no trailing \\r")
+}
+
 // TestKnownNodesLoadFlow006FourFieldFormatIgnoresSecrets verifies the legacy
 // Flow 006 4-field format still Loads (backward compatibility) and that the
 // two pairing-secret slots are IGNORED — they are not stored anywhere. RA7
