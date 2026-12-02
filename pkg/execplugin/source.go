@@ -40,7 +40,7 @@ import (
 // ExecSource creates a fresh ManagedProcess on each Run() — allows clean restart.
 type ExecSource struct {
 	execPath  string       // Internal — plugin binary path. Consumer: Run
-	linesRead atomic.Int64 // Internal — lines successfully parsed. Consumer: Stats
+	linesRead atomic.Int64 // Internal — lines received from the plugin, before parsing. Consumer: Stats
 	parseErrs atomic.Int64 // Internal — JSON parse failures. Consumer: Stats
 	dropped   atomic.Int64 // Internal — entries dropped due to full output channel. Consumer: Stats (H2)
 }
@@ -121,6 +121,9 @@ func (s *ExecSource) Run(ctx context.Context, out chan<- *plugin.Event) error {
 				return
 			}
 
+			// LinesRead counts every line received from the plugin, once per line,
+			// BEFORE parsing — so a line that fails JSON unmarshal still counts.
+			s.linesRead.Add(1)
 			var se SourceEntry
 			if jerr := json.Unmarshal(line, &se); jerr != nil {
 				s.parseErrs.Add(1)
@@ -128,7 +131,6 @@ func (s *ExecSource) Run(ctx context.Context, out chan<- *plugin.Event) error {
 			}
 
 			entry := logEntryFromJSON(se.Entry)
-			s.linesRead.Add(1)
 			// Wrap into a generic *plugin.Event for the runtime contract.
 			event := parser.WrapLogEntry(entry, plugin.Envelope{
 				Source:     entry.RemoteAddr,

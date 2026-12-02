@@ -72,3 +72,10 @@ func (b *Broker) Serve(ctx context.Context, listenAddr, tlsCert, tlsKey string) 
 func (b *Broker) Close() error {
 	return nil
 }
+
+// received reports 0: the stub broker never processes packets, so
+// BrokerSource.Stats().LinesRead is always 0 in default builds.
+func (b *Broker) received() int64 {
+	_ = b
+	return 0
+}

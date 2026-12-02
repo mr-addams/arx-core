@@ -102,7 +102,10 @@ func (s *FileSource) Run(ctx context.Context, out chan<- *plugin.Event) error {
 		entry, ok := s.parser.Parse(line)
 		if !ok {
 			s.parseErrors.Add(1)
-			s.logFn("PARSER", fmt.Sprintf("file source %s: skipping malformed line: %.80s", s.path, line), "debug")
+			// WHY %.80q not %.80s: the line is attacker-controlled input. %q quotes
+			// and escapes control bytes (e.g. 0x1b ANSI escapes) so they cannot forge
+			// log output; precision .80 bounds the message length.
+			s.logFn("PARSER", fmt.Sprintf("file source %s: skipping malformed line: %.80q", s.path, line), "debug")
 			continue
 		}
 		ev := parser.WrapLogEntry(entry, plugin.Envelope{

@@ -348,14 +348,30 @@ func TestMQTTClient_ExternalBroker_PublishProducesEvent(t *testing.T) {
 	}
 
 	// Stats contract: Dropped is hard-wired to 0 (Decision 7 — block,
-	// not drop). LinesRead is documented in sourceCounters but
-	// currently not wired in client.go (the OnPublishReceived
-	// callback calls emitClientEvent, which does not increment the
-	// counter). The contract we DO assert is the Dropped invariant;
-	// a follow-up task that wires LinesRead should add a positive
-	// assertion here. Asserting non-stale counters keeps the test
-	// useful as a canary for accidental counter regressions.
-	stats := src.Stats()
+	// not drop). LinesRead counts PUBLISH packets received from the
+	// broker — the OnPublishReceived callback now increments
+	// Client.received before emitClientEvent, so after we have
+	// received this one event the source must report LinesRead == 1.
+	// Poll briefly: the increment races the event delivery, so allow
+	// a short window for the counter to catch up.
+	var stats plugin.SourceStats
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		stats = src.Stats()
+		if stats.LinesRead >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if stats.LinesRead != 1 {
+		t.Errorf("Stats().LinesRead = %d, want 1 (one PUBLISH received)", stats.LinesRead)
+	}
+	if stats.ParseErrors != 0 {
+		t.Errorf("Stats().ParseErrors = %d, want 0", stats.ParseErrors)
+	}
 	if stats.Dropped != 0 {
 		t.Errorf("Stats().Dropped = %d, want 0 (Decision 7: block, not drop)", stats.Dropped)
 	}

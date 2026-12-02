@@ -2029,13 +2029,14 @@ func TestRunDisabledCreatesNoGoroutine(t *testing.T) {
 
 	after := runtimeNumGoroutine()
 
-	delta := after - before
-	if delta < 0 {
-		delta = -delta
-	}
-	if delta > 2 {
+	// runtime.NumGoroutine is process-wide: goroutines from earlier
+	// tests exiting make the count go DOWN, which must NOT count as a
+	// failure. Only growth (after > before) indicates a goroutine the
+	// disabled path actually spawned, so we compare the raw delta, not
+	// its absolute value.
+	if after-before > 2 {
 		t.Errorf("Run(disabled) created %d new goroutines (before=%d, after=%d); D21 promise says zero",
-			delta, before, after)
+			after-before, before, after)
 	}
 }
 

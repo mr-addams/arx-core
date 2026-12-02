@@ -46,7 +46,12 @@ import (
 // The engine reads Action.Payload.Envelope.Level for metrics; concrete
 // payload-shape concerns live with the plugin that produced it.
 type Action struct {
-	Skip    bool
+	// Skip=true drops the line further down the pipeline (filter/gate semantics);
+	// Skip=false lets the line proceed as-is.
+	Skip bool
+	// Payload != nil publishes the event to all Sinks (after the final stage);
+	// Payload == nil means the line passed through as ordinary traffic, no events.
+	// Phase 2.2: *plugin.Event; the engine reads Payload.Envelope.Level for metrics.
 	Payload *plugin.Event
 }
 
@@ -55,11 +60,16 @@ type Action struct {
 // EventContext — auxiliary fields describing where in the pipeline the line currently is.
 // LineProcessor receives this as a parameter and uses it for metrics/logs.
 type EventContext struct {
-	StreamName   string
+	// StreamName is the stream this line belongs to.
+	StreamName string
+	// PipelineName is the pipeline this line is running through.
 	PipelineName string
-	SourceName   string
-	SourceType   string
-	PipelineIdx  int
+	// SourceName is the name of the source that produced the line.
+	SourceName string
+	// SourceType is the type of the source that produced the line (e.g. "stdin", "http").
+	SourceType string
+	// PipelineIdx is the index of this pipeline within its stream.
+	PipelineIdx int
 }
 
 // ++++++++++++++++++++++++++ ProcessorState — opaque pipeline state ++++++++++++++++++
@@ -135,9 +145,14 @@ type LogFn func(tag, msg, level string)
 //   - MetricsCallbacks — struct below; Core-runtime calls ONLY these callbacks
 //     (if they are not nil), even if Product puts something else of its own into SharedResources.
 type SharedResources struct {
+	// BlocklistManager is an opaque, product-owned handle (nil-safe). Core-runtime does not touch it.
 	BlocklistManager any
-	ChainChecker     any
-	WarningsWriter   any
+	// ChainChecker is an opaque, product-owned handle for proxy-chain checks (nil-safe). Core-runtime does not touch it.
+	ChainChecker any
+	// WarningsWriter is an opaque, product-owned handle for emitting warnings (nil-safe). Core-runtime does not touch it.
+	WarningsWriter any
+	// MetricsCallbacks is the set of nil-safe runtime callbacks Core-runtime invokes at key points of line processing.
+	// Core-runtime calls ONLY these callbacks (if non-nil), even if Product stores other things here.
 	MetricsCallbacks *MetricsCallbacks
 }
 
@@ -145,11 +160,28 @@ type SharedResources struct {
 
 // MetricsCallbacks — a set of callbacks that Core-runtime invokes at key
 // points of line processing.
+//
+// RecordLine, RecordThreat and RecordOutputEvent run in the pipeline
+// goroutine; UpdateGauges and UpdateSourceStats run in the stats goroutine,
+// concurrently with the pipeline goroutine, so implementations must be
+// concurrency-safe. (RecordDetectorHit is called by the product.)
 type MetricsCallbacks struct {
-	RecordLine        func(streamName, pipelineName, sourceName, sourceType string)
-	RecordThreat      func(streamName, pipelineName, level string)
-	RecordInputLine   func(streamName, pipelineName, sourceName, sourceType string)
+	// RecordLine is invoked for each line processed by the pipeline; runs in the pipeline goroutine.
+	RecordLine func(streamName, pipelineName, sourceName, sourceType string)
+	// RecordThreat is invoked for every non-nil Action.Payload with its Level, whatever the level; runs in the pipeline goroutine.
+	RecordThreat func(streamName, pipelineName, level string)
+	// RecordInputLine is reserved for future stages. Not called by the engine.
+	RecordInputLine func(streamName, pipelineName, sourceName, sourceType string)
+	// RecordDetectorHit is invoked when a detector matches. Called by the product, not the engine.
 	RecordDetectorHit func(streamName, pipelineName, moduleName string)
+	// RecordOutputEvent is invoked when an event is written to a sink; runs in the pipeline goroutine.
 	RecordOutputEvent func(streamName, pipelineName, sinkName string)
-	UpdateGauges      func(streamName, pipelineName string, trackedIPs, suspicious int64)
+	// UpdateGauges gets the pipeline's processed line count and THREAT event
+	// count, both cumulative since the pipeline started. It is never a number
+	// of tracked IPs: trackers belong to the product, not to core-runtime.
+	UpdateGauges func(streamName, pipelineName string, processed, events int64)
+	// UpdateSourceStats gets the cumulative counters of one source, called once
+	// per source per stats report. Totals do not go backwards when a source's
+	// own counters restart from zero (e.g. after a SIGHUP reload).
+	UpdateSourceStats func(streamName, pipelineName, sourceName string, stats plugin.SourceStats)
 }

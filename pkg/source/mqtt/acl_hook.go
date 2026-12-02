@@ -157,6 +157,14 @@ type aclHook struct {
 	// hook returns ctx.Err() to the broker so the packet is dropped
 	// rather than blocking forever.
 	ctx context.Context
+
+	// received counts PUBLISH/LWT packets the broker processed — the
+	// single source of truth for Stats().LinesRead. Incremented once
+	// at the start of emit (before the blocking send) so a message
+	// counts even if the downstream send is interrupted by shutdown
+	// (the ctx.Done() arm returns ctx.Err() without delivering). Read
+	// via Broker.received() from the source's Stats().
+	received atomic.Int64
 }
 
 // newACLHook constructs the hook. The caller (NewBroker) is responsible for
@@ -457,6 +465,10 @@ func (h *aclHook) emit(ev *plugin.Event) error {
 	if h.out == nil {
 		return errors.New("mqtt: aclHook.emit called without an output channel")
 	}
+	// Count the received packet before the blocking send so it counts
+	// even if the downstream send is interrupted by shutdown (the
+	// ctx.Done() arm returns ctx.Err() without delivering).
+	h.received.Add(1)
 	select {
 	case h.out <- ev:
 		return nil

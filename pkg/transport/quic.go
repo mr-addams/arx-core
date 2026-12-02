@@ -1214,23 +1214,28 @@ func (t *Transport) Run(ctx context.Context) error {
 		t.heartbeatLoop(ctx)
 	}()
 
-	// Block until ctx is cancelled. On cancel, return
-	// nil: the accept loop and peer goroutines will
-	// observe ctx.Done() on their next iteration and
-	// exit cleanly. We do not Wait() for the accept-
-	// loop goroutine because the listener's own
-	// ctx-cancel path closes the underlying socket
-	// and the loop returns; joining would just be
-	// ceremony.
+	// Block until ctx is cancelled, then wait for acceptDone before
+	// returning: acceptLoop defers t.connWG.Wait() internally, so
+	// acceptDone only closes after every handleAcceptedConn goroutine
+	// (which writes the known-nodes file through runMutualChallenge) has
+	// actually returned — not merely "observed ctx.Done() on its next
+	// iteration". Without this wait, Run could return to its caller while
+	// an inbound handshake is still mid-write, which is exactly the gap a
+	// dev-branch fix (merged upstream while this flow was in progress)
+	// closed; adopted here rather than re-introduced as a second,
+	// divergent fix.
 	//
-	// HP-B1 (Decision 2 of Flow 004): the deferred shutdown block does join the
-	// peer goroutines, so this return is not "Run finished" but "every peer has
-	// returned". The join happens after the cancel loop, which is what a peer
-	// parked in a long dial needs to exit: peer.run checks ctx at its
-	// send/read/accept branches, so the blocked-dial test must observe this
-	// return within the peer's own dial timeout — shutdown latency here is
-	// bounded by handshakeTimeout / sleepBackoff, NOT by an empty return.
+	// HP-B1 (Decision 2 of Flow 004): the deferred shutdown block joins the
+	// peer goroutines (and, via the peerWG.Add above, the heartbeat one), so
+	// this return is not "Run finished" but "every peer, plus the heartbeat
+	// sender, plus every accepted connection, has returned". The join
+	// happens after the cancel loop, which is what a peer parked in a long
+	// dial needs to exit: peer.run checks ctx at its send/read/accept
+	// branches, so the blocked-dial test must observe this return within
+	// the peer's own dial timeout — shutdown latency here is bounded by
+	// handshakeTimeout / sleepBackoff, NOT by an empty return.
 	<-ctx.Done()
+	<-acceptDone
 	return nil
 }
 
@@ -3130,6 +3135,15 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 		}
 	}
 	if firstErr != nil {
+		// Our own shutdown (ctx cancelled) is not an operator-
+		// relevant failure: do not log the "signed challenge FAILED"
+		// alert nor fire OnSecurityEvent for it. The conn is
+		// already closed by the AfterFunc at the top of this function,
+		// so just return the error and let the caller
+		// (handleAcceptedConn / Dial) do its own cleanup.
+		if ctx.Err() != nil {
+			return nil, firstErr
+		}
 		// D23 §4 operator alert: the signed-challenge
 		// engine returned a failure. The "what" is the
 		// underlying error (signature verification
@@ -3344,10 +3358,9 @@ func runChallengeOutbound(
 // runChallengeOutbound when we read and verify the
 // peer's response.
 //
-// ourProof is the single pairing secret we prove knowledge of — Decision
-// 2's mesh-wide secret on first contact, or Decision 3's
-// PairingSecretCurrent for a returning peer (see runMutualChallenge's doc
-// comment for how the caller resolves this value).
+// ourProof is the single pairing secret we prove knowledge of —
+// Config.PairingSecret, the same mesh-wide value on every call (see
+// runMutualChallenge's doc comment for how the caller resolves this value).
 func runChallengeInbound(
 	ctx context.Context,
 	conn *quic.Conn,
@@ -3452,6 +3465,9 @@ type errFingerprintCrossCheck struct {
 	presented string // actually presented by the peer during this handshake
 }
 
+// Error returns the human-readable fingerprint cross-check mismatch,
+// including both the config-supplied and pinned fingerprints so the
+// operator can spot a typo or rotation drift without grepping logs.
 func (e errFingerprintCrossCheck) Error() string {
 	return fmt.Sprintf("fingerprint cross-check mismatch for %q: config=%s, presented=%s",
 		e.host, e.expected, e.presented)

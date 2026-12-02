@@ -462,3 +462,123 @@ func TestClient_NewClient_InvalidBrokerURL(t *testing.T) {
 		t.Errorf("NewClient(bad url) error = %q, want a message containing %q", err.Error(), "mqtt:")
 	}
 }
+
+// TestClient_HandleMessage_CountsReceived verifies that Client.handleMessage
+// increments Client.received once per non-nil packet and never for a nil
+// packet. Client.received is the source of truth for Stats().LinesRead on
+// the client side.
+func TestClient_HandleMessage_CountsReceived(t *testing.T) {
+	t.Parallel()
+
+	out := make(chan *plugin.Event, 1)
+	// emitClientEvent does a blocking send to out; a concurrent drainer
+	// keeps handleMessage from parking on the 2nd publish so the counter
+	// assertion runs (the send itself is covered by TestEmitClientEvent_*).
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-out:
+			case <-stop:
+				return
+			}
+		}
+	}()
+	defer close(stop)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := &Client{ctx: ctx, out: out, cfg: &parsedConfig{clientID: "c"}}
+
+	// Two non-nil publishes, one nil packet.
+	c.handleMessage(paho.PublishReceived{Packet: &paho.Publish{Topic: "t1", Payload: []byte("1")}})
+	c.handleMessage(paho.PublishReceived{Packet: &paho.Publish{Topic: "t2", Payload: []byte("2")}})
+	c.handleMessage(paho.PublishReceived{Packet: nil})
+
+	if got := c.received.Load(); got != 2 {
+		t.Errorf("Client.received = %d, want 2 (two non-nil packets, one nil ignored)", got)
+	}
+}
+
+// TestClientSource_Stats_ReportsReceived verifies that a clientSource with a
+// stored *Client reports LinesRead from Client.received, and ParseErrors /
+// Dropped stay 0.
+func TestClientSource_Stats_ReportsReceived(t *testing.T) {
+	t.Parallel()
+
+	out := make(chan *plugin.Event, 1)
+	// Concurrent drainer: emitClientEvent blocks on a full out, so without
+	// a reader the 2nd handleMessage would park and the test would hang.
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-out:
+			case <-stop:
+				return
+			}
+		}
+	}()
+	defer close(stop)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := &Client{ctx: ctx, out: out, cfg: &parsedConfig{clientID: "c"}}
+	c.handleMessage(paho.PublishReceived{Packet: &paho.Publish{Topic: "t1", Payload: []byte("1")}})
+	c.handleMessage(paho.PublishReceived{Packet: &paho.Publish{Topic: "t2", Payload: []byte("2")}})
+
+	src := newValidClientSource(t)
+	src.client.Store(c)
+
+	stats := src.Stats()
+	if stats.LinesRead != 2 {
+		t.Errorf("Stats().LinesRead = %d, want 2 (from Client.received)", stats.LinesRead)
+	}
+	if stats.ParseErrors != 0 {
+		t.Errorf("Stats().ParseErrors = %d, want 0", stats.ParseErrors)
+	}
+	if stats.Dropped != 0 {
+		t.Errorf("Stats().Dropped = %d, want 0", stats.Dropped)
+	}
+}
+
+// TestClientSource_Stats_FreshSourceIsZero verifies a clientSource with no
+// stored client reports zero LinesRead (not a panic on nil).
+func TestClientSource_Stats_FreshSourceIsZero(t *testing.T) {
+	t.Parallel()
+
+	src := newValidClientSource(t)
+	if c := src.client.Load(); c != nil {
+		t.Fatalf("test precondition: src.client should be nil, got %T", c)
+	}
+	stats := src.Stats()
+	if stats.LinesRead != 0 {
+		t.Errorf("Stats().LinesRead = %d, want 0 on a fresh source", stats.LinesRead)
+	}
+}
+
+// TestClient_HandleMessage_CountsEvenOnShutdown verifies that a received
+// packet is counted even when the downstream send is interrupted by a
+// cancelled context (the Decision 7 escape hatch). The gauge reflects
+// "received from the broker", not "delivered downstream".
+func TestClient_HandleMessage_CountsEvenOnShutdown(t *testing.T) {
+	t.Parallel()
+
+	out := make(chan *plugin.Event, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// Fill the buffer so the next send cannot succeed, then cancel:
+	// the following emitClientEvent bails deterministically via
+	// ctx.Done() instead of delivering.
+	emitClientEvent(out, ctx, &paho.Publish{Topic: "fill", Payload: []byte("f")}, "c")
+	cancel()
+
+	c := &Client{ctx: ctx, out: out, cfg: &parsedConfig{clientID: "c"}}
+	c.handleMessage(paho.PublishReceived{Packet: &paho.Publish{Topic: "t", Payload: []byte("p")}})
+
+	if got := c.received.Load(); got != 1 {
+		t.Errorf("Client.received = %d, want 1 (counted even though the downstream send was interrupted by shutdown)", got)
+	}
+}

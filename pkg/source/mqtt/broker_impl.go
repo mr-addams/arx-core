@@ -317,6 +317,8 @@ func buildTLSConfig(tlsCert, tlsKey string) (*tls.Config, error) {
 // enough not to be noticeable on an operator-triggered shutdown.
 const closeGraceDelay = 75 * time.Millisecond
 
+// Close shuts the embedded broker down once and returns the cached close error.
+// Safe on a nil or never-built Broker.
 func (b *Broker) Close() error {
 	if b == nil || b.server == nil {
 		return nil
@@ -329,4 +331,15 @@ func (b *Broker) Close() error {
 		b.closeErr = b.server.Close()
 	})
 	return b.closeErr
+}
+
+// received reports the number of PUBLISH/LWT packets the broker has
+// processed — the source of truth for BrokerSource.Stats().LinesRead.
+// Returns 0 if the hook was never built (should not happen in a
+// functional with_mqtt_broker build, but keeps the read nil-safe).
+func (b *Broker) received() int64 {
+	if b == nil || b.hook == nil {
+		return 0
+	}
+	return b.hook.received.Load()
 }
