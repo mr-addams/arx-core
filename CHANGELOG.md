@@ -23,6 +23,12 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
 - pkg/transport: `Config.StrictPeerAllowlist` opt-in field — when true,
   every `Peers` entry must have a non-empty `Fingerprint` (Decision S9 of
   Flow 004).
+- pkg/transport: the accept side now enforces `StrictPeerAllowlist` in
+  `runMutualChallenge` — an inbound fingerprint absent from
+  `configuredPeerByFingerprint` is hard-rejected before either half of the
+  challenge runs, independent of whether the peer also knows the correct
+  `PairingSecret`. Emits `SecurityEventNotInAllowlist` (Decision S9 of
+  Flow 004).
 
 ### Changed
 

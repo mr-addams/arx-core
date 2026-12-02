@@ -63,6 +63,14 @@ const (
 	// in CooldownDuration. Hard-reject (the connection never reaches
 	// handleAcceptedConn / runMutualChallenge).
 	SecurityEventRateLimited
+
+	// SecurityEventNotInAllowlist fires when Config.StrictPeerAllowlist is
+	// true (Decision S9 of Flow 004) and an inbound peer's presented
+	// fingerprint matches no configuredPeerByFingerprint entry. Hard-reject,
+	// before either half of the mutual challenge runs — the peer is
+	// rejected on identity alone, independent of whether it also knows the
+	// pairing secret.
+	SecurityEventNotInAllowlist
 )
 
 // String returns a human-readable label for logging. Never returns an
@@ -77,6 +85,8 @@ func (r SecurityEventReason) String() string {
 		return "pinned_cross_check_mismatch"
 	case SecurityEventPeerAddressChanged:
 		return "peer_address_changed"
+	case SecurityEventNotInAllowlist:
+		return "not_in_allowlist"
 	case SecurityEventRateLimited:
 		return "rate_limited"
 	default:

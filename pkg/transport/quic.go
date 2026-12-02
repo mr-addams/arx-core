@@ -2852,6 +2852,28 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 
 	peerFingerprint := fingerprintOf(peerPub)
 
+	// Strict allowlist gate (AL3, Decision S9 of Flow 004): on the accept
+	// side only, with StrictPeerAllowlist=true, an unlisted fingerprint is
+	// rejected here — before either half of the challenge runs, and before
+	// the pairing-secret tag is ever checked. This is identity-only
+	// admission: a peer that knows the pairing secret but is not in the
+	// configured allowlist still does not get in. The dial side is
+	// unaffected (role == "client" here means we are the one dialing OUT —
+	// the allowlist is only meaningful for who is allowed to call IN).
+	if role == "server" && t.strictPeerAllowlist {
+		if _, ok := t.configuredPeerByFingerprint(peerFingerprint); !ok {
+			if t.logger != nil {
+				t.logger.Errorf("transport: %s: fingerprint %s not in StrictPeerAllowlist (Decision S9 hard-reject)", role, peerFingerprint)
+			}
+			t.emitSecurityEvent(SecurityEvent{
+				SourceAddr:  conn.RemoteAddr().String(),
+				Fingerprint: peerFingerprint,
+				Reason:      SecurityEventNotInAllowlist,
+			})
+			return nil, fmt.Errorf("transport: %s: fingerprint %s not in StrictPeerAllowlist", role, peerFingerprint)
+		}
+	}
+
 	// The v2 transcript (Decision S1 of Flow 004) is bound to this session's
 	// TLS exporter value, so both halves can rebuild byte-for-byte the same T
 	// without the peer telling them what T was. Getting it here (not inside

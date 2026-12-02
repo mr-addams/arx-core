@@ -993,3 +993,206 @@ func TestChallengeResponseIsNotRawNonceSignature(t *testing.T) {
 		t.Fatal("the server's response must NOT be a valid signature over the raw chosen bytes m — it signs the v2 transcript, not m directly")
 	}
 }
+
+// TestStrictAllowlistRejectsUnlistedFingerprintWithValidSecret is the AL3 NEG
+// test for Decision S9 of Flow 004: a dialing peer that knows the correct
+// PairingSecret but whose fingerprint is absent from the server's
+// StrictPeerAllowlist must still be hard-rejected — identity-only admission,
+// independent of pairing-secret knowledge (see runMutualChallenge's AL3 gate
+// comment in quic.go).
+//
+// Unlike the P4-P6 adversary tests above, this is not an adversary driving
+// the wire protocol by hand — the client is an entirely honest *Transport
+// running the real Dial path. The gate fires on the accept side before
+// either half of the challenge runs, so the honest client's own
+// runMutualChallenge("client", ...) observes the connection closing out from
+// under it and Dial returns an error — the same "hard-reject surfaces here"
+// behavior documented on Dial's call to runMutualChallenge.
+func TestStrictAllowlistRejectsUnlistedFingerprintWithValidSecret(t *testing.T) {
+	serverDir := t.TempDir()
+	clientDir := t.TempDir()
+
+	clientCfg := validConfig(t, clientDir)
+	clientTr, err := New(clientCfg)
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.Listen = "127.0.0.1:0"
+	serverCfg.StrictPeerAllowlist = true
+	// Peers intentionally does NOT include clientTr's fingerprint — this is
+	// the "unlisted" case under test. An empty-but-strict allowlist rejects
+	// every fingerprint.
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+	capture, cbs := newCapturingSecurityCallbacks()
+	serverTr.WithSecurityCallbacks(cbs)
+
+	listenCtx, cancelListen := context.WithCancel(context.Background())
+	listenErrCh := make(chan error, 1)
+	go func() {
+		listenErrCh <- serverTr.Listen(listenCtx)
+	}()
+	t.Cleanup(func() {
+		cancelListen()
+		<-listenErrCh
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	var addr string
+	for time.Now().Before(deadline) {
+		serverTr.listenerMu.Lock()
+		ln := serverTr.listener
+		serverTr.listenerMu.Unlock()
+		if ln != nil {
+			if udp, ok := ln.Addr().(*net.UDPAddr); ok {
+				addr = udp.String()
+				break
+			}
+			t.Fatalf("listener.Addr() is %T, want *net.UDPAddr", ln.Addr())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatal("server listener did not bind within 2s")
+	}
+
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDial()
+	conn, err := clientTr.Dial(dialCtx, PeerConfig{Host: addr})
+	if err == nil {
+		_ = conn.CloseWithError(0, "test cleanup")
+		t.Fatal("Dial to a server with StrictPeerAllowlist=true and an unlisted fingerprint must fail, got nil error")
+	}
+
+	capture.waitForReason(t, SecurityEventNotInAllowlist, 2*time.Second)
+}
+
+// TestStrictAllowlistAcceptsListedFingerprint is AL3's happy-path companion:
+// the same StrictPeerAllowlist=true server, but with the dialing client's
+// fingerprint present in Peers — the gate must let it through, and the
+// handshake completes normally.
+func TestStrictAllowlistAcceptsListedFingerprint(t *testing.T) {
+	serverDir := t.TempDir()
+	clientDir := t.TempDir()
+
+	clientCfg := validConfig(t, clientDir)
+	clientTr, err := New(clientCfg)
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+	clientFP := clientTr.Identity().Fingerprint()
+
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.Listen = "127.0.0.1:0"
+	serverCfg.StrictPeerAllowlist = true
+	serverCfg.Peers = []PeerConfig{{Host: "127.0.0.1:0", Fingerprint: clientFP}}
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+
+	listenCtx, cancelListen := context.WithCancel(context.Background())
+	listenErrCh := make(chan error, 1)
+	go func() {
+		listenErrCh <- serverTr.Listen(listenCtx)
+	}()
+	t.Cleanup(func() {
+		cancelListen()
+		<-listenErrCh
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	var addr string
+	for time.Now().Before(deadline) {
+		serverTr.listenerMu.Lock()
+		ln := serverTr.listener
+		serverTr.listenerMu.Unlock()
+		if ln != nil {
+			if udp, ok := ln.Addr().(*net.UDPAddr); ok {
+				addr = udp.String()
+				break
+			}
+			t.Fatalf("listener.Addr() is %T, want *net.UDPAddr", ln.Addr())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatal("server listener did not bind within 2s")
+	}
+
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDial()
+	conn, err := clientTr.Dial(dialCtx, PeerConfig{Host: addr})
+	if err != nil {
+		t.Fatalf("Dial to a server with StrictPeerAllowlist=true but a LISTED fingerprint must succeed: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "test cleanup") })
+}
+
+// TestNonStrictAcceptsUnlistedWithValidSecret is AL3's regression control:
+// with StrictPeerAllowlist left at its default (false), an unlisted
+// fingerprint that knows the correct PairingSecret must still be accepted —
+// Decision S9 only tightens behavior when the operator opts in. Without this
+// test, a bug that accidentally defaulted the gate to "on" would only be
+// caught by the two tests above looking "suspiciously both green" rather than
+// by an explicit assertion that the pre-S9 behavior survives untouched.
+func TestNonStrictAcceptsUnlistedWithValidSecret(t *testing.T) {
+	serverDir := t.TempDir()
+	clientDir := t.TempDir()
+
+	clientCfg := validConfig(t, clientDir)
+	clientTr, err := New(clientCfg)
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.Listen = "127.0.0.1:0"
+	// StrictPeerAllowlist left at its zero value (false) and Peers empty —
+	// this is the pre-S9 default behavior under test.
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+
+	listenCtx, cancelListen := context.WithCancel(context.Background())
+	listenErrCh := make(chan error, 1)
+	go func() {
+		listenErrCh <- serverTr.Listen(listenCtx)
+	}()
+	t.Cleanup(func() {
+		cancelListen()
+		<-listenErrCh
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	var addr string
+	for time.Now().Before(deadline) {
+		serverTr.listenerMu.Lock()
+		ln := serverTr.listener
+		serverTr.listenerMu.Unlock()
+		if ln != nil {
+			if udp, ok := ln.Addr().(*net.UDPAddr); ok {
+				addr = udp.String()
+				break
+			}
+			t.Fatalf("listener.Addr() is %T, want *net.UDPAddr", ln.Addr())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatal("server listener did not bind within 2s")
+	}
+
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDial()
+	conn, err := clientTr.Dial(dialCtx, PeerConfig{Host: addr})
+	if err != nil {
+		t.Fatalf("Dial to a non-strict server with an unlisted fingerprint must succeed: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "test cleanup") })
+}
