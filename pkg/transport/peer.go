@@ -293,7 +293,7 @@ type Peer struct {
 	// laneFor) must never contend with state-machine reads/writes
 	// (State(), setState()) — the two are logically independent
 	// concerns that happen to live on the same struct. peer.run is
-	// the only writer of these fields; SendToPeer (via laneFor) is
+	// the only writer of these fields; SendToPeer (via tryEnqueue) is
 	// the only other accessor.
 	sendMu sync.Mutex
 }
@@ -536,10 +536,12 @@ func (p *Peer) run(
 		// created lazily by laneFor on first use per queue_name
 		// (or the "" control/heartbeat lane) — there is nothing
 		// to pre-spawn here, unlike the old single-sendCh
-		// design. SendToPeer (via laneFor) checks lanes != nil
-		// under the same mutex — publishing conn/lanes/connCtx/
-		// connDbg together means SendToPeer never observes a
-		// half-set state.
+		// design. SendToPeer (via tryEnqueue) checks lanes != nil
+		// and enqueues inside the SAME sendMu critical section as this
+		// publish — publishing conn/lanes/connCtx/connDbg together
+		// means SendToPeer never observes a half-set state, and no
+		// enqueue can interleave between the publish and the first
+		// send (Decision 9 of Flow 004).
 		p.sendMu.Lock()
 		p.conn = conn
 		p.lanes = make(map[string]chan sendJob)
@@ -564,9 +566,17 @@ func (p *Peer) run(
 		// do not join them here for the same reason the
 		// original single-lane design did not: each lane's
 		// drain-and-return is bounded (fixed capacity, no
-		// new writer can appear once laneFor sees p.lanes ==
+		// new writer can appear once tryEnqueue sees p.lanes ==
 		// nil), and joining would add a synchronisation
 		// point with no correctness benefit.
+		//
+		// HP-B3 (Decision 9 of Flow 004): closing the lanes here is
+		// safe against a concurrent enqueue only because this block
+		// and tryEnqueue share sendMu for their whole critical
+		// section. If the enqueue happened outside the lock, a
+		// writer could still reach a channel that this block has
+		// already closed — the send-on-closed-channel panic Decision
+		// 9 describes.
 		p.sendMu.Lock()
 		for _, ch := range p.lanes {
 			close(ch)
@@ -602,6 +612,46 @@ func laneKeyForFrame(f *pb.Frame) string {
 	return ""
 }
 
+// getOrCreateLaneLocked returns the channel for laneKey, creating
+// it (and its sendLaneLoop goroutine) on first use. Caller MUST
+// hold sendMu and have already verified p.lanes != nil.
+func (p *Peer) getOrCreateLaneLocked(laneKey string) chan sendJob {
+	if ch, ok := p.lanes[laneKey]; ok {
+		return ch
+	}
+	ch := make(chan sendJob, sendBufferSize)
+	p.lanes[laneKey] = ch
+	go p.sendLaneLoop(p.connCtx, p.conn, ch, p.connDbg)
+	return ch
+}
+
+// tryEnqueue finds (or lazily creates) the lane for laneKey and
+// enqueues job on it, all inside ONE sendMu critical section
+// (Decision 9 of Flow 004 — BLOCKING fix for the send-on-closed-
+// channel race). Doing the enqueue outside this lock (the old
+// laneFor-then-send pattern) left a window where peer.run's
+// teardown could close the channel between laneFor returning and
+// the caller's send, panicking. Holding sendMu for both the
+// nil-check AND the non-blocking send makes the two outcomes
+// mutually exclusive: either this runs entirely before teardown
+// (channel is live, send succeeds or the lane is full) or entirely
+// after (p.lanes is already nil, returns ErrPeerUnavailable before
+// ever touching a channel that could be closed).
+func (p *Peer) tryEnqueue(laneKey string, job sendJob) error {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.lanes == nil {
+		return ErrPeerUnavailable
+	}
+	ch := p.getOrCreateLaneLocked(laneKey)
+	select {
+	case ch <- job:
+		return nil
+	default:
+		return ErrPeerBufferFull
+	}
+}
+
 // laneFor returns the buffered channel for laneKey on this Peer,
 // creating it (and its dedicated sendLaneLoop goroutine) on first use.
 // Returns ErrPeerUnavailable if the Peer has no live connection
@@ -612,19 +662,20 @@ func laneKeyForFrame(f *pb.Frame) string {
 // gets its own isolated lane the moment its first frame goes out —
 // no separate registration step, no coordination with peer.run beyond
 // what SendToPeer already does.
+//
+// HP-B3 (Decision 9 of Flow 004): laneFor is kept as a lookup-only
+// path — it is still what the lane-creation tests call, and it is the
+// shape a caller needs when it wants the channel WITHOUT enqueueing on
+// it. It is NOT the send path: production sends go through tryEnqueue,
+// because laneFor releases sendMu before its caller can send, which is
+// exactly the window Decision 9 closes.
 func (p *Peer) laneFor(laneKey string) (chan sendJob, error) {
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()
 	if p.lanes == nil {
 		return nil, ErrPeerUnavailable
 	}
-	if ch, ok := p.lanes[laneKey]; ok {
-		return ch, nil
-	}
-	ch := make(chan sendJob, sendBufferSize)
-	p.lanes[laneKey] = ch
-	go p.sendLaneLoop(p.connCtx, p.conn, ch, p.connDbg)
-	return ch, nil
+	return p.getOrCreateLaneLocked(laneKey), nil
 }
 
 // sendLaneLoop is the send-half worker goroutine for ONE lane on one

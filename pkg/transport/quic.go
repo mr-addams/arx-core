@@ -1311,7 +1311,7 @@ func (t *Transport) heartbeatLoop(ctx context.Context) {
 //
 // HP-B2: the lookup happens under rosterMu. This keeps the send path
 // safe while heartbeatLoop iterates a snapshot released before the
-// call; holding RLock across laneFor would reopen the deadlock
+// call; holding RLock across tryEnqueue would reopen the deadlock
 // prevented by Decision 11.
 func (t *Transport) SendToPeer(ctx context.Context, peerHost string, frame *pb.Frame) error {
 	t.rosterMu.RLock()
@@ -1326,22 +1326,24 @@ func (t *Transport) SendToPeer(ctx context.Context, peerHost string, frame *pb.F
 	}
 
 	// Look up (or lazily create) the lane for this frame's isolation
-	// key — an EventForward's queue_name, or the shared "" lane for
-	// everything else (Heartbeat, etc). Per-lane channels are the
-	// isolation fix: two TransportQueue instances targeting the same
-	// peer under different queue_names no longer share one buffer or
-	// one drain goroutine (see the lanes field doc on Peer and
-	// laneFor/sendLaneLoop in peer.go for the full rationale).
-	laneCh, err := p.laneFor(laneKeyForFrame(frame))
-	if err != nil {
-		return err
-	}
-
+	// key and enqueue the job on it in one go — an EventForward's
+	// queue_name, or the shared "" lane for everything else (Heartbeat,
+	// etc). Per-lane channels are the isolation fix: two TransportQueue
+	// instances targeting the same peer under different queue_names no
+	// longer share one buffer or one drain goroutine (see the lanes
+	// field doc on Peer and laneFor/sendLaneLoop in peer.go for the
+	// full rationale).
+	//
+	// HP-B3 (Decision 9 of Flow 004): the lookup and the send must
+	// happen inside the same sendMu critical section, which is why this
+	// goes through tryEnqueue instead of laneFor-then-send. Calling
+	// laneFor here would hand back a channel that peer.run's teardown
+	// could close before this function's send, panicking on
+	// send-on-closed-channel (the select's default branch does not
+	// protect against that — it only avoids blocking on a full lane).
 	job := sendJob{frame: frame, ackCh: make(chan error, 1)}
-	select {
-	case laneCh <- job:
-	default:
-		return ErrPeerBufferFull
+	if err := p.tryEnqueue(laneKeyForFrame(frame), job); err != nil {
+		return err
 	}
 
 	select {

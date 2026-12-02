@@ -45,4 +45,12 @@ Planned release: v0.10.1 — contains breaking changes (see DECISIONS V1 of Flow
 
 ### Fixed
 
+- pkg/transport: `SendToPeer` could send on a lane that `peer.run` had just
+  closed — the lane lookup and the send were not in the same `sendMu` critical
+  section, so a teardown between them panicked with "send on closed channel".
+  The lookup and the non-blocking enqueue are now atomic through the new
+  internal `(*Peer).tryEnqueue` (HP-B3, Decision 9 of Flow 004). The `select`
+  `default` branch never covered this: it only avoids blocking on a full lane,
+  not a closed one.
+
 ### Security
