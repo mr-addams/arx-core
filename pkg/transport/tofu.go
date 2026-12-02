@@ -304,10 +304,13 @@ func (kn *KnownNodes) Check(fingerprint string) (known bool) {
 	return known
 }
 
-// Pin records (or refreshes) a fingerprint's entry and persists it to disk
-// atomically. host is the peer's current network address — diagnostic
-// only, per the file header; it never blocks a Pin and never causes an
-// error.
+// pin is Pin's locked core: it mutates kn.entries and persists, but never
+// calls a callback — see Pin for why the callback must run after the lock
+// is released. addrChanged reports whether the informational address-change
+// path was taken, so the caller can decide whether to fire the callback.
+//
+// host is the peer's current network address — diagnostic only, per the file
+// header; it never blocks a pin and never causes an error.
 //
 // Three cases:
 //
@@ -321,14 +324,16 @@ func (kn *KnownNodes) Check(fingerprint string) (known bool) {
 //   - fingerprint IS in the store and host's IP differs from the recorded
 //     IP → the informational case (file header rationale: an address
 //     change is not a trust decision, ephemeral source ports on the accept
-//     side would make a full host:port comparison pure noise). fires
-//     secCB (may be nil; Decision 5's SecurityCallbacks, nil-safe) with
-//     PeerAddressChanged, updates the record's Host, and persists. Still
-//     returns nil — this is never a rejection.
+//     side would make a full host:port comparison pure noise). Reports
+//     addrChanged, updates the record's Host, and persists. Still returns
+//     nil — this is never a rejection.
 //
-// secCB may be nil (Transport with no SecurityCallbacks configured); Pin
-// guards every call with a nil check.
-func (kn *KnownNodes) Pin(host, fingerprint string, secCB *SecurityCallbacks) error {
+// Change (EV2, Decision S8): extracted from Pin, which now owns the
+// callback. pin must stay callback-free: a product implementation of
+// OnSecurityEvent that re-enters KnownNodes (calling Check to look up the
+// fingerprint it was notified about is a natural pattern) would deadlock,
+// because sync.RWMutex is not reentrant in either direction.
+func (kn *KnownNodes) pin(host, fingerprint string) (addrChanged bool, err error) {
 	kn.mu.Lock()
 	defer kn.mu.Unlock()
 
@@ -339,38 +344,58 @@ func (kn *KnownNodes) Pin(host, fingerprint string, secCB *SecurityCallbacks) er
 		kn.entries[fingerprint] = rec
 		if err := kn.saveLocked(); err != nil {
 			delete(kn.entries, fingerprint)
-			return err
+			return false, err
 		}
-		return nil
+		return false, nil
 	}
 
 	if sameIP(existing.Host, host) {
 		// Idempotent re-pin: same peer, same address (port churn aside).
 		// Do not write to disk, do not mutate the in-memory map.
-		return nil
+		return false, nil
 	}
 
 	// Informational address-change path. Never a rejection.
-	//
-	// EV1 (Decision S8): this site calls the callback directly instead of
-	// going through Transport.emitSecurityEvent, because Pin is a method of
-	// *KnownNodes and has no Transport receiver to reach the single emission
-	// point. The call is synchronous under kn.mu from a controlled site, so
-	// the recover guard is not needed here — it is added only in
-	// emitSecurityEvent (EV1 scope). Argument changed to SecurityEvent.
-	if secCB != nil && secCB.OnSecurityEvent != nil {
-		secCB.OnSecurityEvent(SecurityEvent{
-			SourceAddr:  host,
-			Fingerprint: fingerprint,
-			Reason:      SecurityEventPeerAddressChanged,
-		})
-	}
 	prior := existing
 	existing.Host = host
 	kn.entries[fingerprint] = existing
 	if err := kn.saveLocked(); err != nil {
 		kn.entries[fingerprint] = prior
+		return false, err
+	}
+	return true, nil
+}
+
+// Pin records (or refreshes) a fingerprint's entry and persists it to disk
+// atomically, then — OUTSIDE kn.mu — fires secCB if the informational
+// address-change path was taken (Decision S8 of Flow 004: a callback that
+// re-enters KnownNodes, e.g. calling Check, must not deadlock against Pin's
+// own lock). See pin for the locked core logic; this wrapper's only job is
+// the unlock-then-callback ordering.
+//
+// secCB may be nil (Transport with no SecurityCallbacks configured); Pin
+// guards every call with a nil check.
+//
+// EV1 (Decision S8): this site calls the callback directly instead of going
+// through Transport.emitSecurityEvent, because Pin is a method of
+// *KnownNodes and has no Transport receiver to reach the single emission
+// point. The recover guard is not needed here — it is added only in
+// emitSecurityEvent (EV1 scope). Argument is SecurityEvent (EV1).
+//
+// Change (EV2, Decision S8): the callback moved out of the locked section —
+// it now runs only after a successful persist, so a failed save no longer
+// reports an event for a change that was rolled back.
+func (kn *KnownNodes) Pin(host, fingerprint string, secCB *SecurityCallbacks) error {
+	addrChanged, err := kn.pin(host, fingerprint)
+	if err != nil {
 		return err
+	}
+	if addrChanged && secCB != nil && secCB.OnSecurityEvent != nil {
+		secCB.OnSecurityEvent(SecurityEvent{
+			SourceAddr:  host,
+			Fingerprint: fingerprint,
+			Reason:      SecurityEventPeerAddressChanged,
+		})
 	}
 	return nil
 }
@@ -393,11 +418,13 @@ func sameIP(a, b string) bool {
 	return aHost == bHost
 }
 
-// saveLocked is the on-disk persistence primitive used by Save and Pin.
+// saveLocked is the on-disk persistence primitive used by Save and pin.
 // It must be called with mu already held: by RLock from Save (read-locked
 // iterators are safe because nothing mutates the map during the call), and
-// by Lock from Pin (which mutates the map under the write lock, and the
-// persist step is part of the same atomic operation).
+// by Lock from pin (which mutates the map under the write lock, and the
+// persist step is part of the same atomic operation). Pin itself does not
+// hold kn.mu — since EV2 (Decision S8) the lock is held only inside pin, so
+// the persist step and the map mutation stay in one atomic locked section.
 //
 // Writes the canonical 2-field format: <fingerprint>|<host>\n. The legacy
 // Flow 006 4-field format is never written by saveLocked (RA7 removed the

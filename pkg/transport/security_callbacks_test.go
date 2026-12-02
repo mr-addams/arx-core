@@ -395,3 +395,79 @@ func TestPinFiresPeerAddressChanged(t *testing.T) {
 	assert.True(t, capture.hasReason(SecurityEventPeerAddressChanged),
 		"a genuine IP change for a known fingerprint must fire PeerAddressChanged")
 }
+
+// TestPinCallbackMayReenterKnownNodes proves EV2: a SecurityCallbacks
+// implementation that calls back into the same KnownNodes (e.g. to check
+// whether a fingerprint is already known) does not deadlock against Pin's own
+// lock, because the callback now fires after kn.mu is released. Without the
+// EV2 split this test hangs and fails — it is the executable proof that the
+// callback runs outside the lock, not inside it.
+func TestPinCallbackMayReenterKnownNodes(t *testing.T) {
+	kn := NewKnownNodes(t.TempDir() + "/known-nodes")
+
+	reentered := make(chan bool, 1)
+	cb := &SecurityCallbacks{
+		OnSecurityEvent: func(ev SecurityEvent) {
+			// Re-enter KnownNodes from inside the callback — this is
+			// exactly what would deadlock if Pin still held kn.mu here.
+			reentered <- kn.Check(ev.Fingerprint)
+		},
+	}
+
+	require.NoError(t, kn.Pin("203.0.113.10:4097", fpA, cb), "first-contact pin must succeed")
+
+	done := make(chan error, 1)
+	go func() {
+		done <- kn.Pin("203.0.113.99:4097", fpA, cb)
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err, "address-change pin must succeed")
+	case <-time.After(2 * time.Second):
+		t.Fatal("Pin did not return within 2s — callback re-entering KnownNodes likely deadlocked on kn.mu")
+	}
+
+	select {
+	case known := <-reentered:
+		assert.True(t, known, "Check must see the fingerprint as known from inside the callback")
+	case <-time.After(2 * time.Second):
+		t.Fatal("callback never ran (or never completed its reentrant Check call)")
+	}
+}
+
+// TestPinCallbackNotFiredWhenPersistFails locks down the second half of
+// Pin's contract (the half the reentrancy test cannot cover): the
+// informational event fires only for a change that actually landed. When
+// saveLocked fails on the address-change path, the in-memory record is
+// rolled back and no event may be reported — reporting PeerAddressChanged
+// for a rolled-back change would tell the product "the peer moved" while the
+// store still says it is at the old address. Persist failure is forced by
+// pointing the store at a path inside a non-existent directory (ENOENT on
+// os.CreateTemp), the same technique as TestPinAtomicOnDiskFailure in
+// tofu_test.go, which covers the rollback itself but not the callback.
+func TestPinCallbackNotFiredWhenPersistFails(t *testing.T) {
+	kn := NewKnownNodes(t.TempDir() + "/known-nodes")
+	capture, cb := newCapturingSecurityCallbacks()
+
+	require.NoError(t, kn.Pin("203.0.113.10:4097", fpA, cb),
+		"first-contact pin must succeed so the fingerprint is known before the address change")
+
+	// Point the store at a non-existent directory so the persist step of the
+	// address-change path fails. The first Pin already created the file, so
+	// only the second persist is forced to fail.
+	kn.path = t.TempDir() + "/no-such-subdir/known-nodes"
+
+	err := kn.Pin("203.0.113.99:4097", fpA, cb)
+	require.Error(t, err, "address-change pin must fail when persist fails")
+
+	assert.False(t, capture.hasReason(SecurityEventPeerAddressChanged),
+		"a rolled-back address change must not fire the informational event")
+
+	// Rollback must be visible to consumers: the recorded host is the one the
+	// store persisted before the failed write, not the failed attempt.
+	assert.Equal(t, "203.0.113.10:4097", kn.entries[fpA].Host,
+		"failed persist must roll the recorded host back to the pre-change value")
+	assert.True(t, kn.Check(fpA),
+		"the fingerprint must remain known after a failed persist — only the host change was rolled back")
+}
