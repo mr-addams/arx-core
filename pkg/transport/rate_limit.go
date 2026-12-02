@@ -47,6 +47,11 @@ import (
 // OOM vector. A var (not const) so a test can shrink it.
 var maxRateLimitEntries = 65536
 
+// rateLimitSweepEvery is how many verifySourceAddress/checkCooldown
+// calls between lazy-cleanup sweeps of the rate-limiter maps. A var
+// (not const) so a test can shrink it to trigger a sweep quickly.
+var rateLimitSweepEvery = 1024
+
 // RateLimitConfig configures both rate-limiting tiers. The zero value
 // disables both tiers entirely (MaxAttemptsPerWindow == 0 is treated as
 // "off," matching Config's D21 zero-value-safe convention) — an operator
@@ -83,6 +88,17 @@ type rateLimiter struct {
 	mu         sync.Mutex
 	attempts   map[string]*fixedWindowCounter // Tier 1, keyed by IP
 	handshakes map[string]*cooldownCounter    // Tier 2, keyed by IP
+
+	// now is the injectable time source, defaulting to time.Now. Tests
+	// swap it for a controllable function so they can advance time
+	// without real sleeps (see the sweep tests).
+	now func() time.Time
+
+	// sweepCounter counts verifySourceAddress/checkCooldown calls between
+	// lazy-cleanup sweeps of the maps above. It is shared across both
+	// tiers so a sweep fires once per rateLimitSweepEvery total calls,
+	// not once per tier. Guarded by mu.
+	sweepCounter int
 }
 
 // fixedWindowCounter is Tier 1's per-IP state: a count that resets once
@@ -110,6 +126,7 @@ type cooldownCounter struct {
 func newRateLimiter(cfg RateLimitConfig) *rateLimiter {
 	return &rateLimiter{
 		cfg:        cfg,
+		now:        time.Now,
 		attempts:   make(map[string]*fixedWindowCounter),
 		handshakes: make(map[string]*cooldownCounter),
 	}
@@ -136,10 +153,12 @@ func (r *rateLimiter) verifySourceAddress(addr net.Addr) bool {
 		return false
 	}
 	ip := ipOf(addr)
-	now := time.Now()
+	now := r.now()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	r.maybeSweepLocked(now)
 
 	c, ok := r.attempts[ip]
 	if !ok && len(r.attempts) >= maxRateLimitEntries {
@@ -170,10 +189,12 @@ func (r *rateLimiter) checkCooldown(addr net.Addr) bool {
 		return false
 	}
 	ip := ipOf(addr)
-	now := time.Now()
+	now := r.now()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	r.maybeSweepLocked(now)
 
 	c, ok := r.handshakes[ip]
 	if !ok && len(r.handshakes) >= maxRateLimitEntries {
@@ -211,4 +232,40 @@ func (r *rateLimiter) checkCooldown(addr net.Addr) bool {
 		return true
 	}
 	return false
+}
+
+// maybeSweepLocked runs a lazy cleanup of both rate-limiter maps once
+// every rateLimitSweepEvery calls to verifySourceAddress/checkCooldown.
+// The counter is shared across both tiers, so a sweep fires per
+// rateLimitSweepEvery total calls to either method, not per tier.
+// Callers must hold r.mu.
+func (r *rateLimiter) maybeSweepLocked(now time.Time) {
+	r.sweepCounter++
+	if r.sweepCounter < rateLimitSweepEvery {
+		return
+	}
+	r.sweepCounter = 0
+	r.sweepLocked(now)
+}
+
+// sweepLocked removes expired entries from both rate-limiter maps.
+// Tier 1 entries whose window has elapsed are stale — the IP is no
+// longer relevant for throttling. Tier 2 entries are removed only when
+// BOTH the window has elapsed AND any cooldown has fully passed: an IP
+// still in an active cooldown must be kept so its cooldown state is not
+// lost early (now.After(cooldownUntil) is false while cooldown is live).
+// This cleanup sits on top of the maxRateLimitEntries bound (H6): it
+// lowers len(map), which merely reduces how often the H6 overflow gate
+// fires — the bound logic itself is unchanged. Callers must hold r.mu.
+func (r *rateLimiter) sweepLocked(now time.Time) {
+	for ip, c := range r.attempts {
+		if now.Sub(c.windowStart) > r.cfg.Window {
+			delete(r.attempts, ip)
+		}
+	}
+	for ip, c := range r.handshakes {
+		if now.Sub(c.windowStart) > r.cfg.Window && now.After(c.cooldownUntil) {
+			delete(r.handshakes, ip)
+		}
+	}
 }

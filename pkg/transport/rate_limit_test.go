@@ -302,3 +302,96 @@ func TestCheckCooldownExistingIPStillRejectedWhenMapFull(t *testing.T) {
 		"existing Tier 2 IP in cooldown must still be rejected when the map is full (no fail-open)")
 	assert.Equal(t, bound, len(rl.handshakes), "map must not grow for an existing IP")
 }
+
+// fakeClock is a manually-advancible time source. Advancing *t advances
+// the value returned by the func, letting sweep tests trigger time-based
+// expiry without real sleeps.
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time { return c.t }
+
+func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
+// TestRateLimiterSweepRemovesExpired proves the lazy sweep deletes Tier 1
+// entries whose window has elapsed. An IP whose windowStart is older than
+// Window must be gone from the attempts map after a sweep. The sweep is
+// triggered by shrinking rateLimitSweepEvery and driving verifySourceAddress
+// calls; time is faked via the now field so no real sleep is needed. The
+// sweep is fired by a call for a DIFFERENT IP (B): the sweep-triggering
+// call re-adds its own IP, so A can only be observed absent when the sweep
+// runs on a call that does not re-create A.
+func TestRateLimiterSweepRemovesExpired(t *testing.T) {
+	orig := rateLimitSweepEvery
+	rateLimitSweepEvery = 2
+	t.Cleanup(func() { rateLimitSweepEvery = orig })
+
+	rl := newRateLimiter(RateLimitConfig{
+		MaxAttemptsPerWindow: 100, // high enough the counter never trips during the test
+		Window:               time.Minute,
+	})
+
+	clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	rl.now = clock.now
+
+	addrA := testUDPAddr(t, "203.0.113.10", 1)
+	addrB := testUDPAddr(t, "203.0.113.11", 1)
+
+	// Call 1 (T0): creates the Tier 1 entry for A at windowStart = T0.
+	require.False(t, rl.verifySourceAddress(addrA), "first attempt must not require Retry")
+	require.Len(t, rl.attempts, 1, "Tier 1 entry for A must exist after the first call")
+
+	// Advance now well past the window so A's entry is expired.
+	clock.advance(2 * time.Minute)
+
+	// Two more calls with the advanced time trigger the sweep on the
+	// first of them (rateLimitSweepEvery == 2, one prior call already on
+	// the counter): A's expired entry is removed, B is added in its place.
+	require.False(t, rl.verifySourceAddress(addrB), "B's attempt must not require Retry")
+	require.False(t, rl.verifySourceAddress(addrB), "B's second attempt must not require Retry")
+
+	_, exists := rl.attempts["203.0.113.10"]
+	assert.False(t, exists, "expired Tier 1 entry for A must be removed by the sweep")
+}
+
+// TestRateLimiterSweepKeepsActiveCooldown proves the sweep does NOT remove
+// a Tier 2 entry that is still in an active cooldown even though its
+// window has elapsed: now.After(cooldownUntil) is false while cooldown is
+// live, so the entry must survive. The entry is constructed directly
+// (same-package test) to place it in exactly that state.
+func TestRateLimiterSweepKeepsActiveCooldown(t *testing.T) {
+	orig := rateLimitSweepEvery
+	rateLimitSweepEvery = 2
+	t.Cleanup(func() { rateLimitSweepEvery = orig })
+
+	rl := newRateLimiter(RateLimitConfig{
+		MaxAttemptsPerWindow: 100,
+		Window:               time.Minute,
+		CooldownDuration:     time.Hour,
+	})
+
+	clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	rl.now = clock.now
+
+	// IP A: window started at T0 (will be elapsed once now advances), but
+	// cooldownUntil is an hour ahead — an active cooldown.
+	cooldownIP := "203.0.113.20"
+	rl.handshakes[cooldownIP] = &cooldownCounter{
+		count:         2,
+		windowStart:   clock.t,
+		cooldownUntil: clock.t.Add(time.Hour),
+	}
+	require.Len(t, rl.handshakes, 1, "Tier 2 cooldown entry for A must exist")
+
+	// Advance now past the window but still inside the cooldown.
+	clock.advance(2 * time.Minute)
+
+	// Two calls for a different IP B trigger the sweep on the first of
+	// them. A's window has elapsed, but its cooldown is still live, so
+	// the sweep must keep it.
+	addrB := testUDPAddr(t, "203.0.113.21", 1)
+	require.False(t, rl.checkCooldown(addrB), "B's handshake must not be rejected")
+	require.False(t, rl.checkCooldown(addrB), "B's second handshake must not be rejected")
+
+	_, exists := rl.handshakes[cooldownIP]
+	assert.True(t, exists, "an IP still in active cooldown must NOT be removed by the sweep")
+}
