@@ -307,7 +307,39 @@ type Transport struct {
 	// because SendToPeer calls are expected to be far more
 	// frequent than the two Run-side writes per Transport
 	// lifetime.
+	//
+	// AddPeer/RemovePeer (HP-B1) will also write through this lock, and the
+	// roster fields declared below are guarded by it — one lock for the
+	// roster and its lifecycle state, so a caller never has to order two
+	// locks against each other.
 	rosterMu sync.RWMutex
+
+	// rosterCancel holds each running peer's context.CancelFunc, keyed by
+	// Host — the mechanism RemovePeer uses to stop one peer's run loop
+	// without affecting any other (Decision 1 of Flow 004). Written under
+	// rosterMu in lockstep with roster: every Host present in roster during
+	// runStateRunning has a matching entry here.
+	rosterCancel map[string]context.CancelFunc
+
+	// runCtx is the ctx Run was called with, captured once under rosterMu
+	// right after the enabled-gate check. AddPeer derives a hot-added
+	// peer's own per-peer ctx from this (context.WithCancel(t.runCtx)) so
+	// it is cancelled automatically when Run's own ctx is (Decision 1/2 of
+	// Flow 004).
+	runCtx context.Context
+
+	// peerWG tracks every peer.run goroutine — both the ones Run spawns at
+	// startup and any AddPeer spawns later — so Run's shutdown path can
+	// wait for all of them to actually exit before returning (Decision 2
+	// of Flow 004). Replaces the old fixed-capacity peerDone channel, which
+	// could not represent a peer added after Run started.
+	peerWG sync.WaitGroup
+
+	// state tracks runState (above). Written under rosterMu by Run only
+	// (runStateRunning at start, runStateStopped at shutdown); read under
+	// rosterMu by AddPeer/RemovePeer to decide which of the three
+	// lifecycle branches applies (Decision 10 of Flow 004).
+	state runState
 
 	// inbound is the Flow 004 C1 receive-side router table: queue_name
 	// -> InboundHandler. Populated by RegisterInboundQueue (a
@@ -432,6 +464,11 @@ type Transport struct {
 // TransportQueue distinguishing "peer offline, keep counting drops"
 // (ErrPeerUnavailable / ErrPeerBufferFull) from "wire-up bug, this
 // should never happen in production" (ErrUnknownPeer / ErrTransportNotRunning).
+//
+// The block also carries the hot-peer-reload roster error (ErrPeerAlreadyExists,
+// Decision 3 of Flow 004): it belongs to the same family because a caller that
+// distinguishes wire-up bugs from normal conditions needs to match it with
+// errors.Is in exactly the same way.
 var (
 	// ErrTransportNotRunning is returned by SendToPeer when called
 	// before Run has populated the roster, or after Run has
@@ -444,6 +481,10 @@ var (
 	// ErrUnknownPeer is returned by SendToPeer when peerHost does
 	// not match any entry in the configured peer roster (Config.Peers).
 	ErrUnknownPeer = errors.New("transport: SendToPeer: unknown peer host")
+
+	// ErrPeerAlreadyExists is returned by AddPeer when the given Host is
+	// already present in the roster (Decision 3 of Flow 004).
+	ErrPeerAlreadyExists = errors.New("transport: AddPeer: peer already exists")
 
 	// ErrPeerUnavailable is returned by SendToPeer when the peer is
 	// known but not currently connected (idle or in backoff — no
@@ -470,6 +511,24 @@ var (
 	// frames intended for the first registrant vanish into the
 	// second one instead.
 	ErrAlreadyRegistered = errors.New("transport: RegisterInboundQueue: name already registered")
+)
+
+// runState tracks Transport's lifecycle relative to Run (Decision 10 of
+// Flow 004). Needed because AddPeer/RemovePeer must distinguish "never
+// started" (append to t.peers, Run will pick it up) from "already
+// stopped" (ErrTransportNotRunning) — a plain nil check on t.roster
+// cannot tell these two apart.
+type runState int
+
+const (
+	// runStateNotStarted is the zero value: Run has never been called.
+	runStateNotStarted runState = iota
+	// runStateRunning is set by Run right after the enabled-gate check,
+	// under rosterMu, before the peer roster is built.
+	runStateRunning
+	// runStateStopped is set by Run's shutdown path, under rosterMu,
+	// before peerWG.Wait() is called.
+	runStateStopped
 )
 
 // sendJob is one outbound frame queued on one of a Peer's lanes, plus
