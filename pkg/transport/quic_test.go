@@ -104,6 +104,13 @@
 //     returns a non-nil error
 //     rather than panicking on
 //     net.ResolveUDPAddr.
+//   - TestV1ALPNClientRejectedAtTLS
+//     — Flow 004 Task P3: a client
+//     offering the pre-P3 ALPN token
+//     "arx-core/1" is rejected at the
+//     TLS layer, before any challenge
+//     stream exists (Task P3,
+//     Decision S1).
 //
 // Q3 tests stand up a real QUIC connection (Listen +
 // Dial) in-process on 127.0.0.1:0. The OS picks an
@@ -200,6 +207,16 @@ import (
 	pb "github.com/mr-addams/arx-core/pkg/transport/proto"
 )
 
+// testPairingSecret is the package-wide test pairing secret. Decision S2
+// of Flow 004 requires Config.PairingSecret to be a hex string decoding
+// to at least 32 bytes, so the test value has to look like what
+// GeneratePairingSecret produces — the previous prose-shaped literal was
+// rejected by Validate once the hex/32-byte rule landed. Hoisted to
+// package level because validConfig is shared by every test in this
+// package (handshake, security-callback, rate-limit tests all build a
+// Transport through it), so one value here is one value everywhere.
+const testPairingSecret = "9fd2e4db0e84ba86e26140bb776bbf9f1be9a87c218c457421c60e7b170f0e02"
+
 // validConfig returns a Config pointing at paths under dir that
 // satisfy all Q1 validation rules.
 //
@@ -215,13 +232,14 @@ func validConfig(t *testing.T, dir string) Config {
 		IdentityPath:   filepath.Join(dir, "node.key"),
 		Listen:         "127.0.0.1:0", // 0 = "let the OS pick", used by Q3 loopback tests
 		KnownNodesPath: filepath.Join(dir, "known-nodes"),
-		// PairingSecret is required when Enabled=true && len(Peers)>0.
+		// PairingSecret is required whenever Enabled=true, regardless of
+		// Peers (Decision S2 of Flow 004).
 		// Tests set an empty Peers, but validConfig sets this for the
 		// mutual-challenge end-to-end tests to work (their Dial call
 		// invokes runMutualChallenge which needs a pairing secret to
 		// gate first contact). Flow 006 Decision 2 requires it to be
 		// identical mesh-wide; this test value is arbitrary but fixed.
-		PairingSecret: "q4-test-mesh-pairing-secret",
+		PairingSecret: testPairingSecret,
 		// Peers intentionally left nil — R1 owns the conversion
 		// to runtime Peer; Q1 only stores the slice.
 	}
@@ -272,6 +290,47 @@ func TestNewValidConfig(t *testing.T) {
 
 	if tr.KnownNodes() == nil {
 		t.Error("New returned Transport with nil KnownNodes")
+	}
+}
+
+// TestNewDoesNotAliasCallerPeers is the HP-C2 test.
+//
+// Setup: a valid config with a non-empty Peers slice.
+// Action: New(cfg), then mutate the caller's slice in place
+// (cfg.Peers[0]) — the same backing array the caller still holds.
+// Expect: tr.Peers()[0] is still the original value, not the
+// mutated one.
+//
+// This proves New clones the input slice (slices.Clone in the
+// Transport literal) rather than aliasing the caller's slice.
+// Without the clone, a caller that mutates cfg.Peers after
+// construction would corrupt the transport's internal roster —
+// the same aliasing bug HP-C1 guards against on the way out
+// (Peers returns a snapshot), now guarded on the way in.
+func TestNewDoesNotAliasCallerPeers(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{{Host: "a"}, {Host: "b"}}
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(validConfig with peers) returned error: %v", err)
+	}
+
+	// Mutate the caller's slice in place. If New had aliased
+	// cfg.Peers into t.peers, this would be visible through
+	// tr.Peers(); the clone must protect against that.
+	cfg.Peers[0] = PeerConfig{Host: "mutated"}
+
+	got := tr.Peers()
+	if len(got) != 2 {
+		t.Fatalf("tr.Peers() len = %d, want 2", len(got))
+	}
+	if got[0].Host != "a" {
+		t.Errorf("tr.Peers()[0].Host = %q, want %q (New must clone, not alias, cfg.Peers)", got[0].Host, "a")
+	}
+	if got[1].Host != "b" {
+		t.Errorf("tr.Peers()[1].Host = %q, want %q", got[1].Host, "b")
 	}
 }
 
@@ -466,6 +525,81 @@ func TestNewUnwritableIdentityPathErrors(t *testing.T) {
 	// exact string would couple the test to the wrap message.
 	if !strings.Contains(err.Error(), "identity") {
 		t.Errorf("error %q should mention 'identity' for operator diagnostics", err.Error())
+	}
+}
+
+// TestNewFailsOnMalformedKnownNodesAndLeavesFileUntouched verifies the H1
+// contract: New() must fail fast when the known-nodes file is malformed, and
+// must NOT rewrite the file — a failed construction leaves the operator's
+// broken file intact so it can be inspected or restored from backup.
+//
+// Setup: a temp dir with a known-nodes file containing a line that has no
+// '|' separator — load() rejects it as "malformed line ... got 1".
+// Action: New(cfg) with KnownNodesPath pointing at that file.
+// Expect:
+//
+//   - err is non-nil (New surfaces the parse error via Load()).
+//   - The on-disk file is byte-identical to what we wrote (New did not
+//     rewrite or truncate the broken file).
+func TestNewFailsOnMalformedKnownNodesAndLeavesFileUntouched(t *testing.T) {
+	dir := t.TempDir()
+	malformedPath := filepath.Join(dir, "known-nodes")
+
+	// A line with no '|' separator: load() rejects it as a malformed line
+	// (expected 2 or 4 '|'-separated fields, got 1).
+	const malformed = "this-line-has-no-separator\n"
+	if err := os.WriteFile(malformedPath, []byte(malformed), 0o600); err != nil {
+		t.Fatalf("write malformed known-nodes: %v", err)
+	}
+
+	cfg := validConfig(t, dir)
+
+	_, err := New(cfg)
+	if err == nil {
+		t.Fatal("New on malformed known-nodes returned nil error; want failure")
+	}
+
+	// The file must be untouched: New's failed Load() mutates only the
+	// in-memory map (and even then it returns before the swap on error),
+	// never the on-disk bytes.
+	postBytes, err := os.ReadFile(malformedPath)
+	if err != nil {
+		t.Fatalf("read known-nodes after failed New: %v", err)
+	}
+	if !bytesEqual([]byte(malformed), postBytes) {
+		t.Error("New modified the malformed known-nodes file on the failure path")
+	}
+}
+
+// TestNewSucceedsWithMissingKnownNodes verifies the first-start contract:
+// a KnownNodesPath that points at a non-existent file is the common path
+// (empty trust store), and New must succeed — the malformed-file fast-fail
+// from H1 must not turn a missing file into an error.
+//
+// Setup: a temp dir with NO known-nodes file.
+// Action: New(cfg).
+// Expect:
+//
+//   - err is nil.
+//   - The returned *Transport is non-nil with a non-nil known-nodes store.
+func TestNewSucceedsWithMissingKnownNodes(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+
+	// Sanity: the known-nodes file must not exist before New.
+	if _, err := os.Stat(cfg.KnownNodesPath); !os.IsNotExist(err) {
+		t.Fatalf("pre-condition: known-nodes file should not exist, stat err = %v", err)
+	}
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New on missing known-nodes returned error: %v", err)
+	}
+	if tr == nil {
+		t.Fatal("New on missing known-nodes returned nil *Transport")
+	}
+	if tr.KnownNodes() == nil {
+		t.Error("New returned Transport with nil KnownNodes")
 	}
 }
 
@@ -1149,23 +1283,17 @@ func peerFingerprint(t *testing.T, pub ed25519.PublicKey) string {
 	return "sha256:" + hexEncodeToString(sha256Of(pub))
 }
 
-// findHostPinnedTo scans the known-nodes store for a
-// host pinned to the given fingerprint. Returns the
-// host string on match, "" on no match.
+// findHostPinnedTo returns the host pinned to the given fingerprint, or ""
+// on no match.
 //
-// The KnownNodes type's entries map is unexported, so a
-// full-enumeration accessor doesn't exist. We read the
-// store's on-disk file (its only public read surface for
-// "all entries") and parse it. This is a test-only
-// round-trip; the production code never goes through
-// this path.
+// KnownNodes.entries is unexported but this test is in the same package, so
+// it reads the map directly under the store's RLock — no internal accessor
+// needed (RA7 removed the old one).
 func findHostPinnedTo(t *testing.T, kn *KnownNodes, fingerprint string) string {
 	t.Helper()
-	// KnownNodes is now keyed by fingerprint (Flow 006 Decision 1);
-	// the public Check method returns a bool. The unexported
-	// lookupRecord method returns the full nodeRecord, which includes
-	// the Host field. Since we are in the same package, we can use it.
-	rec, ok := kn.lookupRecord(fingerprint)
+	kn.mu.RLock()
+	defer kn.mu.RUnlock()
+	rec, ok := kn.entries[fingerprint]
 	if !ok {
 		return ""
 	}
@@ -1994,6 +2122,10 @@ func TestRunEnabledButMissingListenErrors(t *testing.T) {
 		IdentityPath:   filepath.Join(dir, "node.key"),
 		KnownNodesPath: filepath.Join(dir, "known-nodes"),
 		Listen:         "127.0.0.1:0",
+		// Decision S2: New validates the secret before Run reaches the
+		// post-construction listen check. The fixture must be otherwise valid,
+		// so the asserted failure remains the cleared listen field.
+		PairingSecret: testPairingSecret,
 	}
 
 	tr, err := New(cfg)
@@ -2041,6 +2173,10 @@ func TestRunEnabledInvokesListenAndBlocksUntilCancel(t *testing.T) {
 		IdentityPath:   filepath.Join(dir, "node.key"),
 		KnownNodesPath: filepath.Join(dir, "known-nodes"),
 		Listen:         "127.0.0.1:0", // OS-picked port
+		// Decision S2 makes this fixture valid only if the secret is present.
+		// The test itself verifies listener construction and cancellation, not
+		// secret validation, so the shared valid constant keeps it focused.
+		PairingSecret: testPairingSecret,
 	}
 
 	tr, err := New(cfg)
@@ -2180,6 +2316,249 @@ func TestRunPopulatesAndClearsRoster(t *testing.T) {
 	tr.rosterMu.RUnlock()
 	if afterRoster != nil {
 		t.Errorf("after Run returns: roster = %v, want nil", afterRoster)
+	}
+}
+
+// TestRunReturnsAfterPeersExit proves that Run's shutdown actually
+// waits for every peer goroutine to exit (Decision 2 of Flow 004,
+// HP-B1) rather than returning as soon as ctx is cancelled. A
+// configured peer (unreachable host, real dial path — no fake dialer
+// injection point exists in Run, see HP-A1/B1) is enough: Run must not
+// return before that peer's goroutine has observed ctx.Done() and
+// peer.run has itself returned.
+//
+// The proof has two halves. Asserting only "Run returns within N
+// seconds" would not prove Decision 2 — the pre-HP-B1 shape (Run
+// returns on cancel while a peer is still running) satisfies that, so
+// the test asserts the mechanism instead:
+//   - half 1: the peer goroutine really reached peer.run. The roster
+//     map is populated before any peer goroutine is spawned, so
+//     "roster != nil" alone is not evidence of a running peer;
+//     peerStateIdle is the zero value and only peer.run moves it,
+//     hence the state poll below.
+//   - half 2: after Run returned, joining the peer goroutines is
+//     already complete — a Run that returned without joining peers
+//     would still have a peer pending and this Wait would block.
+func TestRunReturnsAfterPeersExit(t *testing.T) {
+	dir := t.TempDir()
+	host := "127.0.0.1:1" // unroutable: dial fails fast, peer backs off
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{
+		{Host: host, Fingerprint: ""},
+	}
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(cfg) returned error: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- tr.Run(ctx)
+	}()
+
+	// Half 1 — poll until the peer goroutine is inside peer.run (same
+	// poll pattern as TestRunPopulatesAndClearsRoster). Without this
+	// the test could cancel before any peer started, and a Run that
+	// never joins peers would pass.
+	deadline := time.Now().Add(1 * time.Second)
+	var p *Peer
+	for time.Now().Before(deadline) {
+		tr.rosterMu.RLock()
+		p = tr.roster[host]
+		tr.rosterMu.RUnlock()
+		if p != nil && p.State() != peerStateIdle {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if p == nil || p.State() == peerStateIdle {
+		cancel()
+		<-runDone
+		t.Fatal("peer goroutine did not reach peer.run within 1s — nothing to prove")
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Errorf("Run returned %v on cancel; expected nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return within 5s of ctx cancel — peerWG.Wait() may be stuck")
+	}
+
+	// Half 2 — the join already happened before Run returned. Reaching
+	// this Wait from the test side is possible precisely because
+	// peerWG is the shape Decision 2 requires: in the buggy shape the
+	// peer is still dialing/backing off here and this select reports
+	// the failure instead.
+	peerExited := make(chan struct{})
+	go func() {
+		tr.peerWG.Wait()
+		close(peerExited)
+	}()
+	select {
+	case <-peerExited:
+		t.Log("peer goroutine joined before Run returned")
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("Run returned while a peer goroutine was still running")
+	}
+}
+
+// TestRunJoinsHeartbeatLoopBeforeReturning is the HP-B2b guard: Run must
+// join the heartbeat goroutine through t.peerWG, so a caller observing
+// Run's return is guaranteed that heartbeatLoop has already exited.
+// Without the join, a still-running heartbeatLoop can read the
+// package-level heartbeatInterval var while a later test mutates it — the
+// -race failure this test prevents.
+func TestRunJoinsHeartbeatLoopBeforeReturning(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	// No peers configured — heartbeatLoop starts regardless and is the
+	// only background goroutine Run spawns besides acceptLoop (which
+	// has its own close-on-cancel path, not peerWG).
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(cfg) returned error: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- tr.Run(ctx)
+	}()
+
+	time.Sleep(50 * time.Millisecond) // let Run reach its blocking select
+	cancel()
+
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Errorf("Run returned %v on cancel; expected nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return within 2s of ctx cancel")
+	}
+
+	// If heartbeatLoop were still running (the HP-B2b bug), this Wait
+	// would still see it as a pending peerWG entry and could race with
+	// it exiting — but it must never need to actually wait: Run's own
+	// return already implies peerWG is at zero, so this completes
+	// immediately. A long wait here is itself evidence of the bug this
+	// test guards against.
+	waitDone := make(chan struct{})
+	go func() {
+		tr.peerWG.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("peerWG.Wait() still blocked after Run returned — heartbeatLoop was not joined")
+	}
+}
+
+// TestRunReturnsWithBlockedDialInFlight proves that cancelling Run's
+// ctx while a peer is mid-dial interrupts that dial promptly, instead
+// of Run's shutdown blocking in peerWG.Wait() until the dial's own
+// handshake bound elapses. No fake-dialer injection point exists in
+// Run (it is hardwired to t.Dial), so this drives the real dial path
+// against a hermetic local black hole: a UDP socket bound on loopback
+// and never read, so the peer's Initial packets are never answered
+// and quic.DialAddr stays in flight.
+//
+// Deviation from the brief, recorded here: Config has no
+// HandshakeTimeout field, so the brief's cfg.HandshakeTimeout line was
+// dropped rather than added to Config (that is a different task). The
+// effective dial bound is quic-go's DefaultHandshakeIdleTimeout = 5s,
+// which buildQUICConfig does not override — the package-level
+// handshakeTimeout var bounds runMutualChallenge, not quic.DialAddr.
+// The test's own 2s bound is strictly below that 5s, so a dial left to
+// run to its own timeout cannot land inside the window: only ctx
+// cancellation can end the goroutine here. The bound is also measured
+// after the state poll, not after a fixed sleep, so the dial is
+// provably in flight when cancel fires.
+func TestRunReturnsWithBlockedDialInFlight(t *testing.T) {
+	dir := t.TempDir()
+
+	// The black hole is an unread UDP socket: nothing answers the peer,
+	// so its handshake cannot complete. Loopback keeps the test
+	// independent of external routing, firewalls and CI networks.
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("net.ListenUDP: %v", err)
+	}
+	defer func() {
+		if err := sink.Close(); err != nil {
+			t.Errorf("close sink: %v", err)
+		}
+	}()
+	host := sink.LocalAddr().String()
+
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{
+		{Host: host, Fingerprint: ""},
+	}
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(cfg) returned error: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- tr.Run(ctx)
+	}()
+
+	// Poll for the peer goroutine to be inside the dialer. peerStateDialing
+	// is set before dialer.Dial is called and held for the whole
+	// handshake, so observing it proves a dial is in flight — a fixed
+	// sleep would not, and the test's bound is only meaningful when the
+	// dial is actually running.
+	deadline := time.Now().Add(1 * time.Second)
+	var p *Peer
+	for time.Now().Before(deadline) {
+		tr.rosterMu.RLock()
+		p = tr.roster[host]
+		tr.rosterMu.RUnlock()
+		if p != nil && p.State() == peerStateDialing {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if p == nil || p.State() != peerStateDialing {
+		cancel()
+		<-runDone
+		t.Fatal("peer goroutine did not reach a dial within 1s — nothing to prove")
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Errorf("Run returned %v on cancel; expected nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return within 2s of ctx cancel while a dial was in flight")
+	}
+
+	// The dial must have been ended by cancellation, which means the
+	// peer goroutine had already returned when Run returned — otherwise
+	// the join in the deferred shutdown block is still waiting on it.
+	peerExited := make(chan struct{})
+	go func() {
+		tr.peerWG.Wait()
+		close(peerExited)
+	}()
+	select {
+	case <-peerExited:
+		t.Log("peer goroutine exited on ctx cancel, before Run returned")
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("Run returned while the in-flight dial was still running")
 	}
 }
 
@@ -2785,7 +3164,7 @@ func TestHeartbeatLoopSendsFrames(t *testing.T) {
 	heartbeatCtx, heartbeatCancel := context.WithCancel(context.Background())
 	loopDone := make(chan struct{})
 	go func() {
-		tr.heartbeatLoop(heartbeatCtx, []*Peer{p})
+		tr.heartbeatLoop(heartbeatCtx)
 		close(loopDone)
 	}()
 
@@ -2841,13 +3220,19 @@ func TestHeartbeatLoopSkipsUnavailablePeerSilently(t *testing.T) {
 	}
 
 	// p.lanes is nil by construction — SendToPeer will return
-	// ErrPeerUnavailable for every tick.
+	// ErrPeerUnavailable for every tick. The peer is published through the
+	// live roster map (HP-B2: heartbeatLoop reads t.roster on each tick,
+	// it no longer takes a snapshot argument).
 	p := NewPeer(PeerConfig{Host: "offline-peer"})
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"offline-peer": p}
+	tr.rosterMu.Unlock()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	loopDone := make(chan struct{})
 	go func() {
-		tr.heartbeatLoop(ctx, []*Peer{p})
+		tr.heartbeatLoop(ctx)
 		close(loopDone)
 	}()
 
@@ -2861,6 +3246,172 @@ func TestHeartbeatLoopSkipsUnavailablePeerSilently(t *testing.T) {
 	case <-loopDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("heartbeatLoop did not return within 2s of ctx cancel (goroutine leak)")
+	}
+}
+
+// TestHeartbeatSeesPeerAddedAfterStart is the HP-B2 live-roster gate.
+// It uses the existing wire-observation mechanism, not a send-counter:
+// start heartbeatLoop while the roster is empty, add the test peer
+// afterwards under rosterMu.Lock, then observe the first Heartbeat
+// frame on the real loopback QUIC stream through AcceptUniStream and
+// readFrame. This is the observable proof that heartbeatLoop does not
+// freeze the roster at startup.
+func TestHeartbeatSeesPeerAddedAfterStart(t *testing.T) {
+	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	original := heartbeatInterval
+	heartbeatInterval = 20 * time.Millisecond
+	t.Cleanup(func() { heartbeatInterval = original })
+
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "added-after-start"})
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
+	p.sendMu.Lock()
+	p.conn = clientConn
+	// Keep the same lane shape as the existing heartbeat test: laneFor
+	// creates the Heartbeat lane lazily and sendLaneLoop writes one
+	// length-prefixed wire frame. No artificial send counter is needed.
+	p.lanes = make(map[string]chan sendJob)
+	p.connCtx = connCtx
+	p.connDbg = discardPeerDebugLogger{}
+	p.sendMu.Unlock()
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{}
+	tr.rosterMu.Unlock()
+
+	heartbeatCtx, heartbeatCancel := context.WithCancel(context.Background())
+	loopDone := make(chan struct{})
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		tr.heartbeatLoop(heartbeatCtx)
+		close(loopDone)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(1 * time.Second):
+		t.Fatal("heartbeatLoop did not start within 1s")
+	}
+
+	tr.rosterMu.Lock()
+	tr.roster[p.Host()] = p
+	tr.rosterMu.Unlock()
+
+	acceptCtx, acceptCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer acceptCancel()
+	stream, err := serverConn.AcceptUniStream(acceptCtx)
+	if err != nil {
+		heartbeatCancel()
+		select {
+		case <-loopDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("heartbeatLoop did not return within 2s after AcceptUniStream failure")
+		}
+		t.Fatalf("serverConn.AcceptUniStream: %v", err)
+	}
+
+	raw, err := readFrame(stream)
+	heartbeatCancel()
+	select {
+	case <-loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeatLoop did not return within 2s of ctx cancel (goroutine leak)")
+	}
+	if err != nil {
+		t.Fatalf("readFrame: %v", err)
+	}
+
+	decoded, err := DecodeFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeFrame: %v", err)
+	}
+	hb, ok := decoded.Body.(*pb.Frame_Heartbeat)
+	if !ok {
+		t.Fatalf("decoded.Body = %T, want *pb.Frame_Heartbeat", decoded.Body)
+	}
+	if hb.Heartbeat.SenderNodeId != tr.Identity().Fingerprint() {
+		t.Errorf("Heartbeat.SenderNodeId = %q, want %q", hb.Heartbeat.SenderNodeId, tr.Identity().Fingerprint())
+	}
+	if decoded.ProtocolVersion != CurrentProtocolVersion {
+		t.Errorf("Heartbeat frame ProtocolVersion = %d, want %d", decoded.ProtocolVersion, CurrentProtocolVersion)
+	}
+}
+
+// TestHeartbeatNoDeadlockWithConcurrentRosterWrites proves Decision 11
+// of Flow 004 by exercising the actual lock-order invariant: heartbeatLoop
+// must release rosterMu.RLock before any peer send path can need the
+// same mutex. If the outer RLock were held across SendToPeer, a writer
+// waiting for Lock() would wedge the loop, and this test would hit the
+// bounded timeout instead of completing normally.
+func TestHeartbeatNoDeadlockWithConcurrentRosterWrites(t *testing.T) {
+	original := heartbeatInterval
+	heartbeatInterval = 5 * time.Millisecond
+	t.Cleanup(func() { heartbeatInterval = original })
+
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "race-peer"})
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"race-peer": p}
+	tr.rosterMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	loopDone := make(chan struct{})
+	go func() {
+		tr.heartbeatLoop(ctx)
+		close(loopDone)
+	}()
+
+	writerDone := make(chan struct{})
+	go func() {
+		for i := 0; i < 100; i++ {
+			tr.rosterMu.Lock()
+			if tr.roster == nil {
+				tr.roster = make(map[string]*Peer)
+			}
+			tr.roster["race-peer"] = p
+			tr.rosterMu.Unlock()
+
+			select {
+			case <-ctx.Done():
+				close(writerDone)
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+		close(writerDone)
+	}()
+
+	select {
+	case <-writerDone:
+		cancel()
+		select {
+		case <-loopDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("heartbeatLoop did not return within 2s after concurrent roster writes")
+		}
+	case <-time.After(5 * time.Second):
+		cancel()
+		select {
+		case <-loopDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("heartbeatLoop did not return after deadlock timeout")
+		}
+		t.Fatal("concurrent roster writers deadlocked against heartbeatLoop")
 	}
 }
 
@@ -3085,4 +3636,401 @@ func runtimeNumGoroutine() int {
 // "let the scheduler catch up" on a busy one.
 func runtimeGosched() {
 	runtime.Gosched()
+}
+
+// TestPeersReturnsIndependentCopy verifies Decision 13: Peers()
+// returns a snapshot copy, not the internal slice. Mutating the
+// returned slice must not affect Transport's internal state, and
+// a later call must not reflect that mutation.
+func TestPeersReturnsIndependentCopy(t *testing.T) {
+	peers := []PeerConfig{
+		{Host: "a"},
+		{Host: "b"},
+		{Host: "c"},
+	}
+	tr := &Transport{peers: peers}
+
+	first := tr.Peers()
+	if len(first) != len(peers) {
+		t.Fatalf("Peers() returned %d peers, want %d", len(first), len(peers))
+	}
+
+	// Mutate the returned slice in place.
+	first[0] = PeerConfig{Host: "mutated"}
+
+	// A fresh call must return an independent snapshot: the
+	// mutation above must not be visible, and the length must be
+	// unchanged.
+	second := tr.Peers()
+	if len(second) != len(peers) {
+		t.Fatalf("Peers() (2nd) returned %d peers, want %d", len(second), len(peers))
+	}
+	if second[0].Host == "mutated" {
+		t.Errorf("Peers() (2nd) reflects the mutation of the 1st result — the slice is not independent")
+	}
+	if second[0].Host != peers[0].Host {
+		t.Errorf("Peers() (2nd)[0].Host = %q, want %q (internal state untouched)", second[0].Host, peers[0].Host)
+	}
+
+	// The internal slice itself must be untouched too — Peers()
+	// must not alias the backing array.
+	if tr.peers[0].Host != peers[0].Host {
+		t.Errorf("internal tr.peers[0].Host = %q, want %q — Peers() aliased the backing array", tr.peers[0].Host, peers[0].Host)
+	}
+}
+
+// TestPeersConcurrentWithRosterLockNoRace exercises Peers()
+// concurrently with a writer that rewrites t.peers under
+// rosterMu (simulating the future AddPeer/RemovePeer path, which
+// the brief models as a direct slice replacement). Run under
+// -race: it must report no data race.
+func TestPeersConcurrentWithRosterLockNoRace(t *testing.T) {
+	tr := &Transport{peers: []PeerConfig{{Host: "a"}}}
+
+	const (
+		iterations = 500
+		peersPer   = 4
+	)
+
+	// writer simulates AddPeer/RemovePeer: replace t.peers with a
+	// fresh slice under rosterMu.Lock, exactly as the future
+	// methods will.
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for i := 0; i < iterations; i++ {
+			newSlice := make([]PeerConfig, peersPer)
+			for j := range newSlice {
+				newSlice[j] = PeerConfig{Host: fmt.Sprintf("p%d-%d", i, j)}
+			}
+			tr.rosterMu.Lock()
+			tr.peers = newSlice
+			tr.rosterMu.Unlock()
+		}
+	}()
+
+	// reader calls Peers() in a tight loop.
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for i := 0; i < iterations; i++ {
+			_ = tr.Peers()
+		}
+	}()
+
+	// Bound the whole thing so a hang surfaces as a timeout, not
+	// a silent pass.
+	select {
+	case <-writerDone:
+	case <-time.After(30 * time.Second):
+		t.Fatal("writer goroutine timed out — possible deadlock under rosterMu")
+	}
+	select {
+	case <-readerDone:
+	case <-time.After(30 * time.Second):
+		t.Fatal("reader goroutine timed out — possible deadlock in Peers()")
+	}
+}
+
+// TestPinnedPeerExemptFromTier2 is EV4 (Decision S8): a peer whose
+// fingerprint is already pinned in the server's known-nodes store must not
+// be put in the Tier 2 cooldown on reconnect. Tier 2 protects the challenge
+// and dispatch path from sources that have no trusted identity, so counting
+// a reconnect from an already-trusted fingerprint is wasted cost — the pin
+// already proves the source.
+//
+// Setup: MaxAttemptsPerWindow = 1. The first completed handshake is within
+// the threshold, every later one from the same source is over it. Before EV4
+// the second dial would have been closed as "source in cooldown"; after EV4
+// the pinned fingerprint is checked first, so the cooldown counter is never
+// consulted for that peer.
+//
+// The pin must come from the server side (the accept loop), not the client
+// side, so the test polls for it before the repeat dials — without that the
+// test could pass by accident if the server had pinned nothing.
+//
+// Run (not Listen) is what the test drives: Tier 2 is wired into acceptLoop,
+// which Run owns, while Listen's own accept loop does not call checkCooldown.
+func TestPinnedPeerExemptFromTier2(t *testing.T) {
+	serverDir, clientDir := t.TempDir(), t.TempDir()
+
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.RateLimit = RateLimitConfig{
+		MaxAttemptsPerWindow: 1,
+		Window:               time.Second,
+		CooldownDuration:     5 * time.Second,
+	}
+
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+	clientTr, err := New(validConfig(t, clientDir))
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = serverTr.Run(runCtx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-runDone
+	})
+	target := waitForListenerBind(t, serverTr, 2*time.Second).String()
+
+	// Handshake 1 — within the threshold, so it is accepted normally and the
+	// mutual challenge pins the client on the server. This is the prerequisite
+	// the exemption depends on: no pin means no exemption.
+	conn, err := clientTr.Dial(context.Background(), PeerConfig{Host: target})
+	if err != nil {
+		t.Fatalf("first handshake must be accepted: %v", err)
+	}
+	_ = conn.CloseWithError(0, "test cleanup")
+
+	clientFP := clientTr.Identity().Fingerprint()
+
+	// The server-side pin happens on the handleAcceptedConn goroutine, so it
+	// is polled rather than assumed. If this loop times out the test has not
+	// established the condition it is claiming to test.
+	pinDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(pinDeadline) {
+		if findHostPinnedTo(t, serverTr.KnownNodes(), clientFP) != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if findHostPinnedTo(t, serverTr.KnownNodes(), clientFP) == "" {
+		t.Fatal("server did not pin the client fingerprint within 2s — exemption premise not established")
+	}
+
+	// Three repeat connections from the same source, all over the Tier 2
+	// threshold. Pre-EV4 the first of these was closed by checkCooldown.
+	// Their content is not asserted — the assertion is that the dial
+	// succeeded, which means the source was not put in cooldown.
+	for i := 0; i < 3; i++ {
+		conn, err := clientTr.Dial(context.Background(), PeerConfig{Host: target})
+		if err != nil {
+			t.Fatalf("repeat dial %d for a pinned peer: %v (want success; pinned peers must skip Tier 2)", i+1, err)
+		}
+		_ = conn.CloseWithError(0, "test cleanup")
+	}
+}
+
+// TestUnpinnedSourceStillLimitedByTier2 is the negative half of EV4: the
+// exemption is conditional on the fingerprint, not on the source. A
+// fingerprint that is not in the store still goes through the ordinary Tier 2
+// path, so an attacker cannot gain the exemption by connecting through an
+// already-pinned source.
+//
+// Both clients dial the same server. Peer A pins its own fingerprint; peer B
+// (different identity, same source IP) is unpinned, so its connection must
+// still hit the cooldown. If the check had been written as "any connection
+// from a source that has any pinned peer is exempt", this test would fail —
+// that is exactly the difference it is guarding.
+func TestUnpinnedSourceStillLimitedByTier2(t *testing.T) {
+	serverDir, pinnedDir, unpinnedDir := t.TempDir(), t.TempDir(), t.TempDir()
+
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.RateLimit = RateLimitConfig{
+		MaxAttemptsPerWindow: 1,
+		Window:               time.Second,
+		CooldownDuration:     5 * time.Second,
+	}
+
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New server: %v", err)
+	}
+
+	pinnedTr, err := New(validConfig(t, pinnedDir))
+	if err != nil {
+		t.Fatalf("New pinned client: %v", err)
+	}
+	unpinnedTr, err := New(validConfig(t, unpinnedDir))
+	if err != nil {
+		t.Fatalf("New unpinned client: %v", err)
+	}
+	if pinnedTr.Identity().Fingerprint() == unpinnedTr.Identity().Fingerprint() {
+		t.Fatal("the two clients share an identity fingerprint — the negative test needs distinct peers")
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = serverTr.Run(runCtx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-runDone
+	})
+	target := waitForListenerBind(t, serverTr, 2*time.Second).String()
+
+	// Connection 1: establishes the pin the negative test is contrasted
+	// against. Without it the test would only prove that some source is
+	// rejected, not that a pinned source is not the reason.
+	conn, err := pinnedTr.Dial(context.Background(), PeerConfig{Host: target})
+	if err != nil {
+		t.Fatalf("first handshake must be accepted: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "test cleanup") })
+
+	pinnedFP := pinnedTr.Identity().Fingerprint()
+	pinDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(pinDeadline) {
+		if findHostPinnedTo(t, serverTr.KnownNodes(), pinnedFP) != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if findHostPinnedTo(t, serverTr.KnownNodes(), pinnedFP) == "" {
+		t.Fatal("server did not pin the first client — the negative test needs a pin to contrast against")
+	}
+
+	// Connection 2: same source IP, unpinned fingerprint, over the threshold.
+	// Tier 2 must still reject it, and the rejection is what the client sees.
+	_, err = unpinnedTr.Dial(context.Background(), PeerConfig{Host: target})
+	if err == nil {
+		t.Fatal("unpinned peer was accepted; EV4 must not exempt a fingerprint the store has never seen")
+	}
+	if !strings.Contains(err.Error(), "source in cooldown") {
+		t.Fatalf("unpinned peer error = %v, want the Tier 2 cooldown close", err)
+	}
+}
+
+// TestV1ALPNClientRejectedAtTLS is the negative test for the v1 → v2 ALPN break
+// (Task P3, Decision S1 of Flow 004).
+//
+// Setup: a server Transport through the normal production path (it advertises
+// "arx-core/2"), and a client whose TLS config is built by hand with the pre-P3
+// token "arx-core/1". The client's config is not hand-written from scratch: it
+// is production's buildTLSConfig with only NextProtos overridden, so the single
+// thing the test changes is the version a v1 peer would have offered.
+//
+// Expectation: quic.DialAddr returns an error and no connection is established.
+// ALPN is negotiated inside the TLS handshake, before any challenge stream
+// exists, so the failure lands below the protocol layer — a v1 peer never
+// reaches the code that would have computed a different transcript. This is the
+// mechanism that makes v1 and v2 mutually exclusive instead of
+// backward-compatible: the mismatch is caught at the earliest point where it can
+// be caught, so the mesh cannot be upgraded half at a time.
+//
+// The error text is deliberately not asserted: it comes from the TLS library and
+// its wording varies between versions. The security property under test is that
+// the connection cannot be established at all, not how the rejection is phrased.
+func TestV1ALPNClientRejectedAtTLS(t *testing.T) {
+	serverDir := t.TempDir()
+	clientDir := t.TempDir()
+
+	serverCfg := validConfig(t, serverDir)
+	serverCfg.Listen = "127.0.0.1:0"
+	serverTr, err := New(serverCfg)
+	if err != nil {
+		t.Fatalf("New(server): %v", err)
+	}
+
+	clientTr, err := New(validConfig(t, clientDir))
+	if err != nil {
+		t.Fatalf("New(client): %v", err)
+	}
+
+	// Guard the premise of the test. If buildTLSConfig ever regressed back to
+	// advertising v1, the override below would no longer be a v1 peer — it would
+	// match production and the test would pass for the wrong reason.
+	if got := clientTr.buildTLSConfig("test-host").NextProtos; len(got) != 1 || got[0] != alpnArxCoreV2 {
+		t.Fatalf("premise broken: buildTLSConfig advertises %v, want [%s]", got, alpnArxCoreV2)
+	}
+
+	listener, err := quic.ListenAddr(serverCfg.Listen, serverTr.buildTLSConfig(""), serverTr.buildQUICConfig())
+	if err != nil {
+		t.Fatalf("quic.ListenAddr: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	// The v1 client: production's config with the ALPN token replaced.
+	v1TLS := clientTr.buildTLSConfig("test-host")
+	v1TLS.NextProtos = []string{"arx-core/1"}
+
+	// ctx with a short deadline: an ALPN mismatch must fail fast, not hang until
+	// the handshake timeout. A hang here would mean the server accepted the v1
+	// offer and the test would be measuring a timeout rather than a rejection.
+	dialCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	conn, err := quic.DialAddr(dialCtx, listener.Addr().String(), v1TLS, clientTr.buildQUICConfig())
+	if err == nil {
+		_ = conn.CloseWithError(0, "test cleanup")
+		t.Fatalf("v1 ALPN client was accepted by a v2 server; ALPN mismatch must reject at the TLS layer (error path expected, got a live conn to %s)", listener.Addr())
+	}
+}
+
+func TestConfiguredPeerByFingerprintFound(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: "sha256:aaaa"}}
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, ok := tr.configuredPeerByFingerprint("sha256:aaaa")
+	if !ok {
+		t.Fatal("expected a match, got none")
+	}
+	if got.Host != "peerA:4433" {
+		t.Errorf("got Host %q, want %q", got.Host, "peerA:4433")
+	}
+}
+
+func TestConfiguredPeerByFingerprintNotFound(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: "sha256:aaaa"}}
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, ok := tr.configuredPeerByFingerprint("sha256:bbbb"); ok {
+		t.Fatal("expected no match for an unconfigured fingerprint")
+	}
+}
+
+func TestConfiguredPeerByFingerprintIgnoresEmptyFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: ""}}
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, ok := tr.configuredPeerByFingerprint(""); ok {
+		t.Fatal("an empty Fingerprint entry must never match, even a lookup for an empty string — TOFU peers are not a lookup target")
+	}
+}
+
+func TestConfiguredPeerByFingerprintConcurrentWithRosterWriteNoRace(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: "sha256:aaaa"}}
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			tr.rosterMu.Lock()
+			tr.peers = append(tr.peers, PeerConfig{Host: "x", Fingerprint: "sha256:x"})
+			tr.rosterMu.Unlock()
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		tr.configuredPeerByFingerprint("sha256:aaaa")
+	}
+	<-done
 }

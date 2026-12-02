@@ -47,7 +47,7 @@ func twoNodeTransports(t *testing.T) (trA, trB *transport.Transport, cleanup fun
 	// PairingSecret (Flow 006 Decision 2): mesh-wide, required by
 	// Validate() whenever Peers is non-empty, and must match on both
 	// sides for the mutual challenge's pairing-HMAC leg to succeed.
-	const testPairingSecret = "queue-test-mesh-pairing-secret"
+	const testPairingSecret = "ce3addf057ffe24b3f4d983c5dcbcd72ebcc6bef3a881fbfa5598a561a446065"
 
 	cfgB := transport.Config{
 		Enabled:        true,

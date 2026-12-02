@@ -803,6 +803,268 @@ func TestSendLoopChannelCloseDrainsWithErrPeerUnavailable(t *testing.T) {
 	}
 }
 
+// ========================== HP-B3 tests (Decision 9 of Flow 004) ==========================
+
+// hpB3Dialer is HP-B3's dialer for the concurrent-teardown regression
+// test. It hands peer.run the pre-built loopback conn on every Dial
+// call — no real handshake, so the test can run thousands of
+// connect → dispatch → teardown → redial cycles inside its bounded
+// window — and closes that conn immediately after returning it so
+// peer.run's own teardown block (the one Decision 9 protects) fires as
+// production code rather than as a test-side copy of it.
+//
+// Closing on the first Dial is what makes the cycle tight: every
+// subsequent iteration publishes a fresh empty lanes map, DispatchConn
+// returns at once on the already-closed conn, and the teardown block
+// closes whatever lane the sender managed to create during that
+// publish window — which is exactly the interleave the old
+// laneFor-then-send pattern could not make mutually exclusive with the
+// enqueue.
+type hpB3Dialer struct {
+	conn      *quic.Conn
+	closeOnce sync.Once
+	calls     atomic.Int64
+}
+
+func (d *hpB3Dialer) Dial(ctx context.Context, peer PeerConfig) (*quic.Conn, error) {
+	d.calls.Add(1)
+	d.closeOnce.Do(func() {
+		_ = d.conn.CloseWithError(0, "hp-b3: force peer.run teardown")
+	})
+	return d.conn, nil
+}
+
+// TestSendToPeerNoRaceOnConcurrentTeardown is the HP-B3 regression
+// proof for Decision 9 of Flow 004. It runs peer.run in a goroutine so
+// the teardown block is production code, and concurrently calls
+// SendToPeer (which is what the fix must make atomic: lookup +
+// non-blocking enqueue under one sendMu critical section) from several
+// sender goroutines for the whole test window.
+//
+// Before the fix, the enqueue happened after sendMu was released, so
+// peer.run could close the lane between laneFor returning and the
+// caller's send — a send on a closed channel panics, and the select's
+// default branch does not help because it only guards against blocking
+// on a full lane. The sender goroutines therefore recover: a recovered
+// panic is recorded and asserted as a failure, which is what makes this
+// test fail on the pre-fix code instead of crashing the test binary.
+//
+// Run with -race and -count=20: the window is timing-dependent, so one
+// pass alone is not evidence.
+func TestSendToPeerNoRaceOnConcurrentTeardown(t *testing.T) {
+	clientConn, _, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	host := "teardown-race.example:4097"
+	p := NewPeer(PeerConfig{Host: host})
+	d := &hpB3Dialer{conn: clientConn}
+	p.dialer = d
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{host: p}
+	tr.rosterMu.Unlock()
+
+	// Bounded window, and a slightly longer ctx so a sender stuck
+	// waiting on ackCh is released by cancellation rather than hanging
+	// the test. peer.run exits on ctx cancel, so the goroutine cannot
+	// outlive the test.
+	window := 3 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), window+2*time.Second)
+	defer cancel()
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- p.run(ctx, nil, nil, nil) }()
+
+	frame := &pb.Frame{ProtocolVersion: CurrentProtocolVersion, Body: &pb.Frame_EventForward{
+		EventForward: &pb.EventForward{QueueName: "hp-b3", Payload: []byte("racing")},
+	}}
+
+	var (
+		panics       atomic.Int64
+		iterations   atomic.Int64
+		liveLaneHits atomic.Int64 // an enqueue reached a live lane (not nil-map)
+		deadline     = time.Now().Add(window)
+	)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for time.Now().Before(deadline) {
+				// Recover inside the loop, not around it: a send on a
+				// closed channel panics per call, so one hit must not
+				// end the whole window — the test reports it instead of
+				// letting the binary die.
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							panics.Add(1)
+							t.Logf("hp-b3: send on closed channel detected: %v", r)
+						}
+					}()
+					iterations.Add(1)
+					err := tr.SendToPeer(ctx, host, frame)
+					if err != nil && !errors.Is(err, ErrPeerUnavailable) && !errors.Is(err, ErrPeerBufferFull) {
+						liveLaneHits.Add(1)
+					}
+				}()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if err := <-runDone; err != nil {
+		t.Fatalf("peer.run returned error: %v", err)
+	}
+
+	if panics.Load() > 0 {
+		t.Fatalf("HP-B3 race: %d send-on-closed-channel panic(s) in %d iterations — Decision 9's atomic enqueue under sendMu is not holding", panics.Load(), iterations.Load())
+	}
+
+	// The harness must have actually exercised the shape Decision 9
+	// protects: at least one teardown → redial cycle AND at least one
+	// enqueue that reached a live lane. Without these the test would be
+	// asserting nothing about the concurrency it is named for.
+	if d.calls.Load() < 2 {
+		t.Fatalf("dial cycles = %d, want >= 2 (no concurrent teardown/redial happened, so the window was never exercised)", d.calls.Load())
+	}
+	if liveLaneHits.Load() == 0 {
+		t.Fatalf("live-lane enqueues = 0, want > 0 (every call hit the nil lanes map, so enqueue and teardown never overlapped — the test is not testing the race): iterations = %d", iterations.Load())
+	}
+
+	t.Logf("hp-b3: %d iterations, %d dial cycles, %d live-lane enqueues, 0 panic", iterations.Load(), d.calls.Load(), liveLaneHits.Load())
+}
+
+// TestTryEnqueueSucceedsWhenLaneLive is HP-B3's happy path: an
+// enqueue on a live lanes map returns nil and the job actually reaches
+// the lane. tryEnqueue spawns sendLaneLoop for a newly created lane,
+// so the job can be consumed either by the test's read of the channel
+// or by that goroutine's wire write — both prove the same thing, so
+// the test accepts whichever wins, with a timeout guard.
+func TestTryEnqueueSucceedsWhenLaneLive(t *testing.T) {
+	clientConn, _, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	p := NewPeer(PeerConfig{Host: "live-lane.example:4097"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p.sendMu.Lock()
+	p.conn = clientConn
+	p.connCtx = ctx
+	p.connDbg = discardPeerDebugLogger{}
+	p.lanes = make(map[string]chan sendJob)
+	p.sendMu.Unlock()
+
+	job := sendJob{
+		frame: &pb.Frame{ProtocolVersion: CurrentProtocolVersion, Body: &pb.Frame_EventForward{
+			EventForward: &pb.EventForward{QueueName: "q1", Payload: []byte("live")},
+		}},
+		ackCh: make(chan error, 1),
+	}
+
+	if err := p.tryEnqueue("q1", job); err != nil {
+		t.Fatalf("tryEnqueue(live lane) = %v, want nil", err)
+	}
+
+	p.sendMu.Lock()
+	ch := p.lanes["q1"]
+	p.sendMu.Unlock()
+	if ch == nil {
+		t.Fatal("tryEnqueue did not create the \"q1\" lane")
+	}
+
+	select {
+	case got := <-ch:
+		if got.frame == nil || got.ackCh != job.ackCh {
+			t.Errorf("lane received %+v, want the job tryEnqueue enqueued", got)
+		}
+	case err := <-job.ackCh:
+		if err != nil {
+			t.Fatalf("sendLaneLoop acked %v, want nil (job reached the live lane but failed to reach the wire)", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("job neither read from the lane nor acked within 5s")
+	}
+}
+
+// TestTryEnqueueRejectsWhenLanesNil is HP-B3's "peer is not connected"
+// path: a Peer with lanes == nil (idle, dialing or backing off — the
+// state peer.run publishes before any lane exists) must return
+// ErrPeerUnavailable without touching a channel, because returning
+// before the enqueue is precisely what makes the two outcomes of
+// Decision 9 mutually exclusive.
+func TestTryEnqueueRejectsWhenLanesNil(t *testing.T) {
+	p := NewPeer(PeerConfig{Host: "idle.example:4097"})
+
+	job := sendJob{
+		frame: &pb.Frame{ProtocolVersion: CurrentProtocolVersion},
+		ackCh: make(chan error, 1),
+	}
+
+	if err := p.tryEnqueue("", job); !errors.Is(err, ErrPeerUnavailable) {
+		t.Errorf("tryEnqueue(nil lanes) = %v, want ErrPeerUnavailable", err)
+	}
+}
+
+// TestTryEnqueueRejectsWhenLaneFull is HP-B3's backpressure path: a
+// lane already holding sendBufferSize jobs (no drain goroutine — the
+// lane is deliberately orphaned, as in TestSendToPeerBufferFull) must
+// return ErrPeerBufferFull rather than block. The lane is pre-filled
+// BEFORE tryEnqueue is called, so tryEnqueue finds an existing channel
+// and does not spawn a goroutine that would drain the test's evidence.
+func TestTryEnqueueRejectsWhenLaneFull(t *testing.T) {
+	p := NewPeer(PeerConfig{Host: "full.example:4097"})
+
+	ch := make(chan sendJob, sendBufferSize)
+	for i := 0; i < sendBufferSize; i++ {
+		ch <- sendJob{frame: &pb.Frame{}, ackCh: make(chan error, 1)}
+	}
+	p.sendMu.Lock()
+	p.lanes = map[string]chan sendJob{"q1": ch}
+	p.sendMu.Unlock()
+
+	job := sendJob{frame: &pb.Frame{}, ackCh: make(chan error, 1)}
+	if err := p.tryEnqueue("q1", job); !errors.Is(err, ErrPeerBufferFull) {
+		t.Errorf("tryEnqueue(full lane) = %v, want ErrPeerBufferFull", err)
+	}
+	if len(ch) != sendBufferSize {
+		t.Errorf("lane len = %d, want unchanged at %d (the rejected job must not have been added)", len(ch), sendBufferSize)
+	}
+}
+
+// TestTryEnqueueFindsExistingLaneSharesChannel is HP-B3's isolation
+// guard: two enqueues on the same laneKey must land on the same
+// channel, so tryEnqueue's lazy creation does not fork a second lane
+// (and a second sendLaneLoop goroutine) per laneKey.
+func TestTryEnqueueFindsExistingLaneSharesChannel(t *testing.T) {
+	p := NewPeer(PeerConfig{Host: "same-lane.example:4097"})
+	p.sendMu.Lock()
+	p.lanes = map[string]chan sendJob{"q1": make(chan sendJob, sendBufferSize)}
+	existing := p.lanes["q1"]
+	p.sendMu.Unlock()
+
+	if err := p.tryEnqueue("q1", sendJob{frame: &pb.Frame{}, ackCh: make(chan error, 1)}); err != nil {
+		t.Fatalf("tryEnqueue(existing lane) = %v, want nil", err)
+	}
+	if err := p.tryEnqueue("q1", sendJob{frame: &pb.Frame{}, ackCh: make(chan error, 1)}); err != nil {
+		t.Fatalf("tryEnqueue(existing lane, second call) = %v, want nil", err)
+	}
+
+	p.sendMu.Lock()
+	after := p.lanes["q1"]
+	p.sendMu.Unlock()
+	if after != existing {
+		t.Errorf("lane \"q1\" resolved to %v, want the same channel as the first call (%v)", after, existing)
+	}
+}
+
 // TestRouterTelemetryHandlerDispatchesRegisteredQueue is the C2 happy
 // path: an EventForward frame whose queue_name matches a registered
 // InboundHandler is delivered to it verbatim.
@@ -1214,5 +1476,92 @@ func TestDispatchStreamCleanEOFReturns(t *testing.T) {
 	}
 	if got := len(telem.received()); got != 0 {
 		t.Errorf("telemetry handler received %d frames; want 0 (empty stream)", got)
+	}
+}
+
+// TestSessionExporterEqualOnBothEnds is the P2 property test for the
+// relay-attack defense (Decision S1): the TLS 1.3 exporter is a
+// symmetric function of the session's key schedule, so both ends of
+// the SAME session must derive the same value for the same label.
+// The verifier needs this: it recomputes the prover's transcript
+// using its own exporter value, and that only works if both ends
+// agree. If this test fails, P3's transcript verification can never
+// succeed for an honest peer.
+func TestSessionExporterEqualOnBothEnds(t *testing.T) {
+	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	clientValue, err := sessionExporter(clientConn)
+	if err != nil {
+		t.Fatalf("sessionExporter on client: %v", err)
+	}
+	serverValue, err := sessionExporter(serverConn)
+	if err != nil {
+		t.Fatalf("sessionExporter on server: %v", err)
+	}
+
+	if !bytes.Equal(clientValue, serverValue) {
+		t.Fatalf("exporter is not symmetric across the two ends of the same session: client=%x server=%x", clientValue, serverValue)
+	}
+
+	// The transcript contract in challengeTranscript assumes a fixed-size
+	// exporter (no len16 prefix), so a short value would silently break the
+	// wire format — assert the length the contract expects.
+	if len(clientValue) != challengeNonceSize {
+		t.Fatalf("exporter is %d bytes; want %d (challengeTranscript treats exporter as fixed-size)", len(clientValue), challengeNonceSize)
+	}
+}
+
+// TestSessionExporterDiffersAcrossConnections is the P2 property test for the
+// cross-session half of the relay defense: two independent QUIC/TLS sessions
+// have different key schedules, so the exporter for the same label must differ
+// across them. This is exactly what makes a relayed challenge/response pair
+// useless — the transcript the prover signed carries the signing session's
+// exporter, and the attacker's session produces a different one. The P5
+// integration test checks this at the handshake level; this test checks the
+// primitive itself, so a divergence in ExportKeyingMaterial behaviour shows up
+// here rather than in P3.
+func TestSessionExporterDiffersAcrossConnections(t *testing.T) {
+	clientA, serverA, cleanupA := setupSendHalfLoopback(t)
+	defer cleanupA()
+
+	clientB, serverB, cleanupB := setupSendHalfLoopback(t)
+	defer cleanupB()
+
+	expA, err := sessionExporter(clientA)
+	if err != nil {
+		t.Fatalf("sessionExporter session A client: %v", err)
+	}
+	expB, err := sessionExporter(clientB)
+	if err != nil {
+		t.Fatalf("sessionExporter session B client: %v", err)
+	}
+
+	if bytes.Equal(expA, expB) {
+		t.Fatalf("exporter is not session-bound: session A produced %x and session B produced the same value", expA)
+	}
+
+	// Within-session agreement must still hold on both sides of both sessions:
+	// the relay defense depends on cross-session difference combined with
+	// within-session agreement, so checking only one half would hide a bug in
+	// the other.
+	expAOtherEnd, err := sessionExporter(serverA)
+	if err != nil {
+		t.Fatalf("sessionExporter session A server: %v", err)
+	}
+	if !bytes.Equal(expA, expAOtherEnd) {
+		t.Fatalf("session A is not symmetric: client=%x server=%x", expA, expAOtherEnd)
+	}
+
+	expBOtherEnd, err := sessionExporter(serverB)
+	if err != nil {
+		t.Fatalf("sessionExporter session B server: %v", err)
+	}
+	if !bytes.Equal(expB, expBOtherEnd) {
+		t.Fatalf("session B is not symmetric: client=%x server=%x", expB, expBOtherEnd)
+	}
+
+	if bytes.Equal(expAOtherEnd, expBOtherEnd) {
+		t.Fatalf("session-bound exporter collides across sessions on the server side: %x and %x", expAOtherEnd, expBOtherEnd)
 	}
 }

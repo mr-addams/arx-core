@@ -20,12 +20,19 @@ The key file is 64 bytes (raw Ed25519 private key, RFC 8032 format).
 To bootstrap a node and print its fingerprint:
 
 ```go
+secret, err := transport.GeneratePairingSecret()
+if err != nil {
+    log.Fatalf("GeneratePairingSecret: %v", err)
+}
+
 cfg := transport.Config{
     Enabled:        true,
     IdentityPath:   "/etc/arx-core/node.key",
     KnownNodesPath: "/etc/arx-core/known-nodes",
     Listen:         "0.0.0.0:4097",
-    PairingSecret:  "...", // required once Peers is non-empty — see below
+    // Required at Enabled=true regardless of Peers: Validate gates admission
+    // on first contact even when this node has no configured outbound peers.
+    PairingSecret: secret,
 }
 
 tr, err := transport.New(cfg)
@@ -46,15 +53,20 @@ PROTOCOL.md §4): a first-contact attempt whose HMAC tag does not match this
 secret is rejected before it is ever pinned, closing the pre-Flow-006 gap
 where any node that could reach the listener was auto-trusted.
 
-1. Generate a secret once (e.g. `openssl rand -hex 32`) — treat it with the
-   same access-control posture as an identity key.
+1. Generate a secret once with `transport.GeneratePairingSecret()` — it returns
+   64 hex characters for 32 random bytes — or with `openssl rand -hex 32`;
+   treat it with the same access-control posture as an identity key.
 2. Copy the SAME value into every node's `Config.PairingSecret` in the mesh.
-3. `Config.Validate()` rejects `Enabled=true` with a non-empty `Peers` and
-   an empty `PairingSecret` — the gate cannot be silently skipped.
-4. After first contact, the secret is superseded per-peer by an
-   automatically-rotating derived value (see "Key Rotation," §3) — the
-   original `PairingSecret` value only matters for a NODE'S FIRST EVER
-   contact with each peer, not every reconnect.
+3. `Config.Validate()` rejects `Enabled=true` when `PairingSecret` is empty,
+   regardless of `Peers`, and rejects a value that is not valid hex or that
+   decodes to fewer than 32 bytes — the gate cannot be silently skipped.
+4. After first contact, the fingerprint is pinned and the pairing secret
+   is never re-checked again for that peer (TLS plus the per-session
+   Ed25519 signature authenticate every reconnect) — the `PairingSecret`
+   value only matters for a NODE'S FIRST EVER contact with each peer, not
+   every reconnect. Flow 004 removed the automatically-rotating per-peer
+   secret ("ratchet") that an earlier version of this document described
+   here; see PROTOCOL.md §4 for the current (first-contact-only) model.
 
 **This is coarser than per-peer identity pinning.** It answers "does this
 caller know our mesh's bootstrap secret," not "is this specifically node
@@ -69,6 +81,8 @@ by 64 lowercase hex characters (SHA-256 of the Ed25519 public key).
 - File permissions are `0600` automatically.
 - Back up the key file. Losing it forces a key rotation across all peers.
 - On-disk encryption is the operator's responsibility.
+
+**Replacing the mesh secret** (e.g. suspected compromise, routine rotation policy): generate a new `PairingSecret`, distribute it to every node, restart each node. Already-pinned peers are unaffected — the pairing secret only gates a fingerprint's FIRST contact, so replacing it does not disconnect or re-challenge any peer that is already known on either side. Only a brand-new node (or a node whose known-nodes file was reset) needs the new secret to complete its first contact.
 
 ### Fingerprint Exchange Procedure
 
@@ -151,12 +165,6 @@ who lands the first connection will be pinned as the legitimate peer.
 > (the new key just needs the mesh's `PairingSecret`, not a pre-share dance
 > with every peer) but the pre-share sequence below is still the safer,
 > zero-downtime-guaranteed procedure and remains the recommendation.
->
-> Separately, do not confuse identity-key rotation (this section, a manual,
-> operator-initiated action) with the Flow 006 pairing-secret RATCHET
-> (PROTOCOL.md §4), which is automatic, silent, and rotates a DIFFERENT
-> secret (the per-peer pairing tag, not the Ed25519 identity) after every
-> successful session — no operator action, no restart, nothing to do here.
 
 Key rotation is the most safety-critical operation. The transport uses TOFU
 with hard-reject on mismatch (DECISION D24), so a key change on one node
@@ -364,6 +372,37 @@ ownership of the corresponding private key. Possible causes:
 **Operator action:** investigate the peer's identity file. If the file is
 corrupted, restore from backup or generate a new key and re-pin on all peers.
 
+### Node Fails to Start: Malformed Known-Nodes File
+
+If the known-nodes file is malformed (a line without the expected `|`
+separator, or a pre-Flow-006 host-first line), `transport.New` fails at
+construction time instead of silently starting with an empty trust store:
+
+```
+transport: load known-nodes: malformed line 3: expected 2 or 4 '|'-separated fields (fingerprint|host[|current|previous]), got 1
+```
+
+The error is surfaced by `New` calling `KnownNodes.Load()` immediately after
+construction (Decision H1 of Flow 004). A missing file is NOT an error — that
+is the normal first-start case and `New` succeeds. Only a present-but-broken
+file fails.
+
+What it means: the file exists but a line does not match the canonical
+`<fingerprint>|<host>` format (see §6). This happens when the file is
+hand-edited incorrectly, corrupted on disk, or written in a pre-Flow-006
+format that the store no longer accepts.
+
+What to do:
+
+1. Inspect the file (see §6 for the canonical format). Find the line the
+   error names and check its `|` separators and `sha256:` prefix.
+2. If the file is recoverable, fix the offending line(s) by hand and
+   restart the node.
+3. If the file is unrecoverable, restore it from backup and restart.
+4. If the file is truly gone and no critical peer pins depend on it, delete
+   it and let the node restart with a fresh, empty known-nodes — every peer
+   will then re-pin on first contact (see §1 / §2).
+
 ### Log Lines to Grep
 
 | What to look for | Log pattern | Severity |
@@ -397,12 +436,12 @@ To manually edit the known-nodes file:
 Configurable via `Config.KnownNodesPath`. Required when `Enabled` is `true`.
 No default and no env var in v0.1.0 (the path must be explicitly supplied).
 
-### Format (Flow 006 — breaking change from v0.6.x)
+### Format (canonical — 2 fields; Flow 006 4-field is legacy read-only)
 
 One entry per line, **keyed by fingerprint**:
 
 ```
-<fingerprint>|<host>|<pairing-secret-current>|<pairing-secret-previous>
+<fingerprint>|<host>
 ```
 
 - **fingerprint (the key):** the canonical `sha256:<hex>` fingerprint — the
@@ -411,38 +450,41 @@ One entry per line, **keyed by fingerprint**:
 - **host:** the peer's last-seen dial address. Diagnostic only — never
   gates a trust decision; do not hand-edit this expecting it to enforce
   anything.
-- **pairing-secret-current / -previous:** hex-encoded HKDF output, the
-  Decision 3 ratchet state. Empty for a peer pinned before its first
-  successful pairing round completed. Do not hand-edit these — an
-  incorrect value here causes a spurious ratchet-desync hard-reject on the
-  next session, not a security improvement.
-- **Separator:** `|` (pipe), 4 fields (`strings.SplitN(line, "|", 4)`).
+- **Separator:** `|` (pipe), 2 fields (`strings.SplitN(line, "|", 4)`).
 - **Comments:** lines starting with `#` are ignored.
 - **Blank lines:** ignored.
 - **Permissions:** `0600` (owner read/write only).
 - **Atomic save:** the transport writes via temp-file-then-rename. A crash
   during save leaves the old file intact.
-- **Not compatible with pre-Flow-006 files.** No automatic migration
-  (arx-core is pre-1.0) — delete the old file and re-pin on next contact.
+- **Legacy 4-field files:** a pre-RA7 file with the
+  `<fingerprint>|<host>|<pairing-secret-current>|<pairing-secret-previous>`
+  format still Loads (the two secret slots are ignored on read). The first
+  Pin after upgrade transparently rewrites the whole file in the 2-field
+  format — no manual migration needed.
+- **Not compatible with pre-Flow-006 host-first files.** No automatic
+  migration (arx-core is pre-1.0) — delete the old file and re-pin on next
+  contact.
 
 ### Example
 
 ```
 # hub
-sha256:4f8a2b3c1d9e7f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a|hub.example.net:4097|a1b2c3d4e5f6...|
-# spoke-1 (has completed at least one ratchet rotation)
-sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789|spoke-1.example.net:4097|f6e5d4c3b2a1...|a1b2c3d4e5f6...
+sha256:4f8a2b3c1d9e7f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a|hub.example.net:4097
+# spoke-1
+sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789|spoke-1.example.net:4097
 ```
 
 ### Manual Editing Procedure
 
 1. Open the file in a text editor.
-2. Add or remove whole lines (fingerprint + all 4 fields together). Do NOT
-   hand-craft a pairing-secret field — those are only ever produced by the
-   HKDF ratchet; an operator-invented value will fail the next session's
-   verification.
+2. Add or remove whole lines (fingerprint + host together). Each data line
+   is exactly `fingerprint|host`.
 3. Save the file.
 4. Restart the node for changes to take effect (no live reload).
+
+> If you open a pre-RA7 file that still has 4 fields, you can leave it as is
+> — the first Pin rewrites it to the 2-field format automatically. Or edit
+> each line down to `fingerprint|host` by hand.
 
 The transport's `KnownNodes.Load()` method can re-read the file at runtime,
 but SIGHUP wiring is a future-flow task (DECISION D25 forbids live
@@ -478,6 +520,15 @@ cfg.RateLimit = transport.RateLimitConfig{
   aggressive `Peer` redial backoff during a rolling restart) needs headroom
   above the normal churn rate, or legitimate peers will trip Tier 2's
   cooldown.
+- **Pinned fingerprints are exempt from Tier 2 cooldown** (Decision S8). A
+  peer already in the `known-nodes` store is not counted against the Tier 2
+  threshold, so a known peer's reconnect is never closed as "source in
+  cooldown". This is an intentional reduction of cost, not a security
+  weakening: Tier 2 exists to protect the challenge/dispatch path from a
+  source the operator has no trusted identity for, and the pin already
+  proves that identity. A connection presenting a fingerprint the store has
+  never seen is still limited as before — the exemption is conditional on the
+  pin, not on the source address.
 
 ---
 

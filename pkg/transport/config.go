@@ -62,6 +62,8 @@
 package transport
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -153,6 +155,9 @@ type PeerConfig struct {
 //     and no env var (same reasoning as IdentityPath).
 //   - Peers is the config-level roster; R1 converts it into *Peer
 //     instances with state. Empty is a valid "no peers yet" state.
+//   - PairingSecret is required whenever Enabled is true (Decision S2 of
+//     Flow 004), independent of Peers, and must be hex decoding to at
+//     least 32 bytes. GeneratePairingSecret is the canonical producer.
 //
 // Zero-value Config: equivalent to {Enabled: false, no paths, no peers}.
 // A caller who wants the transport enabled must populate at least
@@ -189,8 +194,11 @@ type Config struct {
 	// an unrecognised fingerprint must prove knowledge of this secret
 	// (via an HMAC tag riding the existing signed-challenge exchange,
 	// quic.go's runChallengeOutbound/runChallengeInbound) before it is
-	// ever pinned. Required whenever Enabled and len(Peers) > 0 — see
-	// Validate.
+	// ever pinned. Required whenever Enabled is true, regardless of
+	// Peers, and must be a hex string decoding to at least 32 bytes —
+	// see Validate (Decision S2 of Flow 004 tightened this from the
+	// Flow 006 "only when Peers is non-empty" rule). The canonical
+	// source of a compliant value is GeneratePairingSecret.
 	//
 	// Deliberately mesh-wide, not per-PeerConfig: on the accept side, the
 	// connecting fingerprint is unknown until AFTER the pairing check
@@ -201,6 +209,15 @@ type Config struct {
 	// "is this specifically node X" — a coarser guarantee than TOFU's
 	// per-fingerprint pinning that follows once a peer is admitted.
 	PairingSecret string
+
+	// StrictPeerAllowlist (Decision S9 of Flow 004): when true, every entry
+	// in Peers must have a non-empty Fingerprint, and Validate rejects any
+	// entry without one. Default false (the lenient TOFU-on-first-contact
+	// behaviour Flow 006 shipped is unchanged unless an operator opts in).
+	// When true, it also gates a separate inbound check (AL3, a later
+	// task, not implemented by this one): an unlisted fingerprint dialing
+	// in is rejected before the challenge handshake runs.
+	StrictPeerAllowlist bool
 
 	// RateLimit configures Flow 006 Decision 4's two-tier connection-rate
 	// limiting. Zero value (MaxAttemptsPerWindow == 0) disables both
@@ -271,7 +288,9 @@ func applyDefaults(cfg Config) Config {
 //     be non-empty (applyDefaults guarantees this when called first
 //     — callers that skip applyDefaults get a validation error
 //     here, which is the loud failure the spec demands); each
-//     PeerConfig in Peers must have a non-empty Host.
+//     PeerConfig in Peers must have a non-empty Host; PairingSecret is
+//     required regardless of Peers and must decode from hex to at least
+//     32 bytes (Decision S2 of Flow 004).
 //
 // Peers[].Fingerprint is NOT validated: empty is the legitimate
 // "TOFU on first contact" path (D24 §5), and a non-empty value
@@ -347,25 +366,119 @@ func (c *Config) Validate() error {
 	// concrete Save() error rather than us pre-validating and
 	// giving a less-actionable message.
 
-	// Peers: each entry's Host must be non-empty. Fingerprint
-	// is not validated (empty = TOFU, see function comment).
+	// KnownNodesPath: same parent-dir-exists / not-a-directory
+	// rules as IdentityPath (mirrored). A missing parent dir or a
+	// path pointing at a directory would otherwise surface only on
+	// the first Pin at runtime, failing every handshake with an
+	// opaque error. Catch it here at config load.
+	knownNodesDir := filepath.Dir(c.KnownNodesPath)
+	if _, err := os.Stat(knownNodesDir); err != nil {
+		return fmt.Errorf("transport: Config.KnownNodesPath parent dir %q: %w", knownNodesDir, err)
+	}
+
+	// KnownNodesPath must not point at an existing directory. The
+	// check is "does a non-file exist here?" — if the path is an
+	// existing file, the next step (load-or-read) will handle it;
+	// if it is a directory, reading would fail with a confusing
+	// error later. Catch it here with a specific message.
+	if info, err := os.Stat(c.KnownNodesPath); err == nil {
+		if info.IsDir() {
+			return fmt.Errorf("transport: Config.KnownNodesPath %q is a directory, not a file", c.KnownNodesPath)
+		}
+	}
+	// err != nil at this point means "does not exist" — fine, that
+	// is the first-start case. Any other stat error (perm denied
+	// etc.) is also fine: the runtime will surface it as a
+	// concrete error rather than us pre-validating and giving a
+	// less-actionable message.
+
 	for i, p := range c.Peers {
-		if p.Host == "" {
-			return fmt.Errorf("transport: Config.Peers[%d].Host is required when Enabled=true", i)
+		if err := validatePeerConfig(i, p, c.StrictPeerAllowlist); err != nil {
+			return err
 		}
 	}
 
-	// PairingSecret (Flow 006 Decision 2): required whenever there is at
-	// least one configured peer — an admission gate that is off by
-	// default does not close the gap it exists for. Deliberately not
-	// required when Peers is empty: a node with no configured peers
-	// dials no one and, per this flow's scope, still needs SOME external
-	// mechanism (operator's own network ACLs) to control who can even
-	// reach its listener — arx-core does not invent a secret for a
-	// mesh that has no declared members yet.
-	if len(c.Peers) > 0 && c.PairingSecret == "" {
-		return fmt.Errorf("transport: Config.PairingSecret is required when Enabled=true and Peers is non-empty (Flow 006 admission control)")
+	// PairingSecret (Decision S2 of Flow 004): required at Enabled=true
+	// unconditionally, not just when Peers is non-empty — the listener
+	// always runs and accepts first-contact dials regardless of whether
+	// this node has any OUTBOUND peers configured, so an empty secret
+	// would leave the admission gate open for any inbound connection.
+	// This tightens the previous Flow 006 rule (required only when
+	// Peers was non-empty).
+	//
+	// The value must be a hex string decoding to at least 32 bytes — a
+	// short or malformed secret is rejected immediately at startup, with
+	// no transitional WARN-only release (Konstantin's call: pre-
+	// production, no one depends on lenient behaviour yet).
+	if c.PairingSecret == "" {
+		return fmt.Errorf("transport: Config.PairingSecret is required when Enabled=true (Decision S2 of Flow 004); use transport.GeneratePairingSecret() to create one")
+	}
+	secretBytes, err := hex.DecodeString(c.PairingSecret)
+	if err != nil {
+		return fmt.Errorf("transport: Config.PairingSecret must be a hex string (Decision S2 of Flow 004); use transport.GeneratePairingSecret() to create one: %w", err)
+	}
+	if len(secretBytes) < 32 {
+		return fmt.Errorf("transport: Config.PairingSecret decodes to %d bytes, want at least 32 (Decision S2 of Flow 004); use transport.GeneratePairingSecret() to create one", len(secretBytes))
+	}
+
+	// RateLimit (Flow 006 Decision 4): guard against the silent no-op
+	// misconfiguration where MaxAttemptsPerWindow > 0 but Window or
+	// CooldownDuration are left at their zero value. With a zero Window
+	// the fixed window "expires" on every call and with a zero
+	// CooldownDuration the penalty lapses instantly — both tiers look
+	// enabled in the config but do nothing. Validate rejects that shape
+	// so the operator gets a loud error at config load instead of a
+	// false sense of protection (Decision H9 of Flow 004).
+	if c.RateLimit.MaxAttemptsPerWindow < 0 {
+		return fmt.Errorf("transport: Config.RateLimit.MaxAttemptsPerWindow must be >= 0, got %d", c.RateLimit.MaxAttemptsPerWindow)
+	}
+	if c.RateLimit.MaxAttemptsPerWindow > 0 {
+		if c.RateLimit.Window <= 0 {
+			return fmt.Errorf("transport: Config.RateLimit.Window must be > 0 when MaxAttemptsPerWindow > 0 (got %v)", c.RateLimit.Window)
+		}
+		if c.RateLimit.CooldownDuration <= 0 {
+			return fmt.Errorf("transport: Config.RateLimit.CooldownDuration must be > 0 when MaxAttemptsPerWindow > 0 (got %v)", c.RateLimit.CooldownDuration)
+		}
 	}
 
 	return nil
+}
+
+// validatePeerConfig validates a single PeerConfig entry. index is the
+// entry's position in Config.Peers for the error message — pass -1 when
+// validating a single entry outside that slice (e.g. a future AddPeer call
+// validating one new entry, not part of this task).
+//
+// strict is Config.StrictPeerAllowlist (Decision S9 of Flow 004): when
+// true, Fingerprint must be non-empty — an unlisted/TOFU peer is not
+// allowed when the operator has opted into the strict allowlist.
+func validatePeerConfig(index int, p PeerConfig, strict bool) error {
+	if p.Host == "" {
+		return fmt.Errorf("transport: Config.Peers[%d].Host is required when Enabled=true", index)
+	}
+	if strict && p.Fingerprint == "" {
+		return fmt.Errorf("transport: Config.Peers[%d].Fingerprint is required when Enabled=true and StrictPeerAllowlist=true (index %d, host %q)", index, index, p.Host)
+	}
+	return nil
+}
+
+// GeneratePairingSecret returns a fresh, cryptographically random
+// pairing secret suitable for Config.PairingSecret: 32 bytes from
+// crypto/rand, hex-encoded (64 hex characters). Decision S2 of Flow
+// 004 — the canonical way to produce a value Validate accepts,
+// referenced by every error message Validate returns for a
+// malformed PairingSecret.
+//
+// Placed next to Validate because the two are a pair: Validate is the
+// gate that rejects a hand-typed or legacy value, and this is the only
+// way to produce a value that passes. A caller who generates the
+// secret here is guaranteed to satisfy both the "not empty" and the
+// "decodes to at least 32 bytes" rules without parsing the error text
+// of the rule into their own code.
+func GeneratePairingSecret() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("transport: GeneratePairingSecret: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
 }

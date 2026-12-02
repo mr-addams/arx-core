@@ -33,11 +33,19 @@ import (
 )
 
 func main() {
+    secret, err := transport.GeneratePairingSecret()
+    if err != nil {
+        log.Fatalf("transport.GeneratePairingSecret: %v", err)
+    }
+
     cfg := transport.Config{
         Enabled:        true,
         IdentityPath:   "/etc/arx-core/node.key",
         KnownNodesPath: "/etc/arx-core/known-nodes",
         Listen:         "0.0.0.0:4097",
+        // Required at Enabled=true regardless of Peers: the listener can accept
+        // first-contact dials even when this node has no configured outbound peers.
+        PairingSecret: secret,
     }
 
     tr, err := transport.New(cfg)
@@ -70,6 +78,9 @@ cfg := transport.Config{
     IdentityPath:   "/etc/arx-core/node.key",
     KnownNodesPath: "/etc/arx-core/known-nodes",
     Listen:         "0.0.0.0:4097",
+    // Use the same generated hex value on every node in the mesh. It is
+    // required at Enabled=true regardless of whether Peers is populated.
+    PairingSecret: "...",
     Peers: []transport.PeerConfig{
         {
             Host:        "peer-1.example.net:4097",
@@ -92,6 +103,13 @@ runtime: the QUIC listener, one dial/redial goroutine per configured peer,
 the heartbeat sender, the send-half (`SendToPeer`), and the receive-side
 router (`RegisterInboundQueue`) — everything below in this document works
 only after `Run` is called.
+
+`Run` does not return as soon as the context is cancelled: it waits for every
+peer goroutine to exit before returning (Flow 004 Decision 2), so shutdown
+latency is bounded by whatever step a peer is currently in —
+`handshakeTimeout` / `sleepBackoff` — rather than being instantaneous. A peer
+parked in a dial only exits on its own context cancellation, which is the
+per-peer context `Run` creates for it.
 
 ```go
 ctx, cancel := context.WithCancel(context.Background())
@@ -228,8 +246,11 @@ chain and the transport package. Key fields:
 | `Listen` | `string` | when enabled | `127.0.0.1:4097` | QUIC bind address. Overridden by env `ARXSENTINEL_TRANSPORT_LISTEN`. |
 | `KnownNodesPath` | `string` | when enabled | — | Path to the TOFU known-nodes file (fingerprint-keyed since Flow 006). See [OPERATIONS.md](OPERATIONS.md) for the format. |
 | `Peers` | `[]PeerConfig` | — | `[]` | Config-level peer roster. Each entry has `Host` (required) and `Fingerprint` (empty = TOFU on first contact). |
-| `PairingSecret` | `string` | when `Peers` non-empty | — | Flow 006 mesh-wide admission secret. Required by `Validate()` once any peer is configured. See [OPERATIONS.md §1](OPERATIONS.md#pairing-secret-provisioning-flow-006). |
+| `PairingSecret` | `string` | when `Enabled=true` | — | Flow 006 mesh-wide admission secret. Required regardless of `Peers` at `Enabled=true`; must be valid hex decoding to at least 32 bytes, preferably produced by `GeneratePairingSecret()`. See [OPERATIONS.md §1](OPERATIONS.md#pairing-secret-provisioning-flow-006). |
+| `StrictPeerAllowlist` | `bool` | — | `false` | Decision S9 of Flow 004. When true, every `Peers` entry must have a non-empty `Fingerprint` (Validate rejects empty ones); also gates the inbound fingerprint check in AL3. |
 | `RateLimit` | `RateLimitConfig` | — | zero value (off) | Flow 006 two-tier connection-rate limiting. See [OPERATIONS.md §7](OPERATIONS.md#7-connection-rate-limiting-flow-006-decision-4). |
+
+`MaxAttemptsPerWindow > 0` requires both `Window` and `CooldownDuration` to be set (> 0) — `Config.Validate()` rejects a config that enables rate limiting without them (Decision H9 of Flow 004).
 
 **Precedence chain for `Listen`:** explicit `cfg.Listen` > env var
 `ARXSENTINEL_TRANSPORT_LISTEN` > built-in default `127.0.0.1:4097`.
@@ -240,17 +261,20 @@ chain and the transport package. Key fields:
 
 The transport protects against:
 - **Passive DPI** — traffic looks like HTTP/3 (QUIC + TLS 1.3 over UDP, ALPN
-  `arx-core/1`). A passive observer cannot distinguish sentinel frames from
+  `arx-core/2`). A passive observer cannot distinguish sentinel frames from
   HTTP/3 without deeper inspection.
 - **In-flight tampering** — QUIC + TLS 1.3 AEAD provides integrity and
   confidentiality for every packet.
-- **MITM with a rotated/spoofed key** — a recognised fingerprint's
-  ratchet-desync hard-reject drops any connection whose pairing tag matches
-  none of the accepted candidates (Flow 006 Decision 3).
+- **MITM with a rotated/spoofed key** — a recognised (pinned) fingerprint is
+  authenticated by TLS plus a per-session Ed25519 signature; pairing-secret
+  re-verification is not part of this (Decision S3 of Flow 004 — see
+  PROTOCOL.md §4).
 - **Unauthorized node joining the mesh** — an unrecognised fingerprint must
-  prove knowledge of `PairingSecret` before it is ever pinned (Flow 006
-  Decision 2) — closes the pre-Flow-006 gap where any node that could reach
-  the listener was auto-trusted on first contact.
+  prove knowledge of `PairingSecret` before it is ever pinned (Decision S3
+  of Flow 004) — closes the pre-Flow-006 gap where any node that could reach
+  the listener was auto-trusted on first contact. With `Config.StrictPeerAllowlist`
+  (Decision S9) set to true, an unlisted fingerprint is rejected outright before
+  the handshake even runs, so first-contact auto-trust is opt-in rather than default.
 - **UDP/handshake flood (partial)** — optional two-tier per-IP rate limiting
   (Flow 006 Decision 4): a pre-handshake Retry-forcing tier and a
   post-handshake cooldown tier. Off by default; see
@@ -263,15 +287,45 @@ The transport does **NOT** protect against:
 - **Peer compromise after pinning** — an attacker who steals a peer's private
   key after the fingerprint was pinned will pass the TOFU check. Key rotation
   (see [OPERATIONS.md](OPERATIONS.md)) is the mitigation.
-- **Stolen `PairingSecret` with live config access** — the Decision 3 ratchet
-  narrows the blast radius of a STALE leaked secret, not a live one; an
-  attacker who can currently read the config sees the current secret too.
+- **Stolen `PairingSecret` with config access** — whoever reads the
+  config sees the mesh secret, live or historical; there is no rotation
+  that narrows this (Flow 004 removed the per-peer ratchet that
+  previously did, at the cost of fragile two-sided commit state — see
+  DECISIONS S3 of Flow 004). Treat `PairingSecret` with the same
+  access-control posture as the identity key.
 - **Distributed / high-volume UDP flood** — the rate limiter caps a SINGLE
   source IP; it is not a distributed-flood defense, and its counters are
   in-process (reset on restart, not shared across nodes). Rate-limit UDP at
   the firewall for volumetric attacks.
 
 See [PROTOCOL.md](PROTOCOL.md) for the full security model.
+
+---
+
+## Runtime peer management (Flow 004)
+
+`Transport.AddPeer(cfg PeerConfig) error` and `Transport.RemovePeer(host string) error`
+add or remove a peer from the mesh at runtime, without restarting the
+process or calling `Run` again.
+
+- **Before `Run`**: `AddPeer`/`RemovePeer` mutate the config-level `Peers`
+  list `Run` will pick up when it starts. `RemovePeer` on a host not yet
+  added returns `ErrUnknownPeer`.
+- **While running**: `AddPeer` validates `cfg` the same way `Config.Validate`
+  validates every `Peers` entry (`Config.StrictPeerAllowlist` still applies —
+  a non-empty `Fingerprint` is required when it is `true`), wires a new
+  `*Peer` into the runtime roster, and starts its dial loop on a context
+  derived from `Run`'s own — it is cancelled automatically if `Run`'s
+  context is. `RemovePeer` cancels that peer's context and removes it from
+  the roster; it does not wait for the peer's goroutine to actually exit
+  (it may be mid-dial) and does not close any *inbound* connection already
+  established from that peer's fingerprint — see `RemovePeer`'s doc comment
+  for the exact boundary with `StrictPeerAllowlist`.
+- **After `Run` returns**: both return `ErrTransportNotRunning`.
+- A duplicate `Host` (exact string match, no normalization) returns
+  `ErrPeerAlreadyExists` in every state.
+- `SendToPeer` to a host removed via `RemovePeer` returns `ErrUnknownPeer`
+  until a later `AddPeer` re-adds it.
 
 ---
 

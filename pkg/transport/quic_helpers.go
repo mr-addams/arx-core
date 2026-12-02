@@ -39,13 +39,18 @@
 //     fetch the currently-pinned fingerprint for the error
 //     message. Kept as a method (not exported) because the
 //     only caller is the verification path.
+//   - sessionExporter (Task P2): the per-session TLS exporter
+//     value the v2 transcript is bound to (Decision S1).
 package transport
 
 import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
 	"io"
+
+	"github.com/quic-go/quic-go"
 )
 
 // ed25519SignerFromIdentity returns a crypto.Signer view of the
@@ -84,3 +89,31 @@ var randReader io.Reader = rand.Reader
 // "an ed25519 public key is 32 bytes" rather than
 // "the magic number 32".
 const ed25519PublicKeySize = ed25519.PublicKeySize
+
+// sessionExporter derives a 32-byte value unique to this specific
+// QUIC/TLS session, via TLS 1.3's exporter mechanism
+// (ExportKeyingMaterial). Binding the v2 handshake transcript to
+// this value (Decision S1 of Flow 004) is what closes the relay
+// attack: an attacker that relays a challenge/response pair
+// through a different connection cannot produce a transcript that
+// verifies, because that connection's exporter value differs — TLS
+// 1.3 derives it from the session's own key schedule, which is
+// unique per handshake.
+//
+// The label "arx-core challenge v2" is itself a form of domain
+// separation for the exporter call: RFC 8446 §7.5 reserves the
+// exporter label space for exactly this purpose, so a label unique
+// to this protocol prevents collision with any other exporter use
+// the same TLS stack might make for an unrelated purpose.
+func sessionExporter(conn *quic.Conn) ([]byte, error) {
+	// ConnectionState() returns a copy, and ExportKeyingMaterial has a pointer
+	// receiver on tls.ConnectionState — so the value must be bound to a local
+	// variable first; calling the method on the returned value directly is a
+	// compile-time error ("cannot call pointer method on tls.ConnectionState").
+	state := conn.ConnectionState()
+	exporter, err := state.TLS.ExportKeyingMaterial("arx-core challenge v2", nil, 32)
+	if err != nil {
+		return nil, fmt.Errorf("transport: sessionExporter: ExportKeyingMaterial: %w", err)
+	}
+	return exporter, nil
+}

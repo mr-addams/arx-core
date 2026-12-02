@@ -147,7 +147,7 @@ const (
 	// Config.PairingSecret godoc). The value is arbitrary and only
 	// needs to be identical on every node — there is no production
 	// security boundary in this test.
-	meshPairingSecret = "flow-008-phase-12a-mesh-secret"
+	meshPairingSecret = "667a9290f9989ea4324e8f189bb5b55ccc7c5322cb2af6c838dcb601c3572ad6"
 
 	// meshQueueName is the TransportQueue name shared across the
 	// three nodes. The same string is used for both hops A→B and

@@ -56,6 +56,13 @@
 //     IdentityPath-points-at-a-directory check (carried over
 //     from Q1's validate, preserved by K1).
 //
+//   - TestValidateRejectsMissingKnownNodesDir — the
+//     KnownNodesPath-parent-dir-exists check (Flow 004, task H11).
+//
+//   - TestValidateRejectsKnownNodesPathIsDir — the
+//     KnownNodesPath-points-at-a-directory check (Flow 004, task
+//     H11).
+//
 // All tests are hermetic (no network, no real env mutation
 // outside t.Setenv). Tests use t.Setenv (Go 1.17+) which
 // restores the prior value at test cleanup, so concurrent
@@ -63,9 +70,11 @@
 package transport
 
 import (
+	"encoding/hex"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestConfigZeroValueIsDisabled is the D21 promise at the
@@ -309,6 +318,10 @@ func TestConfigValidateEnabledAcceptsEmptyPeers(t *testing.T) {
 		KnownNodesPath: filepath.Join(dir, "known-nodes"),
 		Listen:         "127.0.0.1:0",
 		Peers:          nil, // explicitly empty
+		// Decision S2 of Flow 004: the secret is mandatory at Enabled=true
+		// even with no peers, so the fixture needs a compliant value. The
+		// test's purpose (empty Peers is a valid shape) is unchanged.
+		PairingSecret: testPairingSecret,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("Validate on Enabled=true with empty Peers returned %v; empty is valid", err)
@@ -337,6 +350,52 @@ func TestConfigValidateEnabledRejectsIdentityDir(t *testing.T) {
 	}
 }
 
+// TestValidateRejectsMissingKnownNodesDir: a KnownNodesPath whose
+// parent directory does not exist is a validation error. This is
+// the mirror of the IdentityPath parent-dir check (Flow 004, task
+// H11): without it a missing known-nodes dir would surface only on
+// the first Pin at runtime, failing every handshake with an opaque
+// error.
+func TestValidateRejectsMissingKnownNodesDir(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(dir, "node.key"),
+		KnownNodesPath: filepath.Join(dir, "nonexistent-subdir", "known-nodes"), // parent dir does not exist
+		Listen:         "127.0.0.1:0",
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on KnownNodesPath with missing parent dir returned nil; expected error")
+	}
+	if !strings.Contains(err.Error(), "KnownNodesPath") {
+		t.Errorf("error %q does not mention KnownNodesPath", err.Error())
+	}
+}
+
+// TestValidateRejectsKnownNodesPathIsDir: a KnownNodesPath that
+// points directly at an existing directory is rejected. This is
+// the mirror of TestConfigValidateEnabledRejectsIdentityDir (Flow
+// 004, task H11): a directory where a file is expected would fail
+// later with a confusing error.
+func TestValidateRejectsKnownNodesPathIsDir(t *testing.T) {
+	identityDir := t.TempDir()
+	knownNodesDir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(identityDir, "node.key"),
+		KnownNodesPath: knownNodesDir, // a directory
+		Listen:         "127.0.0.1:0",
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on KnownNodesPath=directory returned nil; expected error")
+	}
+	if !strings.Contains(err.Error(), "is a directory") {
+		t.Errorf("error %q does not explain the directory problem", err.Error())
+	}
+}
+
 // TestConfigValidateEnabledAcceptsCompleteConfig: a
 // well-formed Enabled=true Config validates clean. This
 // is the "happy path" gate for the K1 validation story;
@@ -354,10 +413,13 @@ func TestConfigValidateEnabledAcceptsCompleteConfig(t *testing.T) {
 			{Host: "10.0.0.1:4097", Fingerprint: "sha256:abc"},
 			{Host: "10.0.0.2:4097", Fingerprint: ""}, // empty fingerprint = TOFU, valid
 		},
-		// PairingSecret (Flow 006 Decision 2): required whenever Peers is
-		// non-empty — this "complete config" fixture needs one too, or
-		// Validate correctly rejects it as incomplete.
-		PairingSecret: "test-mesh-pairing-secret",
+		// PairingSecret (Decision S2 of Flow 004): required unconditionally
+		// at Enabled=true and must be a hex string decoding to at least 32
+		// bytes — this "complete config" fixture needs a compliant value
+		// too, or Validate correctly rejects it as incomplete. The package
+		// constant testPairingSecret (quic_test.go) is the shared valid
+		// value for this package's tests.
+		PairingSecret: testPairingSecret,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("Validate on a complete Enabled=true Config returned %v; expected nil", err)
@@ -383,6 +445,7 @@ func TestNewAppliesDefaultsBeforeValidate(t *testing.T) {
 		KnownNodesPath: filepath.Join(dir, "known-nodes"),
 		// Listen intentionally left empty — applyDefaults should
 		// fill it with the default before Validate runs.
+		PairingSecret: testPairingSecret, // compliant secret (Decision S2) so Validate passes on everything but Listen
 	}
 
 	tr, err := New(cfg)
@@ -408,6 +471,7 @@ func TestNewEnvVarWinsOverDefault(t *testing.T) {
 		IdentityPath:   filepath.Join(dir, "node.key"),
 		KnownNodesPath: filepath.Join(dir, "known-nodes"),
 		// Listen left empty — env should win.
+		PairingSecret: testPairingSecret, // compliant secret (Decision S2) so New succeeds
 	}
 
 	tr, err := New(cfg)
@@ -437,5 +501,313 @@ func TestNewDisabledZeroValueSucceeds(t *testing.T) {
 	}
 	if tr.enabled {
 		t.Error("Transport.enabled = true on zero-value Config; D21 promise says it must be false")
+	}
+}
+
+// TestValidateRejectsRateLimitZeroWindow: Enabled=true with
+// MaxAttemptsPerWindow > 0 but a zero Window is a validation
+// error. This is the silent no-op guard (Decision H9 of Flow
+// 004): a zero Window makes the fixed window expire on every
+// call, so both rate-limiting tiers do nothing despite the
+// config looking enabled.
+func TestValidateRejectsRateLimitZeroWindow(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(dir, "node.key"),
+		KnownNodesPath: filepath.Join(dir, "known-nodes"),
+		Listen:         "127.0.0.1:0",
+		// Decision S2 of Flow 004: PairingSecret is checked BEFORE
+		// RateLimit, so without a compliant value Validate would fail on
+		// the secret and this test would assert the wrong error. The
+		// fixture keeps the rate-limit misconfiguration as the only
+		// failure.
+		PairingSecret: testPairingSecret,
+		RateLimit: RateLimitConfig{
+			MaxAttemptsPerWindow: 5,
+			Window:               0, // missing — the misconfiguration under test
+			CooldownDuration:     time.Minute,
+		},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on Enabled=true with MaxAttemptsPerWindow>0 and zero Window returned nil; expected error")
+	}
+	if !strings.Contains(err.Error(), "Window") {
+		t.Errorf("error %q does not mention Window", err.Error())
+	}
+}
+
+// TestValidateRejectsRateLimitZeroCooldown: Enabled=true with
+// MaxAttemptsPerWindow > 0 but a zero CooldownDuration is a
+// validation error. A zero CooldownDuration makes the Tier 2
+// penalty lapse instantly, so the cooldown tier does nothing
+// (Decision H9 of Flow 004).
+func TestValidateRejectsRateLimitZeroCooldown(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(dir, "node.key"),
+		KnownNodesPath: filepath.Join(dir, "known-nodes"),
+		Listen:         "127.0.0.1:0",
+		PairingSecret:  testPairingSecret, // compliant so the asserted error is the rate-limit one (see the Window test above)
+		RateLimit: RateLimitConfig{
+			MaxAttemptsPerWindow: 5,
+			Window:               time.Minute,
+			CooldownDuration:     0, // missing — the misconfiguration under test
+		},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on Enabled=true with MaxAttemptsPerWindow>0 and zero CooldownDuration returned nil; expected error")
+	}
+	if !strings.Contains(err.Error(), "CooldownDuration") {
+		t.Errorf("error %q does not mention CooldownDuration", err.Error())
+	}
+}
+
+// TestValidateRejectsRateLimitNegativeMax: a negative
+// MaxAttemptsPerWindow is a validation error regardless of the
+// other RateLimit fields (Decision H9 of Flow 004).
+func TestValidateRejectsRateLimitNegativeMax(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(dir, "node.key"),
+		KnownNodesPath: filepath.Join(dir, "known-nodes"),
+		Listen:         "127.0.0.1:0",
+		PairingSecret:  testPairingSecret, // compliant so the asserted error is the rate-limit one (see the Window test above)
+		RateLimit: RateLimitConfig{
+			MaxAttemptsPerWindow: -1, // invalid — must be >= 0
+			Window:               time.Minute,
+			CooldownDuration:     time.Minute,
+		},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on Enabled=true with negative MaxAttemptsPerWindow returned nil; expected error")
+	}
+	if !strings.Contains(err.Error(), "MaxAttemptsPerWindow") {
+		t.Errorf("error %q does not mention MaxAttemptsPerWindow", err.Error())
+	}
+}
+
+// TestValidateAcceptsDisabledRateLimit: a zero-value RateLimit
+// (MaxAttemptsPerWindow == 0) is valid — rate limiting is off
+// by default and the zero Window/CooldownDuration are not
+// checked in that state (Decision H9 of Flow 004).
+func TestValidateAcceptsDisabledRateLimit(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(dir, "node.key"),
+		KnownNodesPath: filepath.Join(dir, "known-nodes"),
+		Listen:         "127.0.0.1:0",
+		PairingSecret:  testPairingSecret, // compliant so the test asserts rate limiting, not the secret gate
+		RateLimit:      RateLimitConfig{}, // zero value — disabled
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate on Enabled=true with zero-value RateLimit returned %v; disabled rate limiting is valid", err)
+	}
+}
+
+// TestValidateRejectsShortPairingSecret verifies the minimum-entropy gate of
+// Decision S2 (Flow 004, task P7).
+//
+// Before S2 Validate checked non-empty only, so a short value passed and the
+// frame encoder hashed it anyway — the anti-echo protection was weaker than the
+// documented minimum. The error must name PairingSecret, otherwise a consumer
+// that parses errors cannot tell which field failed.
+func TestValidateRejectsShortPairingSecret(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(dir, "node.key"),
+		KnownNodesPath: filepath.Join(dir, "known-nodes"),
+		Listen:         "127.0.0.1:0",
+		PairingSecret:  "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbe", // 62 hex chars = 31 bytes: valid hex, below the minimum
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on a short PairingSecret returned nil; expected error")
+	}
+	if !strings.Contains(err.Error(), "PairingSecret") {
+		t.Errorf("error %q does not name PairingSecret", err.Error())
+	}
+	if !strings.Contains(err.Error(), "32") {
+		t.Errorf("error %q does not state the 32-byte minimum", err.Error())
+	}
+}
+
+// TestValidateRejectsNonHexPairingSecret verifies the format gate of Decision S2
+// (Flow 004, task P7).
+//
+// Before S2 any non-empty string passed Validate, and hex.DecodeString inside the
+// HelloFrame encoder failed later with an opaque error — the operator got the
+// failure mid-handshake instead of at config load.
+//
+// Uppercase hex is NOT rejected, and that is deliberate: hex.DecodeString accepts
+// uppercase, so a mesh where one operator typed uppercase still decodes to the
+// same bytes as the lowercase form and the tags still match. Enforcing lowercase
+// would reject a value that works, so Validate only enforces "decodable hex" and
+// the minimum length. The sub-case below pins that observed behaviour so a future
+// change is intentional.
+func TestValidateRejectsNonHexPairingSecret(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.PairingSecret = "zz0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" // not hex
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on a non-hex PairingSecret returned nil; expected error")
+	}
+	if !strings.Contains(err.Error(), "PairingSecret") {
+		t.Errorf("error %q does not name PairingSecret", err.Error())
+	}
+
+	// Uppercase hex decodes to the same bytes as the lowercase form: the same mesh
+	// secret is still the same secret, so it must stay valid.
+	upper := validConfig(t, dir)
+	upper.PairingSecret = strings.ToUpper(testPairingSecret)
+	if err := upper.Validate(); err != nil {
+		t.Errorf("Validate on an uppercase hex PairingSecret returned %v; uppercase hex decodes identically and must stay valid", err)
+	}
+
+	// hex.DecodeString returns a distinct error for an odd-length string
+	// (ErrLength) than for an invalid byte (InvalidByteError) — both must
+	// still surface as a PairingSecret validation error, not just the
+	// invalid-byte case above.
+	oddLength := validConfig(t, dir)
+	oddLength.PairingSecret = "abc" // valid hex characters, odd length
+	if err := oddLength.Validate(); err == nil {
+		t.Fatal("Validate on an odd-length hex PairingSecret returned nil; expected error")
+	} else if !strings.Contains(err.Error(), "PairingSecret") {
+		t.Errorf("error %q does not name PairingSecret", err.Error())
+	}
+}
+
+// TestValidateRejectsEmptyPairingSecretEvenWithoutPeers pins the unconditional
+// gate of Decision S2 (Flow 004, task P7) — the core change of this task.
+//
+// Before S2 an empty secret passed Validate when Peers was empty, which is the
+// common shape for a node that starts with no configured peers. The gate must not
+// depend on Peers.
+func TestValidateRejectsEmptyPairingSecretEvenWithoutPeers(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Enabled:        true,
+		IdentityPath:   filepath.Join(dir, "node.key"),
+		KnownNodesPath: filepath.Join(dir, "known-nodes"),
+		Listen:         "127.0.0.1:0",
+		PairingSecret:  "",  // the failure under test
+		Peers:          nil, // no peers: the shape that previously passed
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate on an empty PairingSecret with empty Peers returned nil; S2 requires the secret regardless of Peers")
+	}
+	if !strings.Contains(err.Error(), "PairingSecret") {
+		t.Errorf("error %q does not name PairingSecret", err.Error())
+	}
+
+	// Disabled config must still accept an empty secret: the gate is scoped to
+	// Enabled=true, and TestConfigValidateDisabledAcceptsZeroValue pins that.
+	disabled := Config{Enabled: false}
+	if err := disabled.Validate(); err != nil {
+		t.Errorf("Validate on a disabled Config with empty PairingSecret returned %v; disabled Config must stay valid", err)
+	}
+}
+
+// TestGeneratePairingSecretFormat verifies that the helper output is accepted by
+// Validate as-is, so a generated value can be stored in configuration without
+// manual encoding (Decision S2, Flow 004, task P7).
+func TestGeneratePairingSecretFormat(t *testing.T) {
+	secret, err := GeneratePairingSecret()
+	if err != nil {
+		t.Fatalf("GeneratePairingSecret returned %v; expected nil", err)
+	}
+	if len(secret) != 64 {
+		t.Errorf("GeneratePairingSecret length = %d, want 64 hex characters", len(secret))
+	}
+	if strings.ToLower(secret) != secret {
+		t.Errorf("GeneratePairingSecret = %q, want lowercase hex", secret)
+	}
+	decoded, err := hex.DecodeString(secret)
+	if err != nil {
+		t.Fatalf("GeneratePairingSecret = %q, want valid hex: %v", secret, err)
+	}
+	if len(decoded) != 32 {
+		t.Errorf("GeneratePairingSecret decodes to %d bytes, want 32", len(decoded))
+	}
+
+	// The helper must be consistent with Validate, otherwise the recommended
+	// value would be rejected by the very function that recommends it. Use the
+	// package fixture helper here so Validate sees the paths in the shape it
+	// requires: file paths under a directory, not directories themselves.
+	cfg := validConfig(t, t.TempDir())
+	cfg.PairingSecret = secret
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate on a generated secret returned %v; generated values must pass Validate", err)
+	}
+}
+
+// TestGeneratePairingSecretUnique verifies that repeated calls produce different
+// values. Without it, key rotation would be impossible to express in configuration
+// (Decision S2, Flow 004, task P7).
+func TestGeneratePairingSecretUnique(t *testing.T) {
+	seen := make(map[string]struct{}, 6)
+	for range 6 {
+		secret, err := GeneratePairingSecret()
+		if err != nil {
+			t.Fatalf("GeneratePairingSecret returned %v; expected nil", err)
+		}
+		if _, ok := seen[secret]; ok {
+			t.Errorf("GeneratePairingSecret repeated %q; each call must produce a distinct value", secret)
+		}
+		seen[secret] = struct{}{}
+	}
+}
+
+// TestValidateStrictAllowlistRequiresFingerprints verifies that under
+// StrictPeerAllowlist=true (Decision S9 of Flow 004) Validate rejects a
+// Peers entry whose Fingerprint is empty — the whole point of the opt-in
+// strict allowlist is that a TOFU/peer-without-pin is not admitted.
+func TestValidateStrictAllowlistRequiresFingerprints(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.StrictPeerAllowlist = true
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: ""}}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("expected an error for a Peers entry with no Fingerprint under StrictPeerAllowlist=true")
+	}
+}
+
+// TestValidateStrictAllowlistAcceptsFullFingerprints verifies that a
+// fully-populated Fingerprint still passes under StrictPeerAllowlist=true —
+// the gate only requires non-empty, it does not validate the fingerprint
+// format here (that is the caller's concern).
+func TestValidateStrictAllowlistAcceptsFullFingerprints(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.StrictPeerAllowlist = true
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: "sha256:aaaa"}}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate returned %v; a full Fingerprint should pass under StrictPeerAllowlist=true", err)
+	}
+}
+
+// TestStrictAllowlistDefaultFalse verifies the default is false (the lenient
+// TOFU-on-first-contact behaviour Flow 006 shipped) and that an empty
+// Fingerprint is still accepted when the flag is false — strict mode is
+// opt-in, not the default.
+func TestStrictAllowlistDefaultFalse(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	if cfg.StrictPeerAllowlist {
+		t.Fatal("StrictPeerAllowlist must default to false")
+	}
+	cfg.Peers = []PeerConfig{{Host: "peerA:4433", Fingerprint: ""}}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate returned %v; an empty Fingerprint must still be accepted when StrictPeerAllowlist is false (default, TOFU)", err)
 	}
 }

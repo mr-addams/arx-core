@@ -2,9 +2,8 @@
 //
 // Implements the fingerprint pin/check side of the handshake (DECISION D24,
 // revised by Flow 006 Decision 1): each peer's Ed25519 fingerprint is the
-// store's primary key, with a per-fingerprint record carrying the last-seen
-// network address (diagnostic only) and the Flow 006 pairing-secret ratchet
-// state (Decision 3).
+// store's primary key, with a per-fingerprint record carrying only the
+// last-seen network address (diagnostic only).
 //
 // Flow 006 Decision 1 migrated this store from host-keyed to fingerprint-
 // keyed. The original design keyed by host string on the theory that "host →
@@ -21,12 +20,12 @@
 // One consequence: the OLD "TOFU mismatch" concept (same host, different
 // fingerprint → hard-reject) is structurally impossible once keyed by
 // fingerprint — a map lookup by fingerprint cannot return a stored value
-// that differs from the key you looked it up by. That attack class is
-// superseded by two Flow 006 additions that are strictly stronger: an
-// unrecognised fingerprint must pass the pairing-secret gate (Decision 2)
-// before it is ever pinned, and a recognised fingerprint whose presented
-// pairing-secret matches neither ratchet slot is a "ratchet desync" reject
-// (Decision 3) — that is the new hard-reject signal, replacing the old one.
+// that differs from the key you looked it up by. That attack class is now
+// superseded by the Flow 006 pairing-secret gate (Decision 2): an
+// unrecognised fingerprint must prove knowledge of the mesh pairing secret
+// before it is ever pinned. (The Flow 006 Decision 3 ratchet and its
+// persisted pairing-secret fields were removed in RA3-RA5 and RA7 — this
+// known-nodes store now carries only the diagnostic host, no secrets.)
 //
 // The host field is kept as a NON-trust-affecting diagnostic: when a known
 // fingerprint reconnects from a different IP than last recorded, Pin fires
@@ -58,15 +57,10 @@ import (
 // or the configured peer.Host on the dial side). It is diagnostic only —
 // see the file header for why it must never gate a trust decision.
 //
-// PairingSecretCurrent / PairingSecretPrevious are the Decision 3 ratchet
-// slots. Both are empty for a fingerprint pinned before Flow 006 shipped, or
-// for a peer whose pairing handshake has not yet completed a first
-// rotation; the caller (Group B/C wiring) treats an empty current slot as
-// "no ratchet state yet, fall back to the pairing-secret gate."
+// The two Decision 3 ratchet slots were removed by RA7 — the known-nodes
+// store now carries only the diagnostic host.
 type nodeRecord struct {
-	Host                  string
-	PairingSecretCurrent  string
-	PairingSecretPrevious string
+	Host string
 }
 
 // KnownNodes is an in-memory map of fingerprint → nodeRecord, plus the path
@@ -75,11 +69,11 @@ type nodeRecord struct {
 // Concurrency: a sync.RWMutex guards the entries map. Read paths (Check
 // reads by fingerprint; Save's internal iteration under RLock) take RLock
 // and can run in parallel with each other. Write paths (Load replaces the
-// whole map; Pin/RotatePairingSecret mutate one entry under Lock-for-the-
-// whole-op so that the in-memory update and the on-disk persist are a
-// single atomic step) take the write lock. The map is never returned to
-// callers — all access goes through methods that hold the lock — so no
-// caller can bypass synchronization by holding a reference.
+// whole map; Pin mutates one entry under Lock-for-the-whole-op so that the
+// in-memory update and the on-disk persist are a single atomic step) take
+// the write lock. The map is never returned to callers — all access goes
+// through methods that hold the lock — so no caller can bypass
+// synchronization by holding a reference.
 type KnownNodes struct {
 	mu      sync.RWMutex
 	entries map[string]nodeRecord
@@ -96,8 +90,9 @@ type KnownNodes struct {
 // file is present, an internal load() is invoked; a parse error from load
 // (malformed line) is intentionally swallowed here — surfacing it as a
 // constructor return value would force every caller to handle errors they
-// would almost always ignore. The "broken file" case is detected at the
-// point of use (T3's Check) with a hard-reject, not at construction time.
+// would almost always ignore. Callers that must not silently lose existing
+// pins call Load() immediately after construction (as New() now does,
+// Decision H1 of Flow 004) to surface a malformed file at construction time.
 //
 // path may point to a file that does not exist yet; that is the first-run
 // case and is the common path, not an error. path is stored verbatim for
@@ -139,32 +134,48 @@ func NewKnownNodes(path string) *KnownNodes {
 // also does the mutation itself under Lock. Keeping load side-effect-free
 // makes it easy to test in isolation.
 //
-// File format (Flow 006 Decision 1 — fingerprint-keyed):
+// Two on-disk formats are accepted:
 //
 //	# comments start with '#' and are ignored
 //	# blank lines are ignored
-//	fingerprint|host|current-secret|previous-secret
-//	fingerprint|host|current-secret|previous-secret
+//	fingerprint|host                          // canonical format (2 fields)
+//	fingerprint|host|current-secret|previous  // legacy Flow 006 (4 fields, read-only)
 //
-// "|" is the separator; fingerprint is "sha256:" + lowercase hex, host is a
-// network identifier, and both ratchet secrets (when present) are hex-
-// encoded HKDF output — none of the four fields can contain "|" in
-// practice, but SplitN(4) is the conservative choice so a future field
-// value with a stray "|" cannot silently corrupt the parse.
+// The canonical format is 2 fields (DECISIONS Decision S4, post-RA7). The
+// legacy Flow 006 4-field format is accepted on READ only, for backward
+// compatibility with files written before RA7 deleted the pairing-secret
+// fields; those two secret slots are ignored on read (the ratchet was
+// removed in RA3-RA5, the fields in RA7). Only the host field (parts[1])
+// is stored. A legacy file is transparently rewritten in the 2-field format
+// on the next save (e.g. Pin's migration-on-first-pin).
 //
-// This is a breaking format change from the pre-Flow-006 host-keyed
-// "host|fingerprint" layout (Flow 006 Decision 1 — arx-core is pre-1.0, no
-// automatic migration is provided; see the flow's CHANGELOG entry).
+// "fingerprint" is "sha256:" + lowercase hex and is the map key. "host" is a
+// network identifier (diagnostic only — see the file header).
 //
-// A line with fewer than 4 "|"-separated fields is malformed and returns an
-// error that includes the 1-based line number. On any error, the partially-
-// parsed map is discarded; Load is all-or-nothing.
+// Parsing order per data line:
+//
+//  1. SplitN(trimmed, "|", 4) — the field-count gate runs first.
+//  2. Field count (len(parts)) must be 2 or 4; 1 or 3 is malformed. SplitN
+//     caps len(parts) at 4, so a line with 5+ fields is absorbed into
+//     parts[3] and accepted (the legacy secret slots are ignored on read).
+//  3. parts[0] must start with "sha256:"; a pre-Flow-006 "host|fingerprint"
+//     line (host in parts[0]) is rejected — see OPERATIONS.md §6.
+//
+// "|" is the separator; none of the fields can contain "|" in practice, but
+// SplitN(4) is the conservative choice so a stray "|" in a value cannot
+// silently corrupt the parse.
+//
+// A malformed line (bad field count, or a pre-Flow-006 host-first line)
+// returns an error that includes the 1-based line number. On any error the
+// partially-parsed map is discarded; Load is all-or-nothing.
 func (kn *KnownNodes) load() (map[string]nodeRecord, error) {
 	f, err := os.Open(kn.path)
 	if err != nil {
 		return nil, fmt.Errorf("open known-nodes file: %w", err)
 	}
-	defer f.Close()
+	// read-only file: a Close error after a successful read cannot change
+	// the already-scanned bytes, so the error is discarded (errcheck-clean).
+	defer func() { _ = f.Close() }()
 
 	entries := make(map[string]nodeRecord)
 	scanner := bufio.NewScanner(f)
@@ -178,15 +189,33 @@ func (kn *KnownNodes) load() (map[string]nodeRecord, error) {
 			continue
 		}
 
-		parts := strings.SplitN(line, "|", 4)
-		if len(parts) < 4 {
-			return nil, fmt.Errorf("malformed line %d: expected 4 '|'-separated fields (fingerprint|host|current|previous), got %d", lineNum, len(parts))
+		// Use `trimmed` (not `line`) so the split operates on the
+		// whitespace-stripped line — consistent with the blank/comment
+		// check above. SplitN(4) keeps a stray "|" inside a value from
+		// corrupting the parse.
+		parts := strings.SplitN(trimmed, "|", 4)
+
+		// Field-count gate runs first: only the current 2-field format and
+		// the legacy Flow 006 4-field format are accepted. SplitN caps the
+		// result at 4 substrings, so a stray "|" inside a value is absorbed
+		// into parts[3] instead of splitting further; the only malformed
+		// counts are 1 (no "|") and 3 (two "|").
+		if len(parts) != 2 && len(parts) != 4 {
+			return nil, fmt.Errorf("malformed line %d: expected 2 or 4 '|'-separated fields (fingerprint|host[|current|previous]), got %d", lineNum, len(parts))
 		}
-		entries[parts[0]] = nodeRecord{
-			Host:                  parts[1],
-			PairingSecretCurrent:  parts[2],
-			PairingSecretPrevious: parts[3],
+
+		// Fingerprint gate: parts[0] must be a post-Flow-006 fingerprint
+		// ("sha256:" + hex). A pre-Flow-006 "host|fingerprint" line has the
+		// host in parts[0] and is rejected outright — see OPERATIONS.md §6.
+		if !strings.HasPrefix(parts[0], "sha256:") {
+			return nil, fmt.Errorf("malformed line %d: pre-Flow-006 \"host|fingerprint\" format is not supported, see OPERATIONS.md §6", lineNum)
 		}
+
+		// Both accepted formats carry the host in parts[1]. The Flow 006
+		// 4-field format also carries two pairing-secret slots; those are
+		// ignored here (the ratchet is gone, RA3-RA5; RA7 deletes the
+		// fields). The nodeRecord secret slots stay zero-value.
+		entries[parts[0]] = nodeRecord{Host: parts[1]}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("read known-nodes file: %w", err)
@@ -231,11 +260,11 @@ func (kn *KnownNodes) Load() error {
 
 // Save atomically writes the current entries map to kn.path.
 //
-// The on-disk format is the same line-oriented
-// <fingerprint>|<host>|<current>|<previous> that load() reads. Comments are
-// NOT written by Save — same rationale as the pre-Flow-006 format: the
-// in-memory store does not carry comments, and operators who want a header
-// edit the file by hand after Save (OPERATIONS.md).
+// The on-disk format is the canonical 2-field line-oriented
+// <fingerprint>|<host> that load() reads. Comments are NOT written by Save
+// — same rationale as the pre-Flow-006 format: the in-memory store does not
+// carry comments, and operators who want a header edit the file by hand
+// after Save (OPERATIONS.md).
 //
 // Atomicity is the temp-file-then-rename pattern: a crash mid-write must
 // not leave a half-written known-nodes file. 0600 matches the identity-file
@@ -275,17 +304,19 @@ func (kn *KnownNodes) Check(fingerprint string) (known bool) {
 	return known
 }
 
-// Pin records (or refreshes) a fingerprint's entry and persists it to disk
-// atomically. host is the peer's current network address — diagnostic
-// only, per the file header; it never blocks a Pin and never causes an
-// error.
+// pin is Pin's locked core: it mutates kn.entries and persists, but never
+// calls a callback — see Pin for why the callback must run after the lock
+// is released. addrChanged reports whether the informational address-change
+// path was taken, so the caller can decide whether to fire the callback.
+//
+// host is the peer's current network address — diagnostic only, per the file
+// header; it never blocks a pin and never causes an error.
 //
 // Three cases:
 //
 //   - fingerprint is NOT in the store → first-contact pin. A fresh
-//     nodeRecord is written (both ratchet secrets empty; Decision 3's
-//     rotation logic fills PairingSecretCurrent on the first successful
-//     post-pairing session). Persisted; return nil.
+//     nodeRecord is written (host only — RA7 removed the ratchet secret
+//     slots). Persisted; return nil.
 //   - fingerprint IS in the store and host's IP matches the recorded IP
 //     (net.SplitHostPort; a parse failure falls back to comparing the raw
 //     string) → idempotent no-op. No disk write — this is the common path
@@ -293,14 +324,16 @@ func (kn *KnownNodes) Check(fingerprint string) (known bool) {
 //   - fingerprint IS in the store and host's IP differs from the recorded
 //     IP → the informational case (file header rationale: an address
 //     change is not a trust decision, ephemeral source ports on the accept
-//     side would make a full host:port comparison pure noise). fires
-//     secCB (may be nil; Decision 5's SecurityCallbacks, nil-safe) with
-//     PeerAddressChanged, updates the record's Host, and persists. Still
-//     returns nil — this is never a rejection.
+//     side would make a full host:port comparison pure noise). Reports
+//     addrChanged, updates the record's Host, and persists. Still returns
+//     nil — this is never a rejection.
 //
-// secCB may be nil (Transport with no SecurityCallbacks configured); Pin
-// guards every call with a nil check.
-func (kn *KnownNodes) Pin(host, fingerprint string, secCB *SecurityCallbacks) error {
+// Change (EV2, Decision S8): extracted from Pin, which now owns the
+// callback. pin must stay callback-free: a product implementation of
+// OnSecurityEvent that re-enters KnownNodes (calling Check to look up the
+// fingerprint it was notified about is a natural pattern) would deadlock,
+// because sync.RWMutex is not reentrant in either direction.
+func (kn *KnownNodes) pin(host, fingerprint string) (addrChanged bool, err error) {
 	kn.mu.Lock()
 	defer kn.mu.Unlock()
 
@@ -311,27 +344,58 @@ func (kn *KnownNodes) Pin(host, fingerprint string, secCB *SecurityCallbacks) er
 		kn.entries[fingerprint] = rec
 		if err := kn.saveLocked(); err != nil {
 			delete(kn.entries, fingerprint)
-			return err
+			return false, err
 		}
-		return nil
+		return false, nil
 	}
 
 	if sameIP(existing.Host, host) {
 		// Idempotent re-pin: same peer, same address (port churn aside).
 		// Do not write to disk, do not mutate the in-memory map.
-		return nil
+		return false, nil
 	}
 
 	// Informational address-change path. Never a rejection.
-	if secCB != nil && secCB.OnSecurityEvent != nil {
-		secCB.OnSecurityEvent(host, SecurityEventPeerAddressChanged)
-	}
 	prior := existing
 	existing.Host = host
 	kn.entries[fingerprint] = existing
 	if err := kn.saveLocked(); err != nil {
 		kn.entries[fingerprint] = prior
+		return false, err
+	}
+	return true, nil
+}
+
+// Pin records (or refreshes) a fingerprint's entry and persists it to disk
+// atomically, then — OUTSIDE kn.mu — fires secCB if the informational
+// address-change path was taken (Decision S8 of Flow 004: a callback that
+// re-enters KnownNodes, e.g. calling Check, must not deadlock against Pin's
+// own lock). See pin for the locked core logic; this wrapper's only job is
+// the unlock-then-callback ordering.
+//
+// secCB may be nil (Transport with no SecurityCallbacks configured); Pin
+// guards every call with a nil check.
+//
+// EV1 (Decision S8): this site calls the callback directly instead of going
+// through Transport.emitSecurityEvent, because Pin is a method of
+// *KnownNodes and has no Transport receiver to reach the single emission
+// point. The recover guard is not needed here — it is added only in
+// emitSecurityEvent (EV1 scope). Argument is SecurityEvent (EV1).
+//
+// Change (EV2, Decision S8): the callback moved out of the locked section —
+// it now runs only after a successful persist, so a failed save no longer
+// reports an event for a change that was rolled back.
+func (kn *KnownNodes) Pin(host, fingerprint string, secCB *SecurityCallbacks) error {
+	addrChanged, err := kn.pin(host, fingerprint)
+	if err != nil {
 		return err
+	}
+	if addrChanged && secCB != nil && secCB.OnSecurityEvent != nil {
+		secCB.OnSecurityEvent(SecurityEvent{
+			SourceAddr:  host,
+			Fingerprint: fingerprint,
+			Reason:      SecurityEventPeerAddressChanged,
+		})
 	}
 	return nil
 }
@@ -354,35 +418,23 @@ func sameIP(a, b string) bool {
 	return aHost == bHost
 }
 
-// lookupRecord returns the currently-stored nodeRecord for fingerprint, or
-// the zero value and false if the fingerprint is not pinned.
-//
-// Unexported: this is the Group C ratchet accessor (RotatePairingSecret and
-// its callers need the current/previous secret slots) and the Q2 verifier's
-// diagnostic-message accessor. Pin/Check remain the only public write/read
-// surface.
-func (kn *KnownNodes) lookupRecord(fingerprint string) (nodeRecord, bool) {
-	kn.mu.RLock()
-	defer kn.mu.RUnlock()
-	rec, ok := kn.entries[fingerprint]
-	return rec, ok
-}
-
-// saveLocked is the on-disk persistence primitive used by both Save and Pin.
+// saveLocked is the on-disk persistence primitive used by Save and pin.
 // It must be called with mu already held: by RLock from Save (read-locked
 // iterators are safe because nothing mutates the map during the call), and
-// by Lock from Pin / RotatePairingSecret (both mutate the map under the
-// write lock, and the persist step is part of the same atomic operation).
+// by Lock from pin (which mutates the map under the write lock, and the
+// persist step is part of the same atomic operation). Pin itself does not
+// hold kn.mu — since EV2 (Decision S8) the lock is held only inside pin, so
+// the persist step and the map mutation stay in one atomic locked section.
+//
+// Writes the canonical 2-field format: <fingerprint>|<host>\n. The legacy
+// Flow 006 4-field format is never written by saveLocked (RA7 removed the
+// secret fields); a legacy file is rewritten in this format on the next save.
 func (kn *KnownNodes) saveLocked() error {
 	var buf bytes.Buffer
 	for fp, rec := range kn.entries {
 		buf.WriteString(fp)
 		buf.WriteByte('|')
 		buf.WriteString(rec.Host)
-		buf.WriteByte('|')
-		buf.WriteString(rec.PairingSecretCurrent)
-		buf.WriteByte('|')
-		buf.WriteString(rec.PairingSecretPrevious)
 		buf.WriteByte('\n')
 	}
 
@@ -405,12 +457,25 @@ func (kn *KnownNodes) saveLocked() error {
 		_ = tmp.Close()
 		return fmt.Errorf("write known-nodes file: %w", err)
 	}
+	// fsync the known-nodes bytes before closing so a power loss right after
+	// saveLocked returns cannot lose the freshly written file.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp known-nodes file: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp known-nodes file: %w", err)
 	}
 
 	if err := os.Rename(tmpPath, kn.path); err != nil {
 		return fmt.Errorf("rename temp known-nodes file into place: %w", err)
+	}
+	// fsync the directory so the rename's new directory entry is durable. A
+	// rename is only durable once the directory entry pointing at the new file
+	// has itself been synced; without this, a crash right after a "successful"
+	// rename can still lose the directory entry on some filesystems.
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync known-nodes directory: %w", err)
 	}
 	return nil
 }

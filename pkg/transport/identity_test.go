@@ -184,3 +184,28 @@ func TestVerifyWrongKey(t *testing.T) {
 	assert.False(t, VerifyChallenge(other.PublicKey(), nonce, sig),
 		"a signature under one key must not verify under an unrelated key")
 }
+
+// TestSyncDirOnExistingDir proves that syncDir fsyncs an existing directory
+// without error.
+//
+// This is the happy path of the durability helper used by Save: a real,
+// existing directory must open and fsync cleanly. It does NOT prove that the
+// key bytes actually reached the physical medium — fsync durability across a
+// power-loss crash cannot be simulated in a unit test — only that the helper
+// behaves correctly for a valid directory.
+func TestSyncDirOnExistingDir(t *testing.T) {
+	require.NoError(t, syncDir(t.TempDir()))
+}
+
+// TestSyncDirMissingDirErrors proves that syncDir returns an error when the
+// target directory does not exist.
+//
+// This is the negative path: opening a non-existent directory must fail
+// loudly rather than silently, so a broken Save (e.g. a dir that was removed
+// between filepath.Dir and syncDir) surfaces as an error instead of a
+// false "successful" save.
+func TestSyncDirMissingDirErrors(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "nonexistent")
+	require.Error(t, syncDir(missing),
+		"syncDir on a missing directory must return an error")
+}

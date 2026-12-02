@@ -371,10 +371,10 @@ func TestStalledShutdownFiresNoSecurityEvent(t *testing.T) {
 		t.Fatalf("New(server): %v", err)
 	}
 	serverTr.WithSecurityCallbacks(&SecurityCallbacks{
-		OnSecurityEvent: func(sourceAddr string, reason SecurityEventReason) {
+		OnSecurityEvent: func(ev SecurityEvent) {
 			mu.Lock()
 			defer mu.Unlock()
-			events = append(events, reason)
+			events = append(events, ev.Reason)
 		},
 	})
 

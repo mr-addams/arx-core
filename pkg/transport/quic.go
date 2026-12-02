@@ -81,6 +81,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -93,25 +94,24 @@ import (
 
 // ========================== Q3 — protocol-level constants ==========================
 //
-// alpnArxCoreV1 is the ALPN token used by the QUIC handshake.
+// alpnArxCoreV2 is the ALPN token used by the QUIC handshake (Task P3,
+// Decision S1 of Flow 004).
 //
 // quic-go requires tls.Config.NextProtos to be non-empty (see
-// buildTLSConfig); we advertise a single sentinel value that is
-// stable across v0.1.0. The version-suffixed shape ("arx-core/1")
-// leaves room for a future protocol bump to negotiate via the
-// same field without breaking v0.1.0 peers: a v0.2.0 node can
-// advertise ["arx-core/2", "arx-core/1"] and accept the
-// intersection; a v0.1.0 node that sees only "arx-core/2" in
-// the peer's offer fails the ALPN check and drops the handshake,
-// which is the same drop-on-mismatch policy protocol.go applies
-// to unknown protocol_version frames (D27).
+// buildTLSConfig); we advertise a single sentinel value. The
+// version-suffixed shape ("arx-core/2") tracks the handshake
+// generation: v2 computes the signature and the pairing tag over the
+// transcript T (Decision S1), so a v1 peer and a v2 peer cannot agree
+// on the same bytes. Because ALPN is negotiated before any challenge
+// runs, a v1/v2 mismatch fails at the TLS layer — the mesh cannot be
+// upgraded half at a time; every node moves to v2 in the same window.
 //
 // The value is not operator-tunable in v0.1.0: the protocol
 // surface is closed (D29), and exposing this knob now would be
 // the kind of "almost meaningful" config that operators edit
 // to no effect. K1 may add a Config.ALPN field if a real
 // interop need surfaces; until then, the constant is the truth.
-const alpnArxCoreV1 = "arx-core/1"
+const alpnArxCoreV2 = "arx-core/2"
 
 // challengeNonceSize is the byte length of the nonce exchanged
 // in the signed-challenge handshake. 32 bytes is the same size
@@ -134,6 +134,24 @@ const challengeSignatureSize = 64
 // signature in the same challenge-response write, so the reader always
 // consumes exactly challengeSignatureSize+challengeHMACSize bytes.
 const challengeHMACSize = 32
+
+// handshakeTimeout bounds the entire mutual-challenge exchange
+// (runMutualChallenge). Without a deadline an unauthenticated
+// connection can stay open indefinitely: our own KeepAlivePeriod
+// (10s) keeps acking the peer's keepalive traffic, which prevents
+// quic-go's MaxIdleTimeout from ever firing on a peer that completed
+// TLS but never speaks the challenge protocol. A package-level var
+// (not a const) so a test can shrink it (H3 of Flow 004).
+var handshakeTimeout = 10 * time.Second
+
+// maxPendingHandshakes caps how many QUIC connections may be
+// simultaneously undergoing runMutualChallenge at once. A connection
+// over this cap is closed immediately on accept, before it costs a
+// goroutine or a challenge round trip — bounds the resource an
+// unauthenticated flood of connections (each individually bounded by
+// handshakeTimeout, H3) can hold at once. A var (not const) so a test
+// can shrink it.
+var maxPendingHandshakes = 64
 
 // ========================== Transport ==========================
 
@@ -237,6 +255,26 @@ type Transport struct {
 	// connections."
 	connWG sync.WaitGroup
 
+	// pendingHS is the pending-handshake slot pool: a buffered channel used
+	// as a semaphore (one send per claimed slot, one receive per release),
+	// sized to maxPendingHandshakes. It bounds how many connections can be
+	// inside runMutualChallenge at the same time — see maxPendingHandshakes
+	// for why that bound is needed.
+	//
+	// Contract: a non-blocking send claims a slot, a receive releases it.
+	// The claim lives in the accept loop (select with a default branch, so an
+	// over-cap connection is rejected rather than queued behind the pool),
+	// the release lives in handleAcceptedConn immediately after
+	// runMutualChallenge returns, so no slot is held across the dispatch loop.
+	//
+	// nil-safe: the channel is created by ensurePendingHandshakePool at the
+	// start of every accept path (acceptLoop and Listen's own loop) before any
+	// handleAcceptedConn goroutine is spawned, so a claim or a release can
+	// never see a nil channel (which would block forever). The field itself is
+	// not locked: it is written once, before the first goroutine that can read
+	// it, and never rewritten after that.
+	pendingHS chan struct{}
+
 	// listen is the resolved QUIC bind address (D22). K1's
 	// applyDefaults step fills in env-var / built-in defaults
 	// before this field is set, so by the time the Transport is
@@ -251,6 +289,12 @@ type Transport struct {
 	// a future option without re-asking the operator for the
 	// peer list.
 	peers []PeerConfig
+
+	// strictPeerAllowlist mirrors Config.StrictPeerAllowlist (Decision S9
+	// of Flow 004), copied from cfg in New. Not read yet — AL3 (a later
+	// task) uses it to gate the inbound fingerprint check in
+	// runMutualChallenge before the challenge handshake runs.
+	strictPeerAllowlist bool
 
 	// roster is the RUNTIME peer roster, keyed by host (Flow 004
 	// F3 finding): RosterFromConfig(t.peers) builds a []*Peer, but
@@ -269,7 +313,39 @@ type Transport struct {
 	// because SendToPeer calls are expected to be far more
 	// frequent than the two Run-side writes per Transport
 	// lifetime.
+	//
+	// AddPeer/RemovePeer (HP-B1) will also write through this lock, and the
+	// roster fields declared below are guarded by it — one lock for the
+	// roster and its lifecycle state, so a caller never has to order two
+	// locks against each other.
 	rosterMu sync.RWMutex
+
+	// rosterCancel holds each running peer's context.CancelFunc, keyed by
+	// Host — the mechanism RemovePeer uses to stop one peer's run loop
+	// without affecting any other (Decision 1 of Flow 004). Written under
+	// rosterMu in lockstep with roster: every Host present in roster during
+	// runStateRunning has a matching entry here.
+	rosterCancel map[string]context.CancelFunc
+
+	// runCtx is the ctx Run was called with, captured once under rosterMu
+	// right after the enabled-gate check. AddPeer derives a hot-added
+	// peer's own per-peer ctx from this (context.WithCancel(t.runCtx)) so
+	// it is cancelled automatically when Run's own ctx is (Decision 1/2 of
+	// Flow 004).
+	runCtx context.Context
+
+	// peerWG tracks every peer.run goroutine — both the ones Run spawns at
+	// startup and any AddPeer spawns later — so Run's shutdown path can
+	// wait for all of them to actually exit before returning (Decision 2
+	// of Flow 004). Replaces the old fixed-capacity peerDone channel, which
+	// could not represent a peer added after Run started.
+	peerWG sync.WaitGroup
+
+	// state tracks runState (above). Written under rosterMu by Run only
+	// (runStateRunning at start, runStateStopped at shutdown); read under
+	// rosterMu by AddPeer/RemovePeer to decide which of the three
+	// lifecycle branches applies (Decision 10 of Flow 004).
+	state runState
 
 	// inbound is the Flow 004 C1 receive-side router table: queue_name
 	// -> InboundHandler. Populated by RegisterInboundQueue (a
@@ -394,6 +470,11 @@ type Transport struct {
 // TransportQueue distinguishing "peer offline, keep counting drops"
 // (ErrPeerUnavailable / ErrPeerBufferFull) from "wire-up bug, this
 // should never happen in production" (ErrUnknownPeer / ErrTransportNotRunning).
+//
+// The block also carries the hot-peer-reload roster error (ErrPeerAlreadyExists,
+// Decision 3 of Flow 004): it belongs to the same family because a caller that
+// distinguishes wire-up bugs from normal conditions needs to match it with
+// errors.Is in exactly the same way.
 var (
 	// ErrTransportNotRunning is returned by SendToPeer when called
 	// before Run has populated the roster, or after Run has
@@ -406,6 +487,10 @@ var (
 	// ErrUnknownPeer is returned by SendToPeer when peerHost does
 	// not match any entry in the configured peer roster (Config.Peers).
 	ErrUnknownPeer = errors.New("transport: SendToPeer: unknown peer host")
+
+	// ErrPeerAlreadyExists is returned by AddPeer when the given Host is
+	// already present in the roster (Decision 3 of Flow 004).
+	ErrPeerAlreadyExists = errors.New("transport: AddPeer: peer already exists")
 
 	// ErrPeerUnavailable is returned by SendToPeer when the peer is
 	// known but not currently connected (idle or in backoff — no
@@ -432,6 +517,24 @@ var (
 	// frames intended for the first registrant vanish into the
 	// second one instead.
 	ErrAlreadyRegistered = errors.New("transport: RegisterInboundQueue: name already registered")
+)
+
+// runState tracks Transport's lifecycle relative to Run (Decision 10 of
+// Flow 004). Needed because AddPeer/RemovePeer must distinguish "never
+// started" (append to t.peers, Run will pick it up) from "already
+// stopped" (ErrTransportNotRunning) — a plain nil check on t.roster
+// cannot tell these two apart.
+type runState int
+
+const (
+	// runStateNotStarted is the zero value: Run has never been called.
+	runStateNotStarted runState = iota
+	// runStateRunning is set by Run right after the enabled-gate check,
+	// under rosterMu, before the peer roster is built.
+	runStateRunning
+	// runStateStopped is set by Run's shutdown path, under rosterMu,
+	// before peerWG.Wait() is called.
+	runStateStopped
 )
 
 // sendJob is one outbound frame queued on one of a Peer's lanes, plus
@@ -567,21 +670,28 @@ func New(cfg Config) (*Transport, error) {
 		return nil, fmt.Errorf("transport: load identity: %w", err)
 	}
 
-	// TOFU store. NewKnownNodes does not return an error by
-	// design (T1) — a missing file is first-start, a malformed
-	// file is detected at the point of use by Check. We just
-	// hold the resulting *KnownNodes.
+	// TOFU store. NewKnownNodes itself swallows a parse error
+	// (see its godoc); New() immediately calls Load() to surface
+	// it here instead, so a malformed file fails fast at
+	// construction rather than silently running with an empty
+	// trust store (Decision H1 of Flow 004).
 	known := NewKnownNodes(resolved.KnownNodesPath)
+	if err := known.Load(); err != nil {
+		return nil, fmt.Errorf("transport: load known-nodes: %w", err)
+	}
 
 	return &Transport{
-		enabled:       resolved.Enabled,
-		listenFunc:    defaultListenFunc,
-		identity:      identity,
-		known:         known,
-		listen:        resolved.Listen,
-		peers:         resolved.Peers,
-		pairingSecret: resolved.PairingSecret,
-		rateLimiter:   newRateLimiter(resolved.RateLimit),
+		enabled:    resolved.Enabled,
+		listenFunc: defaultListenFunc,
+		identity:   identity,
+		known:      known,
+		listen:     resolved.Listen,
+		peers:      slices.Clone(resolved.Peers), // HP-C2: clone so a caller
+		// mutating cfg.Peers after New cannot alias t.peers (mirror of
+		// Peers() snapshot on the way out).
+		strictPeerAllowlist: resolved.StrictPeerAllowlist, // Decision S9 of Flow 004 — not read yet (AL3)
+		pairingSecret:       resolved.PairingSecret,
+		rateLimiter:         newRateLimiter(resolved.RateLimit),
 		// listener left nil — Q3's Listen fills it in.
 		// logger defaults to DiscardLogger() so a production
 		// caller that never injects a logger has zero log
@@ -745,12 +855,17 @@ func (t *Transport) ListenAddr() string {
 	return t.listen
 }
 
-// Peers returns the config-level peer roster. R1 will replace
-// the return type with a []Peer (the runtime struct with state);
-// for Q1 the config slice is the right granularity because no
-// lifecycle exists yet.
+// Peers returns a snapshot copy of the config-level peer roster
+// (Decision 13 of Flow 004). The result is independent of
+// Transport's internal state — mutating the returned slice has no
+// effect on t.peers, and t.peers may already differ by the time
+// the caller inspects the result (AddPeer/RemovePeer run
+// concurrently). This is a config-level view (PeerConfig), not the
+// runtime roster (*Peer) — see Run for that.
 func (t *Transport) Peers() []PeerConfig {
-	return t.peers
+	t.rosterMu.RLock()
+	defer t.rosterMu.RUnlock()
+	return slices.Clone(t.peers)
 }
 
 // ========================== K2 — Run (enabled-gate) ==========================
@@ -804,6 +919,13 @@ func (t *Transport) Peers() []PeerConfig {
 //     add wires a separate signal — the dialer field and the
 //     roster are not exposed to the operator at runtime in
 //     v0.1.0.
+//
+//     D25 conclusion superseded by Flow 004 Decisions 1–3: live peer add
+//     and remove ARE supported at runtime through AddPeer / RemovePeer
+//     (HP-D1 / HP-D2). What survives from D25 is only the snapshot rule —
+//     Run takes one snapshot of t.peers and builds its roster from it, so
+//     a hot add does not retroactively change the roster Run started with.
+//     Same note in the peer.go header.
 
 // Run is the K2 enabled-gate entrypoint.
 //
@@ -822,6 +944,18 @@ func (t *Transport) Peers() []PeerConfig {
 // after the accept loop and peer goroutines have
 // torn down via the standard ctx-cancel paths.
 //
+// "After the peer goroutines have torn down" is HP-B1 (Decision 2 of Flow
+// 004): Run joins t.peerWG before returning, so a caller that sees Run return
+// knows no peer goroutine is still in-flight — it is not "Run returned while a
+// peer is still dialing". The join happens after the per-peer cancel loop, and
+// the latency is bounded by whatever step a peer is currently in
+// (handshakeTimeout / sleepBackoff), not instant.
+//
+// D25 conclusion superseded by Flow 004 Decisions 1–3: live peer add and
+// remove are supported through AddPeer / RemovePeer. Run's own roster stays a
+// single snapshot of t.peers taken at start, so a hot add does not change the
+// roster Run itself started with.
+//
 // Error contract: a non-nil return means the runtime
 // failed to start (the listener-construction step
 // errored, or the post-construction validation
@@ -837,6 +971,38 @@ func (t *Transport) Run(ctx context.Context) error {
 	if !t.enabled {
 		return nil
 	}
+
+	// HP-B1 (Decision 2 of Flow 004): capture the lifecycle state and the
+	// peer roster as one snapshot, under rosterMu, before anything is built.
+	//
+	// t.runCtx and t.state exist for AddPeer/RemovePeer (HP-D1 / HP-E1, not
+	// wired yet): they branch on the run state and derive a hot-added peer's
+	// own context from t.runCtx. Both fields must therefore be published at
+	// the moment Run starts, not at the moment the first peer dial happens —
+	// a caller is allowed to call AddPeer before any peer has connected.
+	//
+	// peers is the snapshot, not t.peers: Decision 5 puts t.peers under
+	// rosterMu and AddPeer/RemovePeer replace the slice while Run is still
+	// running, so Run needs one immutable view to validate and build from.
+	// Everything below Run's enabled-gate works on `peers` instead of t.peers
+	// for that reason.
+	// t.roster/t.rosterCancel are made (non-nil, empty) in this SAME
+	// critical section as t.state=runStateRunning — not left for the
+	// later critical section below that populates them with the startup
+	// roster. Before this fix, AddPeer's runStateRunning branch could
+	// observe state==runStateRunning with t.roster still nil in the
+	// window between these two Lock sections, and its unconditional
+	// `t.roster[cfg.Host] = p` would panic on assignment into a nil map
+	// (found by TestAddPeerConcurrentSameHostExactlyOneWins, HP-D1).
+	// Making them here closes that window: by the time any caller can
+	// observe runStateRunning, both maps already exist.
+	t.rosterMu.Lock()
+	t.runCtx = ctx
+	t.state = runStateRunning
+	t.roster = make(map[string]*Peer)
+	t.rosterCancel = make(map[string]context.CancelFunc)
+	peers := slices.Clone(t.peers)
+	t.rosterMu.Unlock()
 
 	// Re-validate the runtime state. New already
 	// validated the resolved Config, but t.listen and
@@ -859,11 +1025,17 @@ func (t *Transport) Run(ctx context.Context) error {
 	// and Peers[].Host non-empty (we are about to
 	// start peer goroutines that would deref an
 	// empty host on the first dial).
+	//
+	// HP-B1: the loop runs over the snapshot `peers`
+	// rather than t.peers — the snapshot is what the
+	// roster is built from, so validating the live
+	// field would validate a slice that could change
+	// under the roster build a few lines below.
 	if t.listen == "" {
 		return fmt.Errorf("transport: Run: Transport.listen is empty; " +
 			"this is a wire-up bug (New resolved a non-empty listen)")
 	}
-	for i, p := range t.peers {
+	for i, p := range peers {
 		if p.Host == "" {
 			return fmt.Errorf("transport: Run: Peers[%d].Host is empty; "+
 				"this is a wire-up bug (New validated a non-empty host)", i)
@@ -898,7 +1070,12 @@ func (t *Transport) Run(ctx context.Context) error {
 	// R2's dialer interface signature is
 	// Dial(ctx, PeerConfig) (*quic.Conn, error), which
 	// matches t.Dial's signature exactly.
-	roster := RosterFromConfig(t.peers)
+	//
+	// HP-B1: builds from the snapshot `peers`, not t.peers —
+	// the snapshot is what the re-validation above checked,
+	// and AddPeer/RemovePeer can replace t.peers at any time
+	// after Run starts (Decision 5).
+	roster := RosterFromConfig(peers)
 	dialWrapper := &transportDialer{t: t}
 	for _, p := range roster {
 		p.dialer = dialWrapper
@@ -912,16 +1089,64 @@ func (t *Transport) Run(ctx context.Context) error {
 	// (deferred) so a SendToPeer call after shutdown gets
 	// ErrTransportNotRunning instead of stale *Peer entries whose
 	// goroutines have already returned.
+	//
+	// HP-B1 (Decision 1 / 2 of Flow 004): the same critical section also
+	// publishes rosterCancel and the per-peer contexts. Every entry must be
+	// created exactly once here — RemovePeer looks up a peer's CancelFunc by
+	// Host, so a cancel created outside this lock could be lost or doubled.
+	// Each peerCtx is a child of Run's own ctx argument (not t.runCtx): they
+	// are the same context at this point, but the child relationship is what
+	// makes cancelling Run's ctx cascade to every peer.
+	//
+	// peerCtxs is a local map only: the goroutine loop below needs the
+	// per-host context after this critical section ends, and re-reading
+	// t.rosterCancel under the lock per goroutine would re-enter the lock
+	// on the hot path.
+	//
+	// peerCancels is the shutdown snapshot of the same CancelFuncs. It is
+	// captured inside the critical section so the deferred block can run the
+	// cancel loop before it clears t.rosterCancel — reading the field after the
+	// assignments would dereference a nil map.
+	// t.roster/t.rosterCancel are NOT re-made here (fix for the nil-map
+	// race above): they already exist, made empty in the earlier critical
+	// section that set t.state=runStateRunning. Re-making them here would
+	// silently drop any entry AddPeer managed to insert in the window
+	// between that section and this one.
 	t.rosterMu.Lock()
-	t.roster = make(map[string]*Peer, len(roster))
+	peerCtxs := make(map[string]context.Context, len(roster))
+	peerCancels := make([]context.CancelFunc, 0, len(roster))
 	for _, p := range roster {
+		peerCtx, cancel := context.WithCancel(ctx)
 		t.roster[p.Host()] = p
+		t.rosterCancel[p.Host()] = cancel
+		peerCtxs[p.Host()] = peerCtx
+		peerCancels = append(peerCancels, cancel)
 	}
 	t.rosterMu.Unlock()
+
+	// Shutdown (Decision 10 of Flow 004), strict order: cancel → Lock → the
+	// three assignments → Unlock → Wait. Wait is deliberately OUTSIDE the critical
+	// section: peerWG.Wait() blocks until every peer goroutine returns, and a
+	// peer goroutine can be blocked on a rosterMu read — holding the lock
+	// across Wait would deadlock. The assignments happen before Wait so that
+	// any caller observing the roster during the wait sees a closed roster,
+	// not a half-deconstructed one.
+	//
+	// The cancel loop is ahead of the critical section and is the only way this
+	// path makes a peer exit: a peer parked inside a long Dial (default
+	// handshakeTimeout = 10s) only observes cancellation, so Run would block in
+	// Wait until the dial timeout otherwise. It runs on the local snapshot,
+	// outside rosterMu, for the same reason the comment above gives.
 	defer func() {
+		for _, cancel := range peerCancels {
+			cancel()
+		}
 		t.rosterMu.Lock()
 		t.roster = nil
+		t.rosterCancel = nil
+		t.state = runStateStopped
 		t.rosterMu.Unlock()
+		t.peerWG.Wait()
 	}()
 
 	// Start the Q3 accept loop in a goroutine. The
@@ -941,12 +1166,24 @@ func (t *Transport) Run(ctx context.Context) error {
 	// ctx cancellation. The no-op handlers are the
 	// v0.1.0 default; the arxsentinel product wires
 	// real handlers later.
-	peerDone := make(chan struct{}, len(roster))
+	// HP-B1 (Decision 2 of Flow 004): the fixed-capacity peerDone channel is
+	// gone — Run now joins the peer goroutines through t.peerWG in the deferred
+	// shutdown block. The channel was the old "return as soon as ctx is
+	// cancelled" pattern: a peer still dialing could write into the buffered
+	// channel after Run returned, so Run's caller saw "Run finished" while a
+	// peer was still running. peerWG is the shape that lets hot add/remove
+	// count peers added after Run started, which a capacity fixed at roster
+	// length could not.
 	for _, p := range roster {
 		p := p
+		peerCtx := peerCtxs[p.Host()]
+		t.peerWG.Add(1)
 		go func() {
-			defer func() { peerDone <- struct{}{} }()
-			_ = p.run(ctx, nil, nil, nil)
+			// The blocked-dial test depends on this: a peer parked in a 20s
+			// dial exits only when its own context is cancelled by the shutdown
+			// block, so Run cannot return before that goroutine has.
+			defer t.peerWG.Done()
+			_ = p.run(peerCtx, nil, nil, nil)
 		}()
 	}
 
@@ -959,43 +1196,46 @@ func (t *Transport) Run(ctx context.Context) error {
 	// would just return ErrPeerUnavailable either way — but it keeps
 	// the startup log ordering sensible for an operator reading it
 	// top to bottom).
-	heartbeatDone := make(chan struct{})
+	//
+	// HP-B2 (Decision 4 of Flow 004): no roster argument is passed — the
+	// fan-out reads t.roster live on every tick, so a peer hot-added
+	// after Run started (HP-D1) is reached on the next tick instead of
+	// waiting for a process restart. The change tracking note for this
+	// line lives in the heartbeatLoop doc comment.
+	//
+	// HP-B2b: joined through t.peerWG, same as the peer goroutines
+	// above — Run must not return while heartbeatLoop could still be
+	// reading the package-level heartbeatInterval var a concurrently
+	// running test (or a future caller) might mutate; see the
+	// goroutine-leak race this closes in CHANGELOG.md.
+	t.peerWG.Add(1)
 	go func() {
-		defer close(heartbeatDone)
-		t.heartbeatLoop(ctx, roster)
+		defer t.peerWG.Done()
+		t.heartbeatLoop(ctx)
 	}()
 
-	// Block until ctx is cancelled. On cancel, wait for every goroutine
-	// Run started to finish before returning nil:
+	// Block until ctx is cancelled, then wait for acceptDone before
+	// returning: acceptLoop defers t.connWG.Wait() internally, so
+	// acceptDone only closes after every handleAcceptedConn goroutine
+	// (which writes the known-nodes file through runMutualChallenge) has
+	// actually returned — not merely "observed ctx.Done() on its next
+	// iteration". Without this wait, Run could return to its caller while
+	// an inbound handshake is still mid-write, which is exactly the gap a
+	// dev-branch fix (merged upstream while this flow was in progress)
+	// closed; adopted here rather than re-introduced as a second,
+	// divergent fix.
 	//
-	//   - acceptDone closes after acceptLoop returns, and acceptLoop
-	//     defers t.connWG.Wait() — so it only closes after every
-	//     handleAcceptedConn goroutine (which writes the known-nodes file
-	//     through runMutualChallenge) has returned.
-	//   - peerDone receives one value per peer.run goroutine; draining
-	//     len(roster) values means every dial/redial goroutine has
-	//     returned. Each peer.run writes the known-nodes file (via
-	//     Dial → runMutualChallenge → Pin/seedPairingSecret/RotatePairingSecret),
-	//     so "Run returned" must mean "no more writes" — not merely
-	//     "the goroutines observed ctx.Done() on their next iteration".
-	//   - heartbeatDone closes after the shared heartbeat goroutine
-	//     returns.
-	//
-	// A SecurityCallbacks or Logger callback must NOT block waiting for
-	// Run to return: these callbacks fire from inside the goroutines we
-	// are joining here, so a blocking callback would deadlock the join.
-	//
-	// InboundHandler stream goroutines (DispatchConn, started from
-	// handleAcceptedConn and peer.run) are intentionally NOT waited for:
-	// they are bounded by the conn lifecycle and ctx, and joining them
-	// would add a synchronisation point with no correctness benefit for
-	// the known-nodes write guarantee above.
+	// HP-B1 (Decision 2 of Flow 004): the deferred shutdown block joins the
+	// peer goroutines (and, via the peerWG.Add above, the heartbeat one), so
+	// this return is not "Run finished" but "every peer, plus the heartbeat
+	// sender, plus every accepted connection, has returned". The join
+	// happens after the cancel loop, which is what a peer parked in a long
+	// dial needs to exit: peer.run checks ctx at its send/read/accept
+	// branches, so the blocked-dial test must observe this return within
+	// the peer's own dial timeout — shutdown latency here is bounded by
+	// handshakeTimeout / sleepBackoff, NOT by an empty return.
 	<-ctx.Done()
 	<-acceptDone
-	for i := 0; i < len(roster); i++ {
-		<-peerDone
-	}
-	<-heartbeatDone
 	return nil
 }
 
@@ -1017,6 +1257,12 @@ var heartbeatInterval = 10 * time.Second
 // handlers later", which in hindsight covered the send side too. This
 // closes that gap using the send-half B built.
 //
+// HP-B2 (Decision 4 of Flow 004): the roster is read live on every tick
+// rather than from the snapshot Run took at startup — a peer hot-added
+// after Run started (HP-D1) must be reached by the next tick, not
+// missed until the process restarts. The parameter is gone for that
+// reason: there is no longer a fixed snapshot to pass in.
+//
 // ctx cancellation stops the ticker and returns; a peer that is
 // currently unreachable (ErrPeerUnavailable) is skipped silently on
 // that tick — the transport already logs a peer's dial failures via
@@ -1026,7 +1272,15 @@ var heartbeatInterval = 10 * time.Second
 // send) are equally expected transient conditions and are also
 // swallowed — a heartbeat is a best-effort liveness beacon, not a
 // delivery-guaranteed message.
-func (t *Transport) heartbeatLoop(ctx context.Context, roster []*Peer) {
+//
+// Decision 11 of Flow 004 (blocking): the roster lock is released BEFORE
+// the send. Only the value copy is guarded. Holding RLock across
+// SendToPeer would wedge the loop: SendToPeer takes rosterMu.RLock
+// itself, and Go's RWMutex refuses new RLocks as soon as a writer is
+// waiting, so once AddPeer/RemovePeer (HP-D1 / HP-E1) queue a Lock() the
+// inner RLock can never be granted — and the outer one is never released
+// either, because the loop is parked inside the send.
+func (t *Transport) heartbeatLoop(ctx context.Context) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 
@@ -1046,7 +1300,22 @@ func (t *Transport) heartbeatLoop(ctx context.Context, roster []*Peer) {
 					},
 				},
 			}
-			for _, p := range roster {
+
+			// Copy the live roster values under RLock, then release it
+			// before sending — see the function doc for the deadlock this
+			// ordering prevents. The snapshot only has to be valid at the
+			// moment of the send: a peer removed concurrently is skipped on
+			// this tick, which is the same best-effort semantics as an
+			// unreachable peer, and a peer added concurrently is picked up
+			// by the next tick.
+			t.rosterMu.RLock()
+			peers := make([]*Peer, 0, len(t.roster))
+			for _, p := range t.roster {
+				peers = append(peers, p)
+			}
+			t.rosterMu.RUnlock()
+
+			for _, p := range peers {
 				// Best-effort: see the function doc for why every
 				// error path here is intentionally silent.
 				_ = t.SendToPeer(ctx, p.Host(), frame)
@@ -1082,35 +1351,42 @@ func (t *Transport) heartbeatLoop(ctx context.Context, roster []*Peer) {
 // (not that the peer processed it — EventForward, like the rest of
 // the telemetry surface, is fire-and-forget at the transport level;
 // D27 §2).
+//
+// HP-B2: the lookup happens under rosterMu. This keeps the send path
+// safe while heartbeatLoop iterates a snapshot released before the
+// call; holding RLock across tryEnqueue would reopen the deadlock
+// prevented by Decision 11.
 func (t *Transport) SendToPeer(ctx context.Context, peerHost string, frame *pb.Frame) error {
 	t.rosterMu.RLock()
-	roster := t.roster
-	t.rosterMu.RUnlock()
-	if roster == nil {
+	if t.roster == nil {
+		t.rosterMu.RUnlock()
 		return ErrTransportNotRunning
 	}
-	p, ok := roster[peerHost]
+	p, ok := t.roster[peerHost]
+	t.rosterMu.RUnlock()
 	if !ok {
 		return ErrUnknownPeer
 	}
 
 	// Look up (or lazily create) the lane for this frame's isolation
-	// key — an EventForward's queue_name, or the shared "" lane for
-	// everything else (Heartbeat, etc). Per-lane channels are the
-	// isolation fix: two TransportQueue instances targeting the same
-	// peer under different queue_names no longer share one buffer or
-	// one drain goroutine (see the lanes field doc on Peer and
-	// laneFor/sendLaneLoop in peer.go for the full rationale).
-	laneCh, err := p.laneFor(laneKeyForFrame(frame))
-	if err != nil {
-		return err
-	}
-
+	// key and enqueue the job on it in one go — an EventForward's
+	// queue_name, or the shared "" lane for everything else (Heartbeat,
+	// etc). Per-lane channels are the isolation fix: two TransportQueue
+	// instances targeting the same peer under different queue_names no
+	// longer share one buffer or one drain goroutine (see the lanes
+	// field doc on Peer and laneFor/sendLaneLoop in peer.go for the
+	// full rationale).
+	//
+	// HP-B3 (Decision 9 of Flow 004): the lookup and the send must
+	// happen inside the same sendMu critical section, which is why this
+	// goes through tryEnqueue instead of laneFor-then-send. Calling
+	// laneFor here would hand back a channel that peer.run's teardown
+	// could close before this function's send, panicking on
+	// send-on-closed-channel (the select's default branch does not
+	// protect against that — it only avoids blocking on a full lane).
 	job := sendJob{frame: frame, ackCh: make(chan error, 1)}
-	select {
-	case laneCh <- job:
-	default:
-		return ErrPeerBufferFull
+	if err := p.tryEnqueue(laneKeyForFrame(frame), job); err != nil {
+		return err
 	}
 
 	select {
@@ -1118,6 +1394,182 @@ func (t *Transport) SendToPeer(ctx context.Context, peerHost string, frame *pb.F
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// AddPeer adds cfg to the transport's peer roster at runtime (Decisions 3, 7,
+// 10, 13, S9 of Flow 004). Its effect depends on which of the three
+// lifecycle states t.state is in when called:
+//
+//   - runStateStopped: Run has already returned. Returns
+//     ErrTransportNotRunning — there is no roster left to add to, and a
+//     caller trying to add a peer here almost certainly raced Run's
+//     shutdown rather than meaning to.
+//   - runStateNotStarted: Run has not been called yet. cfg is appended to
+//     t.peers (copy-on-write) and Run will pick it up when it builds its
+//     roster snapshot — no goroutine is started here.
+//   - runStateRunning: cfg is appended to t.peers, wired into t.roster /
+//     t.rosterCancel under the same lock, and a new peer.run goroutine is
+//     started immediately, dialing on its own ctx derived from t.runCtx.
+//
+// In all three states, a duplicate Host (exact string match — Decision 13;
+// AddPeer does not normalize or resolve hosts) returns ErrPeerAlreadyExists
+// without mutating anything. validatePeerConfig(-1, cfg, ...) runs first, so
+// a malformed cfg (empty Host, or empty Fingerprint under
+// StrictPeerAllowlist) is rejected before either check — the -1 index means
+// "not part of Config.Peers", matching the comment on validatePeerConfig's
+// own index parameter.
+//
+// Decision 12 — the brief window where both the old and new *Peer could be
+// read by a concurrent SendToPeer: there is no old *Peer here (AddPeer only
+// grows the roster, see RemovePeer for the analogous shrink case), so no
+// such window exists for AddPeer specifically. It is called out here because
+// AddPeer and RemovePeer share the same Decision 12 reasoning in the flow's
+// DECISIONS.md — a reader following that reference from RemovePeer should
+// find the symmetric (empty) case documented here too.
+func (t *Transport) AddPeer(cfg PeerConfig) error {
+	if err := validatePeerConfig(-1, cfg, t.strictPeerAllowlist); err != nil {
+		return err
+	}
+
+	t.rosterMu.Lock()
+	switch t.state {
+	case runStateStopped:
+		t.rosterMu.Unlock()
+		return ErrTransportNotRunning
+
+	case runStateNotStarted:
+		for _, p := range t.peers {
+			if p.Host == cfg.Host {
+				t.rosterMu.Unlock()
+				return ErrPeerAlreadyExists
+			}
+		}
+		t.peers = append(slices.Clone(t.peers), cfg)
+		t.rosterMu.Unlock()
+		return nil
+
+	default: // runStateRunning
+		// Checked against t.peers, not t.roster: t.peers is the
+		// authoritative configured-host list in every state (Peers()
+		// reads it too), while t.roster only reflects hosts Run's
+		// startup snapshot or a prior AddPeer actually wired a *Peer
+		// for. A host can land in t.peers via the runStateNotStarted
+		// branch an instant before Run flips state to Running without
+		// yet appearing in t.roster — checking t.roster here would miss
+		// that duplicate (found by
+		// TestAddPeerConcurrentSameHostExactlyOneWins racing AddPeer
+		// against Run's own startup).
+		for _, existing := range t.peers {
+			if existing.Host == cfg.Host {
+				t.rosterMu.Unlock()
+				return ErrPeerAlreadyExists
+			}
+		}
+		p := NewPeer(cfg)
+		p.dialer = &transportDialer{t: t}
+		peerCtx, cancel := context.WithCancel(t.runCtx)
+		t.peers = append(slices.Clone(t.peers), cfg)
+		t.roster[cfg.Host] = p
+		t.rosterCancel[cfg.Host] = cancel
+		t.peerWG.Add(1)
+		t.rosterMu.Unlock()
+
+		go func() {
+			defer t.peerWG.Done()
+			_ = p.run(peerCtx, nil, nil, nil)
+		}()
+		return nil
+	}
+}
+
+// RemovePeer removes host from the transport's peer roster at runtime
+// (Decisions 3, 8, 12, 13 of Flow 004). Its effect depends on t.state, the
+// same three-way split as AddPeer:
+//
+//   - runStateStopped: ErrTransportNotRunning.
+//   - runStateNotStarted: host is removed from t.peers (copy-on-write) if
+//     present; ErrUnknownPeer if not.
+//   - runStateRunning: host must be in t.rosterCancel (and therefore
+//     t.roster) or this returns ErrUnknownPeer. Otherwise both maps' entries
+//     for host are deleted and t.peers is rebuilt without it, all under
+//     rosterMu, and only THEN — after Unlock — is the peer's CancelFunc
+//     invoked.
+//
+// RemovePeer deliberately does not wait on t.peerWG for the removed peer's
+// goroutine to actually exit: a peer parked in Dial (default
+// handshakeTimeout = 10s) only notices cancellation on its next select, and
+// Run's own shutdown already owns joining peerWG — RemovePeer waiting here
+// too would block the caller for up to that long for no benefit. This works
+// in any of the peer's own states, including mid-dial — the ctx cancellation
+// unblocks a blocked Dial the same way Run's shutdown does.
+//
+// Decision 8: RemovePeer only stops the OUTBOUND dial loop for host. It does
+// NOT close an existing inbound connection from that same fingerprint (there
+// is no inbound/outbound link to walk — TOFU pins by fingerprint, not by the
+// configured dial host), does not unpin the fingerprint from known-nodes, and
+// does not prevent host from reconnecting as a NEW outbound peer via a later
+// AddPeer. If Config.StrictPeerAllowlist is true and host's fingerprint was
+// only ever listed via this PeerConfig entry, a NEW inbound connection
+// presenting that fingerprint is rejected by AL3's gate once the entry is
+// gone from t.peers — but an inbound connection already past that gate at
+// the moment of removal is unaffected; RemovePeer does not retroactively
+// tear down connections it was never asked to manage.
+//
+// Decision 12 — the brief window this shares with AddPeer's doc comment:
+// between this function's Unlock and its cancel() call, a concurrent
+// SendToPeer(host, ...) reading t.roster under RLock will already get
+// ErrUnknownPeer (the entry is gone), so there is no window where a caller
+// can enqueue onto a *Peer that is about to be cancelled — the roster
+// mutation, not the cancellation, is what SendToPeer actually observes.
+//
+// After RemovePeer returns nil, SendToPeer(ctx, host, ...) returns
+// ErrUnknownPeer until a later AddPeer re-adds host.
+func (t *Transport) RemovePeer(host string) error {
+	t.rosterMu.Lock()
+	switch t.state {
+	case runStateStopped:
+		t.rosterMu.Unlock()
+		return ErrTransportNotRunning
+
+	case runStateNotStarted:
+		idx := -1
+		for i, p := range t.peers {
+			if p.Host == host {
+				idx = i
+				break
+			}
+		}
+		if idx == -1 {
+			t.rosterMu.Unlock()
+			return ErrUnknownPeer
+		}
+		next := make([]PeerConfig, 0, len(t.peers)-1)
+		next = append(next, t.peers[:idx]...)
+		next = append(next, t.peers[idx+1:]...)
+		t.peers = next
+		t.rosterMu.Unlock()
+		return nil
+
+	default: // runStateRunning
+		cancel, exists := t.rosterCancel[host]
+		if !exists {
+			t.rosterMu.Unlock()
+			return ErrUnknownPeer
+		}
+		delete(t.roster, host)
+		delete(t.rosterCancel, host)
+		next := make([]PeerConfig, 0, len(t.peers))
+		for _, p := range t.peers {
+			if p.Host != host {
+				next = append(next, p)
+			}
+		}
+		t.peers = next
+		t.rosterMu.Unlock()
+
+		cancel()
+		return nil
 	}
 }
 
@@ -1258,6 +1710,13 @@ func (t *Transport) acceptLoop(ctx context.Context, listener *quic.Listener) err
 	// runs regardless of which return statement below fires) — see the
 	// connWG field doc comment on Transport for why this matters.
 	defer t.connWG.Wait()
+
+	// Flow 004 H5: build the pending-handshake slot pool at the start of the
+	// accept path, not in New, so the capacity follows maxPendingHandshakes as
+	// it is set at the moment the loop begins — a test that shrinks the var
+	// gets a pool sized to its own cap.
+	pool := t.ensurePendingHandshakePool()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -1287,8 +1746,50 @@ func (t *Transport) acceptLoop(ctx context.Context, listener *quic.Listener) err
 		// over that cap is in cooldown and gets closed immediately,
 		// before handleAcceptedConn spends a challenge round trip or a
 		// goroutine on it.
-		if t.rateLimiter.checkCooldown(conn.RemoteAddr()) {
+		// EV4 (Decision S8): fingerprint is extracted before the Tier 2
+		// check (not just for the event, as EV3 left it) so a pinned peer's
+		// reconnect can skip the cooldown counter entirely — Tier 2 exists
+		// to blunt a source with no trusted identity, not to throttle a
+		// peer TOFU already trusts. Best-effort: a conn with no peer
+		// certificate (should not happen post-handshake, but defensive)
+		// gets an empty fp, which t.known.Check reports as unknown, so it
+		// still goes through the ordinary Tier 2 path.
+		var fp string
+		if state := conn.ConnectionState(); len(state.TLS.PeerCertificates) > 0 {
+			if pub, ok := state.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey); ok {
+				fp = fingerprintOf(pub)
+			}
+		}
+
+		// EV3 (Decision S8): the emission point still runs with whatever
+		// fingerprint is available — the only change is that fp now comes
+		// from the extraction above instead of a duplicate copy inside this
+		// branch.
+		if !t.known.Check(fp) && t.rateLimiter.checkCooldown(conn.RemoteAddr()) {
+			t.emitSecurityEvent(SecurityEvent{
+				SourceAddr:  conn.RemoteAddr().String(),
+				Fingerprint: fp,
+				Reason:      SecurityEventRateLimited,
+			})
 			_ = conn.CloseWithError(0, "transport: rate limit: source in cooldown")
+			continue
+		}
+
+		// Flow 004 H5: claim a pending-handshake slot before spending a
+		// goroutine on this conn. Non-blocking on purpose: when the pool is
+		// already full the default branch fires and the conn is closed here, so
+		// an over-cap connection never waits for a slot — waiting would let a
+		// flood queue behind the pool and still hold its resources until its own
+		// handshakeTimeout (H3) expires.
+		//
+		// The claim is released in handleAcceptedConn as soon as
+		// runMutualChallenge returns, so a slot is held for the challenge window
+		// only, not for the life of the dispatch loop.
+		select {
+		case pool <- struct{}{}:
+			// Slot claimed: handleAcceptedConn releases it.
+		default:
+			_ = conn.CloseWithError(0, "transport: too many pending handshakes")
 			continue
 		}
 
@@ -1298,6 +1799,22 @@ func (t *Transport) acceptLoop(ctx context.Context, listener *quic.Listener) err
 			t.handleAcceptedConn(ctx, conn)
 		}()
 	}
+}
+
+// ensurePendingHandshakePool creates the pending-handshake slot channel with
+// capacity maxPendingHandshakes if it is not already present, and returns it.
+//
+// Why a helper rather than a plain make at each accept loop: the two accept
+// paths (acceptLoop and Listen's own loop) can both run against one Transport,
+// and the pool must be a single channel — a second make would replace the
+// channel that already-spawned handleAcceptedConn goroutines are releasing
+// into, orphaning those releases. Idempotent: calling it twice returns the same
+// channel.
+func (t *Transport) ensurePendingHandshakePool() chan struct{} {
+	if t.pendingHS == nil {
+		t.pendingHS = make(chan struct{}, maxPendingHandshakes)
+	}
+	return t.pendingHS
 }
 
 // transportDialer is the K2 dialer wrapper. R2's dialer
@@ -1342,8 +1859,8 @@ func (d *transportDialer) Dial(ctx context.Context, peer PeerConfig) (*quic.Conn
 // Q4's integration tests use this to inject a capture logger and
 // assert the contract (D24 §2: log must contain both fingerprints;
 // D23 §4: log must be emitted on signed-challenge failure).
-// Concurrency: WithLogger is not safe to call concurrently with
-// Listen / Dial — the test layer sets the logger once at Transport
+// Concurrency: call before Run; not safe concurrently with a running
+// Transport — the test layer sets the logger once at Transport
 // construction time, before any handshake goroutine starts. This
 // matches the per-test setup pattern in quic_test.go.
 //
@@ -1362,9 +1879,9 @@ func (t *Transport) WithLogger(log Logger) *Transport {
 // never invokes this sees no behavioural change — every invocation site
 // nil-checks the field before calling.
 //
-// Not safe to call concurrently with Listen / Dial, matching WithLogger's
-// contract: set once at construction time, before any handshake goroutine
-// starts.
+// Concurrency: call before Run; not safe concurrently with a running
+// Transport, matching WithLogger's contract: set once at construction
+// time, before any handshake goroutine starts.
 func (t *Transport) WithSecurityCallbacks(cb *SecurityCallbacks) *Transport {
 	t.securityCallbacks = cb
 	return t
@@ -1476,11 +1993,12 @@ func newTestTransportWithChallengeSigner(cfg Config, signer *Identity) (*Transpo
 //   - ALPN: quic-go requires tls.Config.NextProtos to be
 //     non-empty (the lib rejects an empty list with
 //     "tls: invalid NextProtos value"). We use a fixed
-//     sentinel ALPN "arx-core/1" — the version suffix lets
-//     a future protocol bump negotiate via the same field
-//     without breaking v0.1.0 peers (v0.1.0 nodes do not
-//     negotiate; they drop mismatched ALPN at handshake,
-//     matching the version-mismatch policy in protocol.go).
+//     sentinel ALPN "arx-core/2" — the version suffix marks the
+//     handshake generation (Task P3, Decision S1). v1 and v2 are
+//     not interchangeable: the transcript T they compute over
+//     differs, so nodes do not negotiate — they drop mismatched
+//     ALPN at handshake, matching the version-mismatch policy in
+//     protocol.go. The whole mesh must be upgraded in lockstep.
 // ========================== Q2 — QUIC + TLS config builders ==========================
 //
 
@@ -1616,7 +2134,7 @@ func (t *Transport) buildTLSConfig(host string) *tls.Config {
 		// handshake even starts. We use a fixed sentinel
 		// ALPN — see the Q3 section above for why a
 		// version-suffixed token is the right shape.
-		NextProtos: []string{alpnArxCoreV1},
+		NextProtos: []string{alpnArxCoreV2},
 
 		// TLS 1.3 only. D22: no downgrade. MinVersion and
 		// MaxVersion are both set so a future lib change
@@ -1665,7 +2183,7 @@ func (t *Transport) buildTLSConfig(host string) *tls.Config {
 	}
 }
 
-// verifyPeerCertificateImpl is the actual TOFU verification,
+// verifyPeerCertificateImpl is structural TLS certificate validation,
 // factored out of the closure so it can be unit-tested directly
 // without standing up a *tls.Config.
 //
@@ -1678,47 +2196,14 @@ func (t *Transport) buildTLSConfig(host string) *tls.Config {
 //     handshakes this is the remote UDP address's host part
 //     (Q3 will set it from the accepted connection), for
 //     client-side it is the dial target.
-//   - known: the *KnownNodes store; checked and (on first
-//     contact) pinned.
-//   - self: this node's *Identity. Not strictly needed for the
-//     TOFU check itself (fingerprint comes from rawCerts), but
-//     kept in the signature for symmetry with buildTLSConfig
-//     and to make the "self vs peer" split explicit at call
-//     sites.
-//   - log: the structured logger used to surface the D24 §2
-//     operator alert on fingerprint mismatch. May be nil — the
-//     helper guards against nil and is a no-op in that case so
-//     callers that never inject a logger have zero log output.
-//     The Q4 hard-reject integration test injects a capture
-//     logger and asserts the formatted string contains BOTH the
-//     expected and the presented fingerprint.
 //
-// Behaviour (D24 three-case contract):
-//
-//   - rawCerts is empty OR the first cert is malformed OR the
-//     embedded public key is not Ed25519 → return an error.
-//     The TLS handshake will fail. Defensive: a TLS library
-//     that hands us a nil/garbage cert is a bug worth failing
-//     loudly, not silently accepting.
-//   - rawCerts is non-empty and the fingerprint is new
-//     (Check returns (false, false)) → Pin the fingerprint,
-//     return nil. The peer is now trusted for the lifetime
-//     of the known-nodes file.
-//   - rawCerts is non-empty and the fingerprint matches
-//     (Check returns (true, false)) → return nil. Idempotent
-//     success path on every reconnect from a known peer.
-//   - rawCerts is non-empty and the fingerprint DIFFERS
-//     (Check returns (false, true)) → return a hard-reject
-//     error. The error message includes host, the pinned
-//     (expected) fingerprint, and the presented (actual)
-//     fingerprint, per D24 §2 ("operator alert" with both).
-//     known-nodes is NOT updated — the pinned value is the
-//     ground truth, and the attacker's key MUST NOT silently
-//     overwrite it.
-//
-// Concurrency: this function does not mutate Transport state
-// directly; it delegates Pin/Check to the *KnownNodes store
-// which is itself thread-safe.
+// Behaviour: returns an error when rawCerts is empty, the first cert is
+// malformed, or the embedded public key is not Ed25519 (D22: a node's
+// identity IS its Ed25519 public key) — in every other case, nil.
+// x509.ParseCertificate parses the cert and confirms it is well-formed; it
+// does NOT verify a signature (there is no chain to verify against — the
+// cert is self-signed and carries no parent). No TOFU/trust decision of any
+// kind is made here — see the Flow 006 Decision 1 paragraph below.
 //
 // Flow 006 Decision 1: this function no longer makes any TOFU trust
 // decision — it is structural cert validation ONLY (chain-free parse +
@@ -1737,13 +2222,10 @@ func verifyPeerCertificateImpl(rawCerts [][]byte, host string) error {
 		return fmt.Errorf("transport: TLS verify: peer presented no certificates (host=%q)", host)
 	}
 
-	// Parse the leaf cert. x509.ParseCertificate is the
-	// canonical entry point; it does signature verification
-	// against the cert's own public key, which for a
-	// self-signed cert is the identity check at the x509
-	// layer (confirms the cert was not tampered with in
-	// transit — a separate concern from admission control,
-	// which is the post-TLS challenge's job now).
+	// Parse the leaf cert. x509.ParseCertificate only parses and
+	// structurally validates the DER — it does NOT verify any signature
+	// (there is no chain here to verify against; the real admission
+	// decision is the post-TLS mutual challenge's job, not this callback).
 	leaf, err := x509.ParseCertificate(rawCerts[0])
 	if err != nil {
 		return fmt.Errorf("transport: TLS verify: parse peer cert (host=%q): %w", host, err)
@@ -2112,6 +2594,13 @@ func (t *Transport) Listen(ctx context.Context) error {
 	// not just "stopped accepting new connections").
 	defer t.connWG.Wait()
 
+	// Flow 004 H5: the pending-handshake slot pool is per accept path. This is
+	// the second accept path (Listen's own loop, alongside Run's acceptLoop),
+	// so the pool must exist here too — handleAcceptedConn is reached through
+	// BOTH loops, and a release against a pool that was never created here
+	// would block forever on a nil channel.
+	pool := t.ensurePendingHandshakePool()
+
 	// Accept loop. We do NOT spawn a dedicated
 	// goroutine here — the caller's expectation of
 	// Listen is "block until ctx is done or a fatal
@@ -2185,6 +2674,19 @@ func (t *Transport) Listen(ctx context.Context) error {
 		// is about to be). Tracked via connWG so
 		// Listen's return is a genuine "fully torn
 		// down" signal, not just "stopped accepting."
+		//
+		// Flow 004 H5: claim a pending-handshake slot first, mirroring
+		// acceptLoop's claim — handleAcceptedConn releases it right after the
+		// challenge returns, so the claim and the release must be paired on
+		// every accept path.
+		select {
+		case pool <- struct{}{}:
+			// Slot claimed: handleAcceptedConn releases it.
+		default:
+			_ = conn.CloseWithError(0, "transport: too many pending handshakes")
+			continue
+		}
+
 		t.connWG.Add(1)
 		go func() {
 			defer t.connWG.Done()
@@ -2230,7 +2732,16 @@ func (t *Transport) handleAcceptedConn(ctx context.Context, conn *quic.Conn) {
 	// pinned before the operator's own expectation has a chance to
 	// reject it). R1 will replace this host-based PeerConfig match with
 	// a proper peer state machine; for now it is correct and sufficient.
-	expectedFingerprint := t.expectedFingerprintFor(conn.RemoteAddr().String())
+	// Decision S9 of Flow 004: the inbound side no longer cross-checks by
+	// remote host (that match was unreliable — NAT/port churn, and it
+	// duplicated what the strict allowlist check now does by fingerprint
+	// instead). Passing "" here means "no host-based cross-check"; AL3 adds
+	// a separate, fingerprint-based allowlist check inside
+	// runMutualChallenge for the StrictPeerAllowlist=true case. The dial
+	// side (not this function) is unaffected — it still has
+	// peer.Fingerprint directly from the PeerConfig being dialed and does
+	// not go through this lookup at all.
+	expectedFingerprint := ""
 
 	// Run the mutual challenge. The function is
 	// symmetric: server and client run the same code
@@ -2238,6 +2749,17 @@ func (t *Transport) handleAcceptedConn(ctx context.Context, conn *quic.Conn) {
 	// responder) are encoded by stream-initiation
 	// direction.
 	peerPub, err := t.runMutualChallenge(ctx, conn, "server", expectedFingerprint)
+
+	// Flow 004 H5: release the pending-handshake slot claimed by the accept
+	// loop here, at the single point where both paths pass — immediately after
+	// the challenge returns, on the failure path as well as the success path,
+	// and before DispatchConn. This must NOT be a defer at the top of the
+	// function: DispatchConn blocks for the whole life of an authenticated
+	// conn, so a deferred release would keep one slot claimed by every healthy
+	// peer and the cap would fill up with authenticated connections instead of
+	// bounding the unauthenticated challenge window.
+	<-t.pendingHS
+
 	if err != nil {
 		// Log + close. We do NOT return the
 		// error to the caller of Listen: a
@@ -2395,31 +2917,29 @@ func (t *Transport) Dial(ctx context.Context, peer PeerConfig) (*quic.Conn, erro
 // only Transport-level collaborator it uses is
 // t.identity, which is read-only.
 //
-// Flow 006 Decisions 2/3: alongside the Ed25519 signature, each direction
-// now also exchanges a pairing HMAC tag (see runChallengeOutbound/
-// runChallengeInbound). The candidate secret(s) we accept FROM the peer,
-// and the single secret WE prove knowledge of, are resolved here before
-// the two directions run:
+// Pairing-secret check (Decision S3 of Flow 004, see DECISIONS.md):
+// alongside the Ed25519 signature, each direction exchanges a pairing HMAC
+// tag (see runChallengeOutbound / runChallengeInbound). The single secret we
+// expect FROM the peer, and the single secret WE prove knowledge of, are
+// resolved here before the two directions run:
 //
-//   - Unrecognised fingerprint, or a recognised one with no ratchet secret
-//     yet (pinned before Flow 006 shipped): Decision 2's mesh-wide
-//     Config.PairingSecret is our own proof. It is also the accepted
-//     candidate — UNLESS a first-contact commit was lost on the peer: the
-//     peer may already have seeded {previous:mesh, current:HKDF(mesh)} via
-//     seedPairingSecret, so we additionally accept HKDF(mesh) as a candidate
-//     (our proof stays the mesh secret). An empty mesh secret keeps today's
-//     behaviour: no value derived from an empty secret is ever accepted.
-//   - Recognised fingerprint with an established ratchet: Decision 3's
-//     ±1 window — we accept the peer's PairingSecretPrevious (peer is one
-//     rotation behind us), PairingSecretCurrent (in sync), or the
-//     lookahead HKDF(PairingSecretCurrent) (WE are one rotation behind the
-//     peer, because our own earlier commit was lost) — and we prove
-//     knowledge of our own PairingSecretCurrent.
+//   - Unrecognised fingerprint (first contact): the peer's tag is checked
+//     against Config.PairingSecret, and our own proof is Config.PairingSecret.
+//   - Recognised fingerprint (already pinned): the peer's tag is NOT
+//     re-checked on reconnect — TLS plus the per-session signature check
+//     authenticate it. ourProof stays Config.PairingSecret (kept for symmetry
+//     with runChallengeInbound; not used to verify a known peer).
 //
-// On full success, Pin (first contact or address-refresh) and the ratchet
-// commit both run here — see the end of this function for the ±1 window's
-// three-way commit rule (which candidate matched decides whether we
-// rotate, or just catch up to the peer's already-rotated value).
+// On full success only Pin runs (first contact or address-refresh). The
+// ratchet commit that previously ran here is gone — Decision S3 removed the
+// ratchet entirely; a pinned fingerprint no longer re-derives a per-pair
+// secret after the session.
+// Change (Task P3, Decision S1 of Flow 004): before the two halves run, this
+// function resolves the inputs both transcripts need — the session TLS exporter,
+// both fingerprints, and the two roles — so the verifier rebuilds byte-for-byte
+// the transcript the prover signed without the two halves talking to each other.
+// A failure to get the exporter aborts the session before any challenge is
+// attempted, because without the exporter there is no transcript to sign over.
 // expectedFingerprint is the D24 §5 defensive cross-check (Flow 006:
 // adapted to fingerprint-keyed storage, and — critically — moved to run
 // BEFORE Pin, not after). If non-empty, it is the operator-declared
@@ -2434,18 +2954,46 @@ func (t *Transport) Dial(ctx context.Context, peer PeerConfig) (*quic.Conn, erro
 // expectedFingerprint (the common case — TOFU on first contact, D24 §5)
 // skips this check entirely.
 func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, role, expectedFingerprint string) (ed25519.PublicKey, error) {
-	// On ctx cancellation, close the conn so a stalled peer's QUIC
-	// keepalive cannot keep it alive forever. The stream reads
-	// below (runChallengeInbound/Outbound) use io.ReadFull without a
-	// ctx deadline, so without this a peer that completes TLS and then
-	// never answers would keep the goroutine blocked on the read until
-	// the idle timeout — and the keepalive would keep that path warm
-	// across the timeout. stop() runs on return (defer) so a later ctx
-	// cancel does NOT close a conn that Dial has already handed back to
-	// its caller: the conn returned by Dial must stay usable after Dial
-	// returns.
-	stop := context.AfterFunc(ctx, func() { _ = conn.CloseWithError(0, "transport: shutting down") })
-	defer stop()
+	// Bound the entire mutual-challenge exchange by a deadline (H3 of
+	// Flow 004). Without this, a peer that completes TLS but never
+	// speaks the challenge protocol can stay open indefinitely: our own
+	// KeepAlivePeriod acks the peer's keepalive traffic, which prevents
+	// quic-go's MaxIdleTimeout from ever firing. The wrapped ctx is the
+	// SAME variable as the function parameter (Go reuses it via := in
+	// this scope, no shadowing), so it is the ctx passed to both
+	// runChallengeOutbound / runChallengeInbound below.
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+
+	// The deadline must actually tear the connection DOWN, not just
+	// cancel this ctx. runChallengeInbound's AcceptStream(ctx) is cut by
+	// this ctx, but runChallengeOutbound's io.ReadFull is bound to the
+	// connection's INTERNAL ctx (quic-go derives stream reads from the
+	// conn ctx, not the ctx passed to OpenStreamSync) — so on a silent
+	// peer the outbound goroutine keeps blocking and runMutualChallenge
+	// (which waits for BOTH goroutines) hangs forever. Closing the conn
+	// cancels that internal ctx and aborts the read, making the deadline
+	// real. The done channel is closed when the handshake finishes
+	// (success or failure); close(done) is registered AFTER cancel() in
+	// defer order, so it fires FIRST on return and the inner select
+	// double-checks done is closed before honoring ctx.Done() — a
+	// handshake that completes right at the deadline is never torn down.
+	done := make(chan struct{})
+	defer close(done)
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			select {
+			case <-done:
+				// Handshake finished — leave the conn to the caller.
+			default:
+				// Deadline fired before completion — drop the conn.
+				closeWithChallengeErr(conn, errHandshakeTimeout)
+			}
+		case <-done:
+		}
+	}()
 
 	// Extract the peer's public key from the TLS
 	// cert. This is the key the peer's signed
@@ -2463,7 +3011,63 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 	}
 
 	peerFingerprint := fingerprintOf(peerPub)
-	selfFingerprint := t.identity.Fingerprint()
+
+	// Strict allowlist gate (AL3, Decision S9 of Flow 004): on the accept
+	// side only, with StrictPeerAllowlist=true, an unlisted fingerprint is
+	// rejected here — before either half of the challenge runs, and before
+	// the pairing-secret tag is ever checked. This is identity-only
+	// admission: a peer that knows the pairing secret but is not in the
+	// configured allowlist still does not get in. The dial side is
+	// unaffected (role == "client" here means we are the one dialing OUT —
+	// the allowlist is only meaningful for who is allowed to call IN).
+	if role == "server" && t.strictPeerAllowlist {
+		if _, ok := t.configuredPeerByFingerprint(peerFingerprint); !ok {
+			if t.logger != nil {
+				t.logger.Errorf("transport: %s: fingerprint %s not in StrictPeerAllowlist (Decision S9 hard-reject)", role, peerFingerprint)
+			}
+			t.emitSecurityEvent(SecurityEvent{
+				SourceAddr:  conn.RemoteAddr().String(),
+				Fingerprint: peerFingerprint,
+				Reason:      SecurityEventNotInAllowlist,
+			})
+			return nil, fmt.Errorf("transport: %s: fingerprint %s not in StrictPeerAllowlist", role, peerFingerprint)
+		}
+	}
+
+	// The v2 transcript (Decision S1 of Flow 004) is bound to this session's
+	// TLS exporter value, so both halves can rebuild byte-for-byte the same T
+	// without the peer telling them what T was. Getting it here (not inside
+	// the goroutines) means a failure is one error path in one place, and it
+	// fails the session BEFORE any challenge runs: without the exporter there
+	// is no transcript to sign or verify, so the exchange cannot proceed at
+	// all. An error here is not a peer's fault — it is this node's TLS state
+	// being unusable (e.g. a handshake that did not complete cleanly), so it
+	// is reported as a transport failure, not as a challenge failure.
+	exporter, err := sessionExporter(conn)
+	if err != nil {
+		return nil, fmt.Errorf("transport: %s: session exporter: %w", role, err)
+	}
+
+	signer := t.effectiveSigner()
+	// The override (Q4 test injection point) lets a Transport present a cert
+	// built from t.identity but sign challenges with a different key — the
+	// forged-key attacker scenario. In production effectiveSigner() returns
+	// t.identity, so the fingerprint here is the same one the peer sees in the
+	// cert, and the transcript built from it matches what the peer expects.
+	selfFingerprint := fingerprintOf(signer.PublicKey())
+
+	// The roles are resolved once here rather than inside each half. The
+	// transcript binds the prover's role (Decision S1), so each half needs a
+	// DIFFERENT role value: inbound signs as our own role, outbound verifies
+	// against the peer's. Deriving both from `role` keeps the two halves from
+	// disagreeing about who is the prover — the disagreement itself would be
+	// the reflection attack.
+	var selfRole, peerRole byte
+	if role == "client" {
+		selfRole, peerRole = roleClient, roleServer
+	} else {
+		selfRole, peerRole = roleServer, roleClient
+	}
 
 	if expectedFingerprint != "" && expectedFingerprint != peerFingerprint {
 		cerr := errFingerprintCrossCheck{
@@ -2474,61 +3078,29 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 		if t.logger != nil {
 			t.logger.Errorf("transport: %s: fingerprint cross-check MISMATCH (D24 §5 hard-reject): %v", role, cerr)
 		}
-		if t.securityCallbacks != nil && t.securityCallbacks.OnSecurityEvent != nil {
-			t.securityCallbacks.OnSecurityEvent(conn.RemoteAddr().String(), SecurityEventPinnedCrossCheckMismatch)
-		}
+		// EV1 (Decision S8): the event is emitted through the single point,
+		// which also guards against a panicking implementation. Fingerprint
+		// here is the PRESENTED one — the operator-configured expected value
+		// is only what the operator believed the peer should be, and a
+		// mismatch is exactly the case where those two disagree.
+		t.emitSecurityEvent(SecurityEvent{
+			SourceAddr:  conn.RemoteAddr().String(),
+			Fingerprint: peerFingerprint,
+			Reason:      SecurityEventPinnedCrossCheckMismatch,
+		})
 		return nil, cerr
 	}
 
-	// Resolve accept-candidates and our own proof (Decision 2/3, see
-	// function comment). previousSlot/currentSlot/lookaheadSlot are kept
-	// as separate named values (not just the acceptCandidates slice) so
-	// the post-success commit rule below can tell which one matched.
-	var (
-		previousSlot, currentSlot, lookaheadSlot string
-		haveRatchet                              bool
-		ourProof                                 string
-	)
-	if t.known.Check(peerFingerprint) {
-		if rec, ok := t.known.lookupRecord(peerFingerprint); ok && rec.PairingSecretCurrent != "" {
-			haveRatchet = true
-			previousSlot = rec.PairingSecretPrevious
-			currentSlot = rec.PairingSecretCurrent
-			lookaheadSlot = nextPairingSecret(currentSlot, selfFingerprint, peerFingerprint)
-			ourProof = currentSlot
-		}
+	// Pairing-secret check (Decision S3): only a NEW fingerprint must
+	// prove knowledge of the mesh secret. A fingerprint already pinned
+	// in known-nodes is authenticated by TLS + the signature check
+	// alone — the tag is not re-verified on reconnect.
+	known := t.known.Check(peerFingerprint)
+	expectedSecret := t.pairingSecret
+	if known {
+		expectedSecret = ""
 	}
-	var acceptCandidates []string
-	if haveRatchet {
-		// Heal a legacy first-contact state an earlier version of the ratchet seeding could
-		// leave behind: {previous:"", current:HKDF(mesh)}. Such a record
-		// has no previous slot, so a peer that still proves the mesh
-		// secret — a peer whose own first-contact commit was never
-		// persisted (it has no record at all) — matches none of the three
-		// ±1-window candidates and is rejected forever. If current is
-		// exactly HKDF(mesh) and previous is empty, this is that legacy
-		// state: treat the mesh secret as the previous slot so the mesh
-		// proof is accepted. BOTH sides must run this code — the peer
-		// proving the mesh secret heals its own side as a first-contact
-		// seed, and only with both sides healed do the two records
-		// converge (see pairing_first_contact_test.go).
-		if previousSlot == "" && t.pairingSecret != "" && currentSlot == nextPairingSecret(t.pairingSecret, selfFingerprint, peerFingerprint) {
-			previousSlot = t.pairingSecret
-		}
-		acceptCandidates = []string{previousSlot, currentSlot, lookaheadSlot}
-	} else {
-		// First contact: our proof is always the mesh-wide secret. We accept
-		// the mesh secret (today's behaviour) AND HKDF(mesh) as candidates so
-		// a peer whose earlier first-contact commit was lost — it already
-		// seeded {previous:mesh, current:HKDF(mesh)} via seedPairingSecret —
-		// can still be recognised. If the mesh secret is empty we keep today's
-		// behaviour and never accept a value derived from an empty secret.
-		acceptCandidates = []string{t.pairingSecret}
-		ourProof = t.pairingSecret
-		if t.pairingSecret != "" {
-			acceptCandidates = append(acceptCandidates, nextPairingSecret(t.pairingSecret, selfFingerprint, peerFingerprint))
-		}
-	}
+	ourProof := t.pairingSecret
 
 	// Two concurrent goroutines: one opens a bi
 	// stream and challenges the peer (we send a
@@ -2540,24 +3112,15 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 	// second goroutine observed via the
 	// cancellation it sees on conn close".
 	errCh := make(chan error, 2)
-	matchedCh := make(chan string, 1)
-	// Resolve the signing identity once. The override (Q4 test
-	// injection point) lets a Transport present a cert built
-	// from t.identity but sign challenges with a different
-	// key, which is the forged-key attacker scenario. In
-	// production the call to effectiveSigner() returns
-	// t.identity and the behaviour is identical to the
-	// previous "t.identity" inline reference.
-	signer := t.effectiveSigner()
+	// Change (Task P3): both halves now also receive the transcript inputs —
+	// the two fingerprints, the resolved roles and the session exporter. They
+	// are computed once here so the two halves cannot disagree about what T
+	// is (see the role resolution above).
 	go func() {
-		matched, err := runChallengeOutbound(ctx, conn, signer, peerPub, acceptCandidates, role)
-		if err == nil {
-			matchedCh <- matched
-		}
-		errCh <- err
+		errCh <- runChallengeOutbound(ctx, conn, peerPub, expectedSecret, role, selfFingerprint, peerFingerprint, peerRole, exporter)
 	}()
 	go func() {
-		errCh <- runChallengeInbound(ctx, conn, signer, ourProof, role)
+		errCh <- runChallengeInbound(ctx, conn, signer, ourProof, role, selfFingerprint, peerFingerprint, selfRole, exporter)
 	}()
 	// Wait for both directions. The first non-nil
 	// error is the failure; the second is either
@@ -2606,16 +3169,15 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 			)
 		}
 		reason := SecurityEventChallengeFailure
-		if haveRatchet && errors.Is(firstErr, errPairingSecretMismatch) {
-			// A recognised fingerprint whose presented secret
-			// matched none of the three ±1-window candidates —
-			// the new hard-reject signal that replaces the old
-			// host-keyed TOFU mismatch (tofu.go file header).
-			reason = SecurityEventRatchetDesync
-		}
-		if t.securityCallbacks != nil && t.securityCallbacks.OnSecurityEvent != nil {
-			t.securityCallbacks.OnSecurityEvent(conn.RemoteAddr().String(), reason)
-		}
+		// EV1 (Decision S8): same single emission point. peerFingerprint is
+		// the fingerprint the peer presented at handshake completion — on this
+		// path the signature failed but the certificate is still what
+		// identifies the connection, so the event carries it.
+		t.emitSecurityEvent(SecurityEvent{
+			SourceAddr:  conn.RemoteAddr().String(),
+			Fingerprint: peerFingerprint,
+			Reason:      reason,
+		})
 		return nil, firstErr
 	}
 
@@ -2624,59 +3186,35 @@ func (t *Transport) runMutualChallenge(ctx context.Context, conn *quic.Conn, rol
 		return nil, fmt.Errorf("transport: %s: signed challenge: pin fingerprint=%s: %w", role, peerFingerprint, err)
 	}
 
-	matched := <-matchedCh
-	switch {
-	case !haveRatchet:
-		// First successful pairing (or first ratchet after a
-		// pre-Flow-006 pin with no ratchet state yet): seed BOTH ratchet
-		// slots from the mesh-wide secret that just succeeded — previous =
-		// mesh secret, current = HKDF(mesh) — so an interrupted first
-		// pairing can be completed on the next contact (seedPairingSecret).
-		// Either candidate (mesh or HKDF(mesh)) may have matched; the seed is
-		// identical either way.
-		if err := t.known.seedPairingSecret(peerFingerprint, t.pairingSecret, nextPairingSecret(t.pairingSecret, selfFingerprint, peerFingerprint)); err != nil {
-			return nil, fmt.Errorf("transport: %s: signed challenge: seed ratchet fingerprint=%s: %w", role, peerFingerprint, err)
-		}
-	case matched == currentSlot:
-		// Steady state: both sides are in sync at currentSlot.
-		// Advance the ratchet one step.
-		if err := t.known.RotatePairingSecret(peerFingerprint, nextPairingSecret(currentSlot, selfFingerprint, peerFingerprint)); err != nil {
-			return nil, fmt.Errorf("transport: %s: signed challenge: rotate ratchet fingerprint=%s: %w", role, peerFingerprint, err)
-		}
-	case matched == lookaheadSlot:
-		// We were the side whose earlier commit was lost — the peer
-		// already advanced. Catch up to the peer's value; do NOT
-		// derive a further step (that would leave the peer behind
-		// again next round).
-		if err := t.known.RotatePairingSecret(peerFingerprint, lookaheadSlot); err != nil {
-			return nil, fmt.Errorf("transport: %s: signed challenge: catch-up ratchet fingerprint=%s: %w", role, peerFingerprint, err)
-		}
-	default:
-		// matched == previousSlot: the PEER is one rotation behind
-		// us. We do not move — the peer's own runMutualChallenge
-		// (verifying OUR proof, which uses currentSlot) sees it as
-		// its own lookahead match and catches up on its side. Next
-		// round both sides present currentSlot and the steady-state
-		// case above advances them together.
-	}
-
 	return peerPub, nil
 }
 
 // errPairingSecretMismatch is the sentinel error runChallengeOutbound
-// returns when the peer's pairing HMAC tag matches none of the accepted
-// candidates (Flow 006 Decision 2/3). runMutualChallenge checks
-// errors.Is against this to decide whether the resulting SecurityCallbacks
-// event is SecurityEventRatchetDesync (known fingerprint) or the generic
-// SecurityEventChallengeFailure (first-contact pairing rejection — the
-// fingerprint was never pinned, so there is no "ratchet" to desync).
+// returns when the peer's pairing HMAC tag does not match the single
+// expected secret (Decision S3 of Flow 004). runMutualChallenge returns
+// it verbatim on first contact with an unrecognised fingerprint whose tag
+// is wrong — the fingerprint was never pinned, so the session is rejected
+// with SecurityEventChallengeFailure.
 var errPairingSecretMismatch = fmt.Errorf("transport: pairing secret verification FAILED")
+
+// errHandshakeTimeout is the sentinel returned by runMutualChallenge when
+// the entire mutual-challenge exchange exceeds handshakeTimeout (H3 of
+// Flow 004). It is also the reason the deadline goroutine closes the
+// connection: a peer that completes TLS but never speaks the challenge
+// protocol must be dropped, not left open.
+var errHandshakeTimeout = errors.New("transport: mutual-challenge handshake timed out")
 
 // runChallengeOutbound is the "we challenge the peer"
 // half of the mutual handshake. We open a bi stream,
 // write a 32-byte nonce, read a 64-byte signature followed
-// by a 32-byte pairing HMAC tag (Flow 006 Decisions 2/3),
-// verify both.
+// by a 32-byte pairing HMAC tag, verify both.
+//
+// Change (Task P3, Decision S1 of Flow 004): the signature and the tag are
+// verified against the v2 transcript T, not against the raw nonce. The
+// verifier rebuilds byte-for-byte the transcript the PROVER (the peer) signed,
+// so it passes the peer's role — not its own — to challengeTranscript. The
+// unused *Identity parameter is gone: this half only verifies a foreign
+// signature, it never signs, so it has no signing identity to use.
 //
 // Stream lifecycle: we own the stream for the duration
 // of this call. On any failure we close the stream
@@ -2684,21 +3222,27 @@ var errPairingSecretMismatch = fmt.Errorf("transport: pairing secret verificatio
 // error rather than blocking; the caller's caller
 // (runMutualChallenge) then closes the conn.
 //
-// acceptCandidates is the set of pairing secrets we accept from the peer
-// (Decision 2's mesh-wide secret for first contact, or Decision 3's
-// ±1-window {previous, current, lookahead} for a returning peer) — see
-// runMutualChallenge's doc comment for how the caller resolves this set.
-// On success, returns WHICH candidate matched — the caller uses this to
-// decide the ratchet commit rule (steady-state rotation vs. catch-up vs.
-// no-op).
+// expectedSecret is the single pairing secret the peer must prove knowledge
+// of, or "" to skip the pairing-tag check entirely. Decision S3 of Flow 004
+// (see DECISIONS.md): the pairing tag is a first-contact admission gate only,
+// not a per-session proof. A "" expectedSecret means "known peer, already
+// pinned — do not re-check the tag"; the peer is authenticated by TLS plus
+// the per-session signature check alone. A non-empty expectedSecret means
+// "first contact with an unrecognised fingerprint" — the peer's tag must
+// equal pairingTagV2(expectedSecret, T), otherwise the session is rejected
+// with errPairingSecretMismatch.
+//
+// On success returns nil. On any failure returns the underlying error.
 func runChallengeOutbound(
 	ctx context.Context,
 	conn *quic.Conn,
-	self *Identity,
 	peerPub ed25519.PublicKey,
-	acceptCandidates []string,
+	expectedSecret string,
 	role string,
-) (matched string, err error) {
+	selfFP, peerFP string,
+	peerRole byte,
+	exporter []byte,
+) error {
 	// Open a bi stream. OpenStreamSync blocks until
 	// the peer has flow-control credit to accept a
 	// new stream; with the lib defaults (100
@@ -2706,8 +3250,16 @@ func runChallengeOutbound(
 	// practice for a 1:1 handshake.
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		return "", fmt.Errorf("transport: %s: challenge outbound: open stream: %w", role, err)
+		return fmt.Errorf("transport: %s: challenge outbound: open stream: %w", role, err)
 	}
+	// Bound this stream with an absolute deadline (H4 of Flow 004). The
+	// mutual-challenge ctx in runMutualChallenge is cut by handshakeTimeout,
+	// but quic-go derives stream reads/writes from the connection's internal
+	// ctx, not the ctx passed to OpenStreamSync — so on a silent peer the
+	// deadline here is what actually tears the blocking Read down. The error
+	// is ignored: SetDeadline on a QUIC stream almost never fails, and the
+	// ctx deadline in runMutualChallenge is a backstop that fires anyway.
+	_ = stream.SetDeadline(time.Now().Add(handshakeTimeout))
 	// Best-effort cleanup on any error path. We
 	// close the stream for write (CancelWrite) so
 	// the peer's read returns an error promptly
@@ -2728,7 +3280,7 @@ func runChallengeOutbound(
 	// on challengeNonceSize.
 	nonce := make([]byte, challengeNonceSize)
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", fmt.Errorf("transport: %s: challenge outbound: read nonce: %w", role, err)
+		return fmt.Errorf("transport: %s: challenge outbound: read nonce: %w", role, err)
 	}
 
 	// Write the nonce, exactly 32 bytes. We use
@@ -2738,45 +3290,53 @@ func runChallengeOutbound(
 	// not exist in stdlib — io.CopyN is the closest
 	// but a hand-rolled loop is clearer here).
 	if _, err := writeAll(stream, nonce); err != nil {
-		return "", fmt.Errorf("transport: %s: challenge outbound: write nonce: %w", role, err)
+		return fmt.Errorf("transport: %s: challenge outbound: write nonce: %w", role, err)
 	}
 
 	// Read exactly signature+HMAC bytes in one shot — the peer writes
 	// both in a single response (runChallengeInbound below).
 	resp := make([]byte, challengeSignatureSize+challengeHMACSize)
 	if _, err := io.ReadFull(stream, resp); err != nil {
-		return "", fmt.Errorf("transport: %s: challenge outbound: read signature+pairing-tag: %w", role, err)
+		return fmt.Errorf("transport: %s: challenge outbound: read signature+pairing-tag: %w", role, err)
 	}
 	sig := resp[:challengeSignatureSize]
 	tag := resp[challengeSignatureSize:]
 
-	// Verify the signature with the peer's public
-	// key (extracted from the TLS cert above). A
-	// forged signature — the attacker has the cert
-	// but not the priv key — fails VerifyChallenge
-	// and we close the stream with a meaningful
-	// error. The peer's "challenge outbound" path
-	// does the same in reverse, so a forgery
-	// fails both directions.
-	if !VerifyChallenge(peerPub, nonce, sig) {
-		return "", fmt.Errorf("transport: %s: challenge outbound: signature verification FAILED (peer does not hold the private key for the presented cert)", role)
+	// Rebuild the transcript the peer signed (Task P3, Decision S1 of Flow
+	// 004). Both the signature check and the pairing-tag check below use the
+	// SAME T: the peer signs/tags over T, so the verifier must reproduce T
+	// exactly — including the peer's role (peerRole, not our own role: the
+	// prover here is the peer).
+	transcript := challengeTranscript(peerRole, peerFP, selfFP, nonce, exporter)
+
+	// Verify the signature against the v2 transcript (Decision S1 of Flow
+	// 004): T binds the peer's OWN role (peerRole — the prover here is the
+	// peer, not us), both fingerprints, this challenge's nonce, and the
+	// session's TLS exporter value. A forged signature still fails (same
+	// guarantee as before, now also bound to this exchange specifically — not
+	// just "any valid signature by this key over any 32 bytes").
+	if !VerifyChallenge(peerPub, transcript, sig) {
+		return fmt.Errorf("transport: %s: challenge outbound: signature verification FAILED (peer does not hold the private key for the presented cert)", role)
 	}
 
-	// Pairing-secret verification (Decision 2/3): the signature alone
-	// only proves "same private key as the presented cert" — it says
-	// nothing about whether this cert was ever authorized to join this
-	// mesh. Check the tag against every accepted candidate; report
-	// which one matched so the caller's ratchet commit rule can react
-	// correctly.
-	for _, candidate := range acceptCandidates {
-		if candidate == "" {
-			continue
-		}
-		if hmac.Equal(pairingHMAC(candidate, nonce), tag) {
-			return candidate, nil
-		}
+	// Pairing-secret verification (Decision S3 of Flow 004): the signature
+	// alone only proves "same private key as the presented cert" — it says
+	// nothing about whether this cert was ever authorized to join this mesh.
+	// The tag is checked against the single expected secret. A ""
+	// expectedSecret means the peer is already pinned (known fingerprint) —
+	// the tag is not re-checked on reconnect (first-contact admission gate
+	// only). A non-empty expectedSecret means first contact: the tag must
+	// equal pairingTagV2(expectedSecret, transcript), else reject.
+	if expectedSecret == "" {
+		// Known peer, already pinned — the pairing tag is not
+		// re-checked on reconnect (Decision S3: the tag is a
+		// first-contact admission gate, not a per-session proof).
+		return nil
 	}
-	return "", fmt.Errorf("%w (role=%s)", errPairingSecretMismatch, role)
+	if !hmac.Equal(pairingTagV2(expectedSecret, transcript), tag) {
+		return fmt.Errorf("%w (role=%s)", errPairingSecretMismatch, role)
+	}
+	return nil
 }
 
 // runChallengeInbound is the "we respond to the peer's
@@ -2786,6 +3346,11 @@ func runChallengeOutbound(
 // our own 32-byte pairing HMAC tag (Flow 006 Decisions
 // 2/3) back in one response.
 //
+// Change (Task P3, Decision S1 of Flow 004): what we sign and what we tag is
+// the v2 transcript T, not the raw nonce. We are the PROVER here, so T carries
+// our own role (selfRole) with our fingerprint as the prover's — the mirror of
+// runChallengeOutbound, which passes the peer's role when checking our proof.
+//
 // Errors here are the peer's fault: a nonce that does
 // not arrive, a stream that never opens, etc. We do
 // NOT classify a peer's signature or pairing-secret
@@ -2793,16 +3358,18 @@ func runChallengeOutbound(
 // runChallengeOutbound when we read and verify the
 // peer's response.
 //
-// ourProof is the single pairing secret we prove knowledge of — Decision
-// 2's mesh-wide secret on first contact, or Decision 3's
-// PairingSecretCurrent for a returning peer (see runMutualChallenge's doc
-// comment for how the caller resolves this value).
+// ourProof is the single pairing secret we prove knowledge of —
+// Config.PairingSecret, the same mesh-wide value on every call (see
+// runMutualChallenge's doc comment for how the caller resolves this value).
 func runChallengeInbound(
 	ctx context.Context,
 	conn *quic.Conn,
 	self *Identity,
 	ourProof string,
 	role string,
+	selfFP, peerFP string,
+	selfRole byte,
+	exporter []byte,
 ) error {
 	// Accept a bi stream opened by the peer.
 	// AcceptStream blocks until the peer opens one.
@@ -2810,6 +3377,14 @@ func runChallengeInbound(
 	if err != nil {
 		return fmt.Errorf("transport: %s: challenge inbound: accept stream: %w", role, err)
 	}
+	// Bound this stream with an absolute deadline (H4 of Flow 004). The
+	// mutual-challenge ctx in runMutualChallenge is cut by handshakeTimeout,
+	// but quic-go derives stream reads/writes from the connection's internal
+	// ctx, not the ctx passed to AcceptStream — so on a silent peer the
+	// deadline here is what actually tears the blocking Read down. The error
+	// is ignored: SetDeadline on a QUIC stream almost never fails, and the
+	// ctx deadline in runMutualChallenge is a backstop that fires anyway.
+	_ = stream.SetDeadline(time.Now().Add(handshakeTimeout))
 	defer func() {
 		if err != nil {
 			stream.CancelWrite(0)
@@ -2823,14 +3398,19 @@ func runChallengeInbound(
 		return fmt.Errorf("transport: %s: challenge inbound: read nonce: %w", role, err)
 	}
 
-	// Sign with own priv key. SignChallenge is
-	// the identity.go wrapper around ed25519.Sign;
-	// it returns ([]byte, error) for symmetry with
-	// future hash-mode signing, but in practice
-	// never errors for Ed25519.
-	sig, err := self.SignChallenge(nonce)
+	// Sign the v2 transcript, not the raw nonce (Decision S1 of Flow
+	// 004): T binds OUR role (selfRole — we are the prover here),
+	// both fingerprints, this challenge's nonce, and the session's TLS exporter
+	// value, closing the reflection/relay attacks (see pairing.go's
+	// challengeTranscript doc comment for the full rationale).
+	//
+	// SignChallenge is the identity.go wrapper around ed25519.Sign; it returns
+	// ([]byte, error) for symmetry with future hash-mode signing, but in
+	// practice never errors for Ed25519.
+	transcript := challengeTranscript(selfRole, selfFP, peerFP, nonce, exporter)
+	sig, err := self.SignChallenge(transcript)
 	if err != nil {
-		return fmt.Errorf("transport: %s: challenge inbound: sign nonce: %w", role, err)
+		return fmt.Errorf("transport: %s: challenge inbound: sign transcript: %w", role, err)
 	}
 	if len(sig) != challengeSignatureSize {
 		// Defensive: a future crypto/ed25519
@@ -2841,9 +3421,10 @@ func runChallengeInbound(
 			role, len(sig), challengeSignatureSize)
 	}
 
-	// Compute our pairing HMAC tag and write signature+tag together in
-	// one response — matches the single ReadFull on the challenger side.
-	tag := pairingHMAC(ourProof, nonce)
+	// Compute our pairing tag over the same transcript we signed (Task P3)
+	// and write signature+tag together in one response — matches the single
+	// ReadFull on the challenger side.
+	tag := pairingTagV2(ourProof, transcript)
 	resp := make([]byte, 0, challengeSignatureSize+challengeHMACSize)
 	resp = append(resp, sig...)
 	resp = append(resp, tag...)
@@ -2853,23 +3434,23 @@ func runChallengeInbound(
 	return nil
 }
 
-// expectedFingerprintFor resolves the operator-declared
-// PeerConfig.Fingerprint for a server-side accept, by matching the remote
-// host against t.peers. Returns "" if no PeerConfig matches remoteHost, or
-// if the matched entry's Fingerprint is empty (TOFU on first contact, D24
-// §5 — the challenge-proven fingerprint is authoritative in both cases).
+// configuredPeerByFingerprint looks up the operator-declared PeerConfig
+// whose Fingerprint matches fp. Only entries with a non-empty Fingerprint
+// are considered — an empty Fingerprint means TOFU-on-first-contact, not a
+// match target. Returns the PeerConfig and true on a match, or a zero
+// PeerConfig and false otherwise.
 //
-// R1 will replace this host-based match with a proper peer-roster lookup;
-// for now it covers the "configured peer calls us" case. The dial side
-// does not need this helper — it already has peer.Fingerprint directly
-// from the PeerConfig being dialed.
-func (t *Transport) expectedFingerprintFor(remoteHost string) string {
+// Reads are protected by rosterMu (RLock): t.peers can be mutated
+// concurrently by AddPeer/RemovePeer while a handshake is in flight.
+func (t *Transport) configuredPeerByFingerprint(fp string) (PeerConfig, bool) {
+	t.rosterMu.RLock()
+	defer t.rosterMu.RUnlock()
 	for _, p := range t.peers {
-		if p.Host == remoteHost {
-			return p.Fingerprint
+		if p.Fingerprint != "" && p.Fingerprint == fp {
+			return p, true
 		}
 	}
-	return ""
+	return PeerConfig{}, false
 }
 
 // errFingerprintCrossCheck is the typed error returned
@@ -2881,14 +3462,14 @@ func (t *Transport) expectedFingerprintFor(remoteHost string) string {
 type errFingerprintCrossCheck struct {
 	host      string
 	expected  string // operator-supplied (config)
-	presented string // pinned in known-nodes by TLS callback
+	presented string // actually presented by the peer during this handshake
 }
 
 // Error returns the human-readable fingerprint cross-check mismatch,
 // including both the config-supplied and pinned fingerprints so the
 // operator can spot a typo or rotation drift without grepping logs.
 func (e errFingerprintCrossCheck) Error() string {
-	return fmt.Sprintf("fingerprint cross-check mismatch for %q: config=%s, pinned=%s",
+	return fmt.Sprintf("fingerprint cross-check mismatch for %q: config=%s, presented=%s",
 		e.host, e.expected, e.presented)
 }
 
