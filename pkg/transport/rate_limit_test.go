@@ -11,8 +11,8 @@ import (
 )
 
 // testUDPAddr builds a *net.UDPAddr for the given IP with a fixed port —
-// the rate limiter is keyed by IP only (ipOf strips the port), so tests
-// that vary only the IP use a constant port to prove that.
+// the rate limiter is keyed by IP only (rateLimitKey strips the port), so
+// tests that vary only the IP use a constant port to prove that.
 func testUDPAddr(t *testing.T, ip string, port int) *net.UDPAddr {
 	t.Helper()
 	return &net.UDPAddr{IP: net.ParseIP(ip), Port: port}
@@ -394,4 +394,65 @@ func TestRateLimiterSweepKeepsActiveCooldown(t *testing.T) {
 
 	_, exists := rl.handshakes[cooldownIP]
 	assert.True(t, exists, "an IP still in active cooldown must NOT be removed by the sweep")
+}
+
+// TestRateLimitKeyIPv6SameSlash64Shared proves two distinct IPv6
+// addresses that share the same operator-assigned /64 prefix collapse to
+// the same rate-limiter key — the whole point of keying IPv6 on the /64
+// rather than the full address. Different ports are used to also show the
+// port is stripped before keying.
+func TestRateLimitKeyIPv6SameSlash64Shared(t *testing.T) {
+	addr1 := testUDPAddr(t, "2001:db8:1234:5678:aaaa::1:1234", 1111)
+	addr2 := testUDPAddr(t, "2001:db8:1234:5678:bbbb::2:1234", 2222)
+
+	key1 := rateLimitKey(addr1)
+	key2 := rateLimitKey(addr2)
+
+	assert.Equal(t, "2001:db8:1234:5678::/64", key1,
+		"the first address must key to its /64 prefix")
+	assert.Equal(t, key1, key2,
+		"two addresses in the same /64 must produce the same rate-limiter key")
+}
+
+// TestRateLimitKeyIPv4Unchanged locks down that IPv4 behavior is unchanged
+// from the old ipOf: the full dotted-quad address is the key, no prefix,
+// no surprise for the overwhelmingly common IPv4 case.
+func TestRateLimitKeyIPv4Unchanged(t *testing.T) {
+	addr := testUDPAddr(t, "192.0.2.1", 1234)
+
+	assert.Equal(t, "192.0.2.1", rateLimitKey(addr),
+		"IPv4 must key to the full address, unchanged from ipOf")
+}
+
+// TestRateLimiterIPv6RotationWithinSlash64StillLimited is the end-to-end
+// NEG: with rate limiting enabled, several connections from DIFFERENT
+// IPv6 addresses that all share one /64 must trip the limit together. If
+// rateLimitKey keyed on the full address, each rotation would get its own
+// bucket and none would ever trip — the exact bypass this change closes.
+// After MaxAttemptsPerWindow attempts within the same /64, the next must
+// require Retry (true).
+func TestRateLimiterIPv6RotationWithinSlash64StillLimited(t *testing.T) {
+	rl := newRateLimiter(RateLimitConfig{
+		MaxAttemptsPerWindow: 3,
+		Window:               time.Minute,
+	})
+
+	// Four distinct IPv6 addresses, all in 2001:db8:1234:5678::/64 but
+	// with different trailing 64 bits.
+	addresses := []string{
+		"2001:db8:1234:5678:aaaa::1:1234",
+		"2001:db8:1234:5678:bbbb::2:1234",
+		"2001:db8:1234:5678:cccc::3:1234",
+		"2001:db8:1234:5678:dddd::4:1234",
+	}
+
+	for i, a := range addresses {
+		addr := testUDPAddr(t, a, 1)
+		if i < len(addresses)-1 {
+			assert.False(t, rl.verifySourceAddress(addr),
+				"attempt %d (within threshold) must not require Retry", i+1)
+		}
+	}
+	assert.True(t, rl.verifySourceAddress(testUDPAddr(t, addresses[0], 1)),
+		"the 4th attempt within the same /64 must trip Tier 1 — rotation within /64 must not defeat rate limiting")
 }

@@ -35,6 +35,7 @@ package transport
 
 import (
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -132,15 +133,33 @@ func newRateLimiter(cfg RateLimitConfig) *rateLimiter {
 	}
 }
 
-// ipOf extracts the IP-only portion of a net.Addr's string form,
-// discarding the port — see the file header for why port is not part of
-// the rate-limit identity.
-func ipOf(addr net.Addr) string {
+// rateLimitKey derives the rate-limiter map key from addr. IPv4
+// addresses use the full address (no realistic rotation space to
+// exploit). IPv6 addresses use the /64 prefix — an operator-assigned
+// /64 is the common allocation unit, and an attacker who controls it
+// can rotate the trailing 64 bits near-freely, so keying on the full
+// address would let that rotation defeat rate limiting entirely. If
+// addr does not parse as an IP:port (same fallback as the old ipOf),
+// behavior is unchanged: the raw address string is used verbatim.
+func rateLimitKey(addr net.Addr) string {
 	host, _, err := net.SplitHostPort(addr.String())
 	if err != nil {
 		return addr.String()
 	}
-	return host
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	if ip.Is4() || ip.Is4In6() {
+		return ip.String()
+	}
+	// IPv6: key on the /64 prefix. bits=64 is within the 128-bit range
+	// of an IPv6 address, so PrefixFrom (this toolchain's netip returns a
+	// Prefix, not (Prefix, error)) cannot produce an invalid prefix here.
+	// Masked() drops the trailing 64 host bits so two addresses in the
+	// same /64 collapse to one key.
+	prefix := netip.PrefixFrom(ip, 64)
+	return prefix.Masked().String()
 }
 
 // verifySourceAddress is Tier 1, wired into quic.Transport.
@@ -152,7 +171,7 @@ func (r *rateLimiter) verifySourceAddress(addr net.Addr) bool {
 	if !r.cfg.enabled() {
 		return false
 	}
-	ip := ipOf(addr)
+	ip := rateLimitKey(addr)
 	now := r.now()
 
 	r.mu.Lock()
@@ -188,7 +207,7 @@ func (r *rateLimiter) checkCooldown(addr net.Addr) bool {
 	if !r.cfg.enabled() {
 		return false
 	}
-	ip := ipOf(addr)
+	ip := rateLimitKey(addr)
 	now := r.now()
 
 	r.mu.Lock()
