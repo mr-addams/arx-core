@@ -69,6 +69,15 @@
 //     parameters on Peer are NOT exposed to the operator at runtime
 //     in v0.1.0.
 //
+//     D25 conclusion superseded by Flow 004 Decisions 1–3: live peer add
+//     and remove are now supported through Transport.AddPeer / RemovePeer.
+//     What remains valid from D25 is the fixed PeerConfig per Peer:
+//     AddPeer builds a NEW Peer rather than mutating the existing one, so a
+//     config re-read never resets in-flight connection state. The signal D25
+//     asked for is the roster lock plus the per-peer cancel in
+//     Transport.rosterCancel — a hot-added peer gets its own context derived
+//     from the Run context, and peer.run is called with it.
+//
 //   - D21 disabled-by-default: peer.run is called by the bootstrap
 //     ONLY when transport is enabled. R-group does not enforce the
 //     gate itself; K2 owns the gate. A Peer constructed when

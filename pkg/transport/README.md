@@ -93,6 +93,13 @@ the heartbeat sender, the send-half (`SendToPeer`), and the receive-side
 router (`RegisterInboundQueue`) — everything below in this document works
 only after `Run` is called.
 
+`Run` does not return as soon as the context is cancelled: it waits for every
+peer goroutine to exit before returning (Flow 004 Decision 2), so shutdown
+latency is bounded by whatever step a peer is currently in —
+`handshakeTimeout` / `sleepBackoff` — rather than being instantaneous. A peer
+parked in a dial only exits on its own context cancellation, which is the
+per-peer context `Run` creates for it.
+
 ```go
 ctx, cancel := context.WithCancel(context.Background())
 defer cancel()

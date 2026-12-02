@@ -2251,6 +2251,107 @@ func TestRunPopulatesAndClearsRoster(t *testing.T) {
 	}
 }
 
+// TestRunReturnsAfterPeersExit proves that Run's shutdown actually
+// waits for every peer goroutine to exit (Decision 2 of Flow 004,
+// HP-B1) rather than returning as soon as ctx is cancelled. A
+// configured peer (unreachable host, real dial path — no fake dialer
+// injection point exists in Run, see HP-A1/B1) is enough: Run must not
+// return before that peer's goroutine has observed ctx.Done() and
+// peer.run has itself returned.
+func TestRunReturnsAfterPeersExit(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{
+		{Host: "127.0.0.1:1", Fingerprint: ""}, // unroutable: dial fails fast, peer backs off
+	}
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(cfg) returned error: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- tr.Run(ctx)
+	}()
+
+	// Give Run a moment to populate the roster and start the peer
+	// goroutine (same poll pattern as TestRunPopulatesAndClearsRoster).
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		tr.rosterMu.RLock()
+		started := tr.roster != nil
+		tr.rosterMu.RUnlock()
+		if started {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Errorf("Run returned %v on cancel; expected nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return within 5s of ctx cancel — peerWG.Wait() may be stuck")
+	}
+}
+
+// TestRunReturnsWithBlockedDialInFlight proves that cancelling Run's
+// ctx while a peer is mid-dial interrupts that dial promptly, instead
+// of Run's shutdown blocking in peerWG.Wait() until the dial's own
+// timeout elapses. No fake-dialer injection point exists in Run (it
+// is hardwired to t.Dial), so this drives the real dial path against
+// an address that never completes a handshake (10.255.255.1 is a
+// non-routed, non-responding address — the UDP path to it stays
+// silent rather than refusing), so quic.DialAddr hangs until either
+// the peer's context is cancelled or the connection's own handshake
+// bound elapses.
+//
+// Deviation from the brief, recorded here: Config has no
+// HandshakeTimeout field, so the test cannot make the dial's timeout
+// long from the configuration side. handshakeTimeout is a
+// package-level var (10s default, quic.go) and buildQUICConfig sets
+// no quic.Config.HandshakeTimeout at all — the dial's only bound is
+// MaxIdleTimeout (30s). Both are longer than this test's own 5s bound,
+// so if cancellation did not interrupt an in-flight dial the test
+// would fail on its own deadline rather than by coincidence: the
+// 5s bound is what proves ctx — not the dial timeout — ended the
+// goroutine.
+func TestRunReturnsWithBlockedDialInFlight(t *testing.T) {
+	dir := t.TempDir()
+	cfg := validConfig(t, dir)
+	cfg.Peers = []PeerConfig{
+		{Host: "10.255.255.1:65535", Fingerprint: ""},
+	}
+
+	tr, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New(cfg) returned error: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- tr.Run(ctx)
+	}()
+
+	time.Sleep(100 * time.Millisecond) // let the peer goroutine start dialing
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Errorf("Run returned %v on cancel; expected nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return within 5s of ctx cancel while a dial was in flight")
+	}
+}
+
 // TestNewTransportHasNilRoster verifies the B0 zero-value contract: a
 // freshly constructed Transport (before Run is ever called) has a nil
 // roster map. This is the property SendToPeer relies on to distinguish

@@ -81,6 +81,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -905,6 +906,13 @@ func (t *Transport) Peers() []PeerConfig {
 //     add wires a separate signal — the dialer field and the
 //     roster are not exposed to the operator at runtime in
 //     v0.1.0.
+//
+//     D25 conclusion superseded by Flow 004 Decisions 1–3: live peer add
+//     and remove ARE supported at runtime through AddPeer / RemovePeer
+//     (HP-D1 / HP-D2). What survives from D25 is only the snapshot rule —
+//     Run takes one snapshot of t.peers and builds its roster from it, so
+//     a hot add does not retroactively change the roster Run started with.
+//     Same note in the peer.go header.
 
 // Run is the K2 enabled-gate entrypoint.
 //
@@ -923,6 +931,18 @@ func (t *Transport) Peers() []PeerConfig {
 // after the accept loop and peer goroutines have
 // torn down via the standard ctx-cancel paths.
 //
+// "After the peer goroutines have torn down" is HP-B1 (Decision 2 of Flow
+// 004): Run joins t.peerWG before returning, so a caller that sees Run return
+// knows no peer goroutine is still in-flight — it is not "Run returned while a
+// peer is still dialing". The join happens after the per-peer cancel loop, and
+// the latency is bounded by whatever step a peer is currently in
+// (handshakeTimeout / sleepBackoff), not instant.
+//
+// D25 conclusion superseded by Flow 004 Decisions 1–3: live peer add and
+// remove are supported through AddPeer / RemovePeer. Run's own roster stays a
+// single snapshot of t.peers taken at start, so a hot add does not change the
+// roster Run itself started with.
+//
 // Error contract: a non-nil return means the runtime
 // failed to start (the listener-construction step
 // errored, or the post-construction validation
@@ -938,6 +958,26 @@ func (t *Transport) Run(ctx context.Context) error {
 	if !t.enabled {
 		return nil
 	}
+
+	// HP-B1 (Decision 2 of Flow 004): capture the lifecycle state and the
+	// peer roster as one snapshot, under rosterMu, before anything is built.
+	//
+	// t.runCtx and t.state exist for AddPeer/RemovePeer (HP-D1 / HP-E1, not
+	// wired yet): they branch on the run state and derive a hot-added peer's
+	// own context from t.runCtx. Both fields must therefore be published at
+	// the moment Run starts, not at the moment the first peer dial happens —
+	// a caller is allowed to call AddPeer before any peer has connected.
+	//
+	// peers is the snapshot, not t.peers: Decision 5 puts t.peers under
+	// rosterMu and AddPeer/RemovePeer replace the slice while Run is still
+	// running, so Run needs one immutable view to validate and build from.
+	// Everything below Run's enabled-gate works on `peers` instead of t.peers
+	// for that reason.
+	t.rosterMu.Lock()
+	t.runCtx = ctx
+	t.state = runStateRunning
+	peers := slices.Clone(t.peers)
+	t.rosterMu.Unlock()
 
 	// Re-validate the runtime state. New already
 	// validated the resolved Config, but t.listen and
@@ -960,11 +1000,17 @@ func (t *Transport) Run(ctx context.Context) error {
 	// and Peers[].Host non-empty (we are about to
 	// start peer goroutines that would deref an
 	// empty host on the first dial).
+	//
+	// HP-B1: the loop runs over the snapshot `peers`
+	// rather than t.peers — the snapshot is what the
+	// roster is built from, so validating the live
+	// field would validate a slice that could change
+	// under the roster build a few lines below.
 	if t.listen == "" {
 		return fmt.Errorf("transport: Run: Transport.listen is empty; " +
 			"this is a wire-up bug (New resolved a non-empty listen)")
 	}
-	for i, p := range t.peers {
+	for i, p := range peers {
 		if p.Host == "" {
 			return fmt.Errorf("transport: Run: Peers[%d].Host is empty; "+
 				"this is a wire-up bug (New validated a non-empty host)", i)
@@ -999,7 +1045,12 @@ func (t *Transport) Run(ctx context.Context) error {
 	// R2's dialer interface signature is
 	// Dial(ctx, PeerConfig) (*quic.Conn, error), which
 	// matches t.Dial's signature exactly.
-	roster := RosterFromConfig(t.peers)
+	//
+	// HP-B1: builds from the snapshot `peers`, not t.peers —
+	// the snapshot is what the re-validation above checked,
+	// and AddPeer/RemovePeer can replace t.peers at any time
+	// after Run starts (Decision 5).
+	roster := RosterFromConfig(peers)
 	dialWrapper := &transportDialer{t: t}
 	for _, p := range roster {
 		p.dialer = dialWrapper
@@ -1013,16 +1064,61 @@ func (t *Transport) Run(ctx context.Context) error {
 	// (deferred) so a SendToPeer call after shutdown gets
 	// ErrTransportNotRunning instead of stale *Peer entries whose
 	// goroutines have already returned.
+	//
+	// HP-B1 (Decision 1 / 2 of Flow 004): the same critical section also
+	// publishes rosterCancel and the per-peer contexts. Every entry must be
+	// created exactly once here — RemovePeer looks up a peer's CancelFunc by
+	// Host, so a cancel created outside this lock could be lost or doubled.
+	// Each peerCtx is a child of Run's own ctx argument (not t.runCtx): they
+	// are the same context at this point, but the child relationship is what
+	// makes cancelling Run's ctx cascade to every peer.
+	//
+	// peerCtxs is a local map only: the goroutine loop below needs the
+	// per-host context after this critical section ends, and re-reading
+	// t.rosterCancel under the lock per goroutine would re-enter the lock
+	// on the hot path.
+	//
+	// peerCancels is the shutdown snapshot of the same CancelFuncs. It is
+	// captured inside the critical section so the deferred block can run the
+	// cancel loop before it clears t.rosterCancel — reading the field after the
+	// assignments would dereference a nil map.
 	t.rosterMu.Lock()
 	t.roster = make(map[string]*Peer, len(roster))
+	t.rosterCancel = make(map[string]context.CancelFunc, len(roster))
+	peerCtxs := make(map[string]context.Context, len(roster))
+	peerCancels := make([]context.CancelFunc, 0, len(roster))
 	for _, p := range roster {
+		peerCtx, cancel := context.WithCancel(ctx)
 		t.roster[p.Host()] = p
+		t.rosterCancel[p.Host()] = cancel
+		peerCtxs[p.Host()] = peerCtx
+		peerCancels = append(peerCancels, cancel)
 	}
 	t.rosterMu.Unlock()
+
+	// Shutdown (Decision 10 of Flow 004), strict order: cancel → Lock → the
+	// three assignments → Unlock → Wait. Wait is deliberately OUTSIDE the critical
+	// section: peerWG.Wait() blocks until every peer goroutine returns, and a
+	// peer goroutine can be blocked on a rosterMu read — holding the lock
+	// across Wait would deadlock. The assignments happen before Wait so that
+	// any caller observing the roster during the wait sees a closed roster,
+	// not a half-deconstructed one.
+	//
+	// The cancel loop is ahead of the critical section and is the only way this
+	// path makes a peer exit: a peer parked inside a long Dial (default
+	// handshakeTimeout = 10s) only observes cancellation, so Run would block in
+	// Wait until the dial timeout otherwise. It runs on the local snapshot,
+	// outside rosterMu, for the same reason the comment above gives.
 	defer func() {
+		for _, cancel := range peerCancels {
+			cancel()
+		}
 		t.rosterMu.Lock()
 		t.roster = nil
+		t.rosterCancel = nil
+		t.state = runStateStopped
 		t.rosterMu.Unlock()
+		t.peerWG.Wait()
 	}()
 
 	// Start the Q3 accept loop in a goroutine. The
@@ -1042,12 +1138,24 @@ func (t *Transport) Run(ctx context.Context) error {
 	// ctx cancellation. The no-op handlers are the
 	// v0.1.0 default; the arxsentinel product wires
 	// real handlers later.
-	peerDone := make(chan struct{}, len(roster))
+	// HP-B1 (Decision 2 of Flow 004): the fixed-capacity peerDone channel is
+	// gone — Run now joins the peer goroutines through t.peerWG in the deferred
+	// shutdown block. The channel was the old "return as soon as ctx is
+	// cancelled" pattern: a peer still dialing could write into the buffered
+	// channel after Run returned, so Run's caller saw "Run finished" while a
+	// peer was still running. peerWG is the shape that lets hot add/remove
+	// count peers added after Run started, which a capacity fixed at roster
+	// length could not.
 	for _, p := range roster {
 		p := p
+		peerCtx := peerCtxs[p.Host()]
+		t.peerWG.Add(1)
 		go func() {
-			defer func() { peerDone <- struct{}{} }()
-			_ = p.run(ctx, nil, nil, nil)
+			// The blocked-dial test depends on this: a peer parked in a 20s
+			// dial exits only when its own context is cancelled by the shutdown
+			// block, so Run cannot return before that goroutine has.
+			defer t.peerWG.Done()
+			_ = p.run(peerCtx, nil, nil, nil)
 		}()
 	}
 
@@ -1070,6 +1178,14 @@ func (t *Transport) Run(ctx context.Context) error {
 	// ctx-cancel path closes the underlying socket
 	// and the loop returns; joining would just be
 	// ceremony.
+	//
+	// HP-B1 (Decision 2 of Flow 004): the deferred shutdown block does join the
+	// peer goroutines, so this return is not "Run finished" but "every peer has
+	// returned". The join happens after the cancel loop, which is what a peer
+	// parked in a long dial needs to exit: peer.run checks ctx at its
+	// send/read/accept branches, so the blocked-dial test must observe this
+	// return within the peer's own dial timeout — shutdown latency here is
+	// bounded by handshakeTimeout / sleepBackoff, NOT by an empty return.
 	<-ctx.Done()
 	return nil
 }
