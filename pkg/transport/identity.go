@@ -100,6 +100,12 @@ func (i *Identity) Save(path string) error {
 		_ = tmp.Close()
 		return fmt.Errorf("write ed25519 key: %w", err)
 	}
+	// fsync the key bytes before closing so a power loss right after Save
+	// returns cannot lose the freshly written key.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp key file: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp key file: %w", err)
 	}
@@ -109,7 +115,29 @@ func (i *Identity) Save(path string) error {
 	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("rename temp key file into place: %w", err)
 	}
+	// fsync the directory so the rename's new directory entry is durable. A
+	// rename is only durable once the directory entry pointing at the new file
+	// has itself been synced; without this, a crash right after a "successful"
+	// rename can still lose the directory entry on some filesystems.
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync key directory: %w", err)
+	}
 	return nil
+}
+
+// syncDir fsyncs the directory dir, forcing its rename/create metadata
+// to disk. Called after os.Rename in Save's atomic-swap pattern — a
+// rename is only durable once the directory entry pointing at the new
+// file has itself been synced; without this, a crash right after a
+// "successful" rename can still lose the directory entry on some
+// filesystems.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open dir for sync: %w", err)
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // Load reads an Ed25519 identity from a raw 64-byte file produced by Save.
