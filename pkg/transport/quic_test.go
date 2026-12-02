@@ -2954,7 +2954,7 @@ func TestHeartbeatLoopSendsFrames(t *testing.T) {
 	heartbeatCtx, heartbeatCancel := context.WithCancel(context.Background())
 	loopDone := make(chan struct{})
 	go func() {
-		tr.heartbeatLoop(heartbeatCtx, []*Peer{p})
+		tr.heartbeatLoop(heartbeatCtx)
 		close(loopDone)
 	}()
 
@@ -3010,13 +3010,19 @@ func TestHeartbeatLoopSkipsUnavailablePeerSilently(t *testing.T) {
 	}
 
 	// p.lanes is nil by construction — SendToPeer will return
-	// ErrPeerUnavailable for every tick.
+	// ErrPeerUnavailable for every tick. The peer is published through the
+	// live roster map (HP-B2: heartbeatLoop reads t.roster on each tick,
+	// it no longer takes a snapshot argument).
 	p := NewPeer(PeerConfig{Host: "offline-peer"})
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"offline-peer": p}
+	tr.rosterMu.Unlock()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	loopDone := make(chan struct{})
 	go func() {
-		tr.heartbeatLoop(ctx, []*Peer{p})
+		tr.heartbeatLoop(ctx)
 		close(loopDone)
 	}()
 
@@ -3030,6 +3036,172 @@ func TestHeartbeatLoopSkipsUnavailablePeerSilently(t *testing.T) {
 	case <-loopDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("heartbeatLoop did not return within 2s of ctx cancel (goroutine leak)")
+	}
+}
+
+// TestHeartbeatSeesPeerAddedAfterStart is the HP-B2 live-roster gate.
+// It uses the existing wire-observation mechanism, not a send-counter:
+// start heartbeatLoop while the roster is empty, add the test peer
+// afterwards under rosterMu.Lock, then observe the first Heartbeat
+// frame on the real loopback QUIC stream through AcceptUniStream and
+// readFrame. This is the observable proof that heartbeatLoop does not
+// freeze the roster at startup.
+func TestHeartbeatSeesPeerAddedAfterStart(t *testing.T) {
+	clientConn, serverConn, cleanup := setupSendHalfLoopback(t)
+	defer cleanup()
+
+	original := heartbeatInterval
+	heartbeatInterval = 20 * time.Millisecond
+	t.Cleanup(func() { heartbeatInterval = original })
+
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "added-after-start"})
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
+	p.sendMu.Lock()
+	p.conn = clientConn
+	// Keep the same lane shape as the existing heartbeat test: laneFor
+	// creates the Heartbeat lane lazily and sendLaneLoop writes one
+	// length-prefixed wire frame. No artificial send counter is needed.
+	p.lanes = make(map[string]chan sendJob)
+	p.connCtx = connCtx
+	p.connDbg = discardPeerDebugLogger{}
+	p.sendMu.Unlock()
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{}
+	tr.rosterMu.Unlock()
+
+	heartbeatCtx, heartbeatCancel := context.WithCancel(context.Background())
+	loopDone := make(chan struct{})
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		tr.heartbeatLoop(heartbeatCtx)
+		close(loopDone)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(1 * time.Second):
+		t.Fatal("heartbeatLoop did not start within 1s")
+	}
+
+	tr.rosterMu.Lock()
+	tr.roster[p.Host()] = p
+	tr.rosterMu.Unlock()
+
+	acceptCtx, acceptCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer acceptCancel()
+	stream, err := serverConn.AcceptUniStream(acceptCtx)
+	if err != nil {
+		heartbeatCancel()
+		select {
+		case <-loopDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("heartbeatLoop did not return within 2s after AcceptUniStream failure")
+		}
+		t.Fatalf("serverConn.AcceptUniStream: %v", err)
+	}
+
+	raw, err := readFrame(stream)
+	heartbeatCancel()
+	select {
+	case <-loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeatLoop did not return within 2s of ctx cancel (goroutine leak)")
+	}
+	if err != nil {
+		t.Fatalf("readFrame: %v", err)
+	}
+
+	decoded, err := DecodeFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeFrame: %v", err)
+	}
+	hb, ok := decoded.Body.(*pb.Frame_Heartbeat)
+	if !ok {
+		t.Fatalf("decoded.Body = %T, want *pb.Frame_Heartbeat", decoded.Body)
+	}
+	if hb.Heartbeat.SenderNodeId != tr.Identity().Fingerprint() {
+		t.Errorf("Heartbeat.SenderNodeId = %q, want %q", hb.Heartbeat.SenderNodeId, tr.Identity().Fingerprint())
+	}
+	if decoded.ProtocolVersion != CurrentProtocolVersion {
+		t.Errorf("Heartbeat frame ProtocolVersion = %d, want %d", decoded.ProtocolVersion, CurrentProtocolVersion)
+	}
+}
+
+// TestHeartbeatNoDeadlockWithConcurrentRosterWrites proves Decision 11
+// of Flow 004 by exercising the actual lock-order invariant: heartbeatLoop
+// must release rosterMu.RLock before any peer send path can need the
+// same mutex. If the outer RLock were held across SendToPeer, a writer
+// waiting for Lock() would wedge the loop, and this test would hit the
+// bounded timeout instead of completing normally.
+func TestHeartbeatNoDeadlockWithConcurrentRosterWrites(t *testing.T) {
+	original := heartbeatInterval
+	heartbeatInterval = 5 * time.Millisecond
+	t.Cleanup(func() { heartbeatInterval = original })
+
+	tr, err := New(validConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p := NewPeer(PeerConfig{Host: "race-peer"})
+
+	tr.rosterMu.Lock()
+	tr.roster = map[string]*Peer{"race-peer": p}
+	tr.rosterMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	loopDone := make(chan struct{})
+	go func() {
+		tr.heartbeatLoop(ctx)
+		close(loopDone)
+	}()
+
+	writerDone := make(chan struct{})
+	go func() {
+		for i := 0; i < 100; i++ {
+			tr.rosterMu.Lock()
+			if tr.roster == nil {
+				tr.roster = make(map[string]*Peer)
+			}
+			tr.roster["race-peer"] = p
+			tr.rosterMu.Unlock()
+
+			select {
+			case <-ctx.Done():
+				close(writerDone)
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+		close(writerDone)
+	}()
+
+	select {
+	case <-writerDone:
+		cancel()
+		select {
+		case <-loopDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("heartbeatLoop did not return within 2s after concurrent roster writes")
+		}
+	case <-time.After(5 * time.Second):
+		cancel()
+		select {
+		case <-loopDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("heartbeatLoop did not return after deadlock timeout")
+		}
+		t.Fatal("concurrent roster writers deadlocked against heartbeatLoop")
 	}
 }
 

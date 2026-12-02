@@ -1168,7 +1168,13 @@ func (t *Transport) Run(ctx context.Context) error {
 	// would just return ErrPeerUnavailable either way — but it keeps
 	// the startup log ordering sensible for an operator reading it
 	// top to bottom).
-	go t.heartbeatLoop(ctx, roster)
+	//
+	// HP-B2 (Decision 4 of Flow 004): no roster argument is passed — the
+	// fan-out reads t.roster live on every tick, so a peer hot-added
+	// after Run started (HP-D1) is reached on the next tick instead of
+	// waiting for a process restart. The change tracking note for this
+	// line lives in the heartbeatLoop doc comment.
+	go t.heartbeatLoop(ctx)
 
 	// Block until ctx is cancelled. On cancel, return
 	// nil: the accept loop and peer goroutines will
@@ -1208,6 +1214,12 @@ var heartbeatInterval = 10 * time.Second
 // handlers later", which in hindsight covered the send side too. This
 // closes that gap using the send-half B built.
 //
+// HP-B2 (Decision 4 of Flow 004): the roster is read live on every tick
+// rather than from the snapshot Run took at startup — a peer hot-added
+// after Run started (HP-D1) must be reached by the next tick, not
+// missed until the process restarts. The parameter is gone for that
+// reason: there is no longer a fixed snapshot to pass in.
+//
 // ctx cancellation stops the ticker and returns; a peer that is
 // currently unreachable (ErrPeerUnavailable) is skipped silently on
 // that tick — the transport already logs a peer's dial failures via
@@ -1217,7 +1229,15 @@ var heartbeatInterval = 10 * time.Second
 // send) are equally expected transient conditions and are also
 // swallowed — a heartbeat is a best-effort liveness beacon, not a
 // delivery-guaranteed message.
-func (t *Transport) heartbeatLoop(ctx context.Context, roster []*Peer) {
+//
+// Decision 11 of Flow 004 (blocking): the roster lock is released BEFORE
+// the send. Only the value copy is guarded. Holding RLock across
+// SendToPeer would wedge the loop: SendToPeer takes rosterMu.RLock
+// itself, and Go's RWMutex refuses new RLocks as soon as a writer is
+// waiting, so once AddPeer/RemovePeer (HP-D1 / HP-E1) queue a Lock() the
+// inner RLock can never be granted — and the outer one is never released
+// either, because the loop is parked inside the send.
+func (t *Transport) heartbeatLoop(ctx context.Context) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 
@@ -1237,7 +1257,22 @@ func (t *Transport) heartbeatLoop(ctx context.Context, roster []*Peer) {
 					},
 				},
 			}
-			for _, p := range roster {
+
+			// Copy the live roster values under RLock, then release it
+			// before sending — see the function doc for the deadlock this
+			// ordering prevents. The snapshot only has to be valid at the
+			// moment of the send: a peer removed concurrently is skipped on
+			// this tick, which is the same best-effort semantics as an
+			// unreachable peer, and a peer added concurrently is picked up
+			// by the next tick.
+			t.rosterMu.RLock()
+			peers := make([]*Peer, 0, len(t.roster))
+			for _, p := range t.roster {
+				peers = append(peers, p)
+			}
+			t.rosterMu.RUnlock()
+
+			for _, p := range peers {
 				// Best-effort: see the function doc for why every
 				// error path here is intentionally silent.
 				_ = t.SendToPeer(ctx, p.Host(), frame)
@@ -1273,14 +1308,19 @@ func (t *Transport) heartbeatLoop(ctx context.Context, roster []*Peer) {
 // (not that the peer processed it — EventForward, like the rest of
 // the telemetry surface, is fire-and-forget at the transport level;
 // D27 §2).
+//
+// HP-B2: the lookup happens under rosterMu. This keeps the send path
+// safe while heartbeatLoop iterates a snapshot released before the
+// call; holding RLock across laneFor would reopen the deadlock
+// prevented by Decision 11.
 func (t *Transport) SendToPeer(ctx context.Context, peerHost string, frame *pb.Frame) error {
 	t.rosterMu.RLock()
-	roster := t.roster
-	t.rosterMu.RUnlock()
-	if roster == nil {
+	if t.roster == nil {
+		t.rosterMu.RUnlock()
 		return ErrTransportNotRunning
 	}
-	p, ok := roster[peerHost]
+	p, ok := t.roster[peerHost]
+	t.rosterMu.RUnlock()
 	if !ok {
 		return ErrUnknownPeer
 	}
